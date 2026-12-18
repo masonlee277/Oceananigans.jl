@@ -209,4 +209,57 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
+#####
+##### CUDA graph capture
+#####
+
+UT.supports_graphs(::CUDAGPU) = true
+UT.is_capturing_graph(::CUDAGPU) = CUDA.is_capturing()
+UT.graph_handle_type(::CUDAGPU) = CUDA.CuGraphExec
+
+function is_cuda_capture_error(err)
+    return err isa CUDA.CuError && err.code in (CUDA.ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                                                CUDA.ERROR_STREAM_CAPTURE_INVALIDATED,
+                                                CUDA.ERROR_STREAM_CAPTURE_IMPLICIT)
+end
+
+function record_cuda_graph(f)
+    user_error = Ref{Any}(nothing)
+    graph = try
+        CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false) do
+            try
+                f()
+            catch err
+                is_cuda_capture_error(err) || (user_error[] = err)
+                rethrow()
+            end
+            return nothing
+        end
+    catch err
+        isnothing(user_error[]) && is_cuda_capture_error(err) && return nothing
+        rethrow()
+    end
+    isnothing(user_error[]) || throw(user_error[])
+    return graph
+end
+
+function UT.capture_graph(::CUDAGPU, f)
+    graph = record_cuda_graph(f)
+    return isnothing(graph) ? nothing : CUDA.instantiate(graph)
+end
+
+function UT.update_graph(::CUDAGPU, exec::CUDA.CuGraphExec, f)
+    graph = record_cuda_graph(f)
+    isnothing(graph) && return nothing
+    updated = try
+        CUDA.update(exec, graph; throw_error = false)
+    catch err
+        # CUDA.jl v6 calls checked cuGraphExecUpdate, throwing even when throw_error = false
+        err isa CUDA.CuError && err.code == CUDA.ERROR_GRAPH_EXEC_UPDATE_FAILURE ? false : rethrow()
+    end
+    return updated ? exec : CUDA.instantiate(graph)
+end
+
+UT.launch_graph(::CUDAGPU, exec::CUDA.CuGraphExec) = (CUDA.launch(exec); nothing)
+
 end # module OceananigansCUDAExt
