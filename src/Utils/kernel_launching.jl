@@ -227,10 +227,41 @@ end
 end
 
 """
+$(TYPEDSIGNATURES)
+
+Return the KernelAbstractions backend used to compile and launch `kernel!` on `arch` and `grid`.
+Defaults to `Architectures.device(arch)` and can be specialized per kernel to apply
+backend-specific compile hints.
+"""
+@inline kernel_backend(arch, grid, kernel!) = Architectures.device(arch)
+
+@inline function validate_maxregs(maxregs)
+    if maxregs !== nothing
+        (maxregs isa Integer && !(maxregs isa Bool) && maxregs > 0) ||
+            throw(ArgumentError("`maxregs` must be `nothing` or a positive integer, got $(repr(maxregs))"))
+    end
+    return nothing
+end
+
+"""
+$(SIGNATURES)
+
+Return a copy of backend `dev` with per-kernel compile hints (`always_inline`, `fastmath`,
+`maxregs`) applied. Backends that do not support a hint return `dev` unchanged.
+"""
+@inline function with_kernel_hints(dev; always_inline=nothing, fastmath=nothing, maxregs=nothing)
+    validate_maxregs(maxregs)
+    return dev
+end
+
+"""
     configure_kernel(arch, grid, workspec, kernel!;
                      exclude_periphery = false,
                      reduced_dimensions = (),
-                     location = nothing)
+                     location = nothing,
+                     always_inline = nothing,
+                     fastmath = nothing,
+                     maxregs = nothing)
 
 Configure `kernel!` to launch over the `dims` of `grid` on
 the architecture `arch`.
@@ -252,6 +283,9 @@ Keyword Arguments
 - `location`: The location of the kernel execution, used when `exclude_periphery = true`. Default is `nothing`.
 - `exclude_periphery`: A boolean indicating whether to exclude the periphery, used only for interior kernels.
 - `workgroup`: An optional `Val((Nx, Ny))` overriding the default workgroup on non-periphery `StaticSize` launches when the launch size is at least as large. Default is `nothing`.
+- `always_inline`: Optional `Bool` overriding backend inlining for this kernel. Default is `nothing` (inherit backend setting).
+- `fastmath`: Optional `Bool` overriding backend fast-math codegen for this kernel. Default is `nothing` (inherit backend setting).
+- `maxregs`: Optional `Int` capping per-thread GPU register allocation for this kernel. Default is `nothing` (inherit backend setting).
 """
 @inline configure_kernel(arch, grid, workspec::Symbol, kernel!; kwargs...) =
     configure_kernel(arch, grid, Val(workspec), kernel!; kwargs...)
@@ -260,13 +294,19 @@ Keyword Arguments
                                   exclude_periphery = false,
                                   reduced_dimensions = (),
                                   location = nothing,
-                                  workgroup = nothing)
+                                  workgroup = nothing,
+                                  always_inline = nothing,
+                                  fastmath = nothing,
+                                  maxregs = nothing)
 
     # Transform keyword arguments into arguments to be able to dispatch correctly
     return configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
                             reduced_dimensions,
                             location,
-                            workgroup)
+                            workgroup,
+                            always_inline,
+                            fastmath,
+                            maxregs)
 end
 
 @inline select_workgroup(::Nothing, default_workgroup, worksize) = default_workgroup
@@ -281,9 +321,12 @@ end
 @inline function configure_kernel(arch, grid, workspec, kernel!, ::Val;
                                   reduced_dimensions = (),
                                   location = nothing,
-                                  workgroup = nothing)
+                                  workgroup = nothing,
+                                  always_inline = nothing,
+                                  fastmath = nothing,
+                                  maxregs = nothing)
 
-    dev = Architectures.device(arch)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     default_workgroup, worksize = work_layout(dev, grid, workspec, reduced_dimensions)
     chosen_workgroup = select_workgroup(workgroup, default_workgroup, worksize)
     loop = kernel!(dev, chosen_workgroup, worksize)
@@ -295,9 +338,12 @@ end
 @inline function configure_kernel(arch, grid, workspec::Val, kernel!, ::Val{true};
                                   reduced_dimensions = (),
                                   location = nothing,
+                                  always_inline = nothing,
+                                  fastmath = nothing,
+                                  maxregs = nothing,
                                   kwargs...)
 
-    dev  = Architectures.device(arch)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     workgroup, worksize = interior_work_layout(dev, grid, workspec, location)
     loop = kernel!(dev, workgroup, worksize)
 
@@ -306,9 +352,13 @@ end
 
 # When there are KernelParameters, we use the `offset_work_layout` function
 @inline function configure_kernel(arch, grid, workspec::KernelParameters, kernel!, ::Val;
-                                  reduced_dimensions = (), kwargs...)
+                                  reduced_dimensions = (),
+                                  always_inline = nothing,
+                                  fastmath = nothing,
+                                  maxregs = nothing,
+                                  kwargs...)
 
-    dev  = Architectures.device(arch)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     workgroup, worksize = offset_work_layout(dev, grid, workspec, reduced_dimensions)
     loop = kernel!(dev, workgroup, worksize)
 
@@ -316,9 +366,13 @@ end
 end
 
 # An active cells map launches a linear kernel over the indices it holds
-@inline function configure_kernel(arch, grid, active_cells_map::AbstractArray, kernel!, ::Val; kwargs...)
+@inline function configure_kernel(arch, grid, active_cells_map::AbstractArray, kernel!, ::Val;
+                                  always_inline = nothing,
+                                  fastmath = nothing,
+                                  maxregs = nothing,
+                                  kwargs...)
 
-    dev  = Architectures.device(arch)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     loop = kernel!(dev, StaticSize((256,)), NDIteration.DynamicSize())
 
     # Map out the function to use active_cells_map as an index map
@@ -363,7 +417,10 @@ end
 @inline function _launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N};
                           exclude_periphery = false,
                           reduced_dimensions = (),
-                          workgroup = nothing) where N
+                          workgroup = nothing,
+                          always_inline = nothing,
+                          fastmath = nothing,
+                          maxregs = nothing) where N
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
@@ -372,7 +429,10 @@ end
     loop!, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
                                        location,
                                        reduced_dimensions,
-                                       workgroup)
+                                       workgroup,
+                                       always_inline,
+                                       fastmath,
+                                       maxregs)
 
     # Don't launch kernels with no size
     if length(worksize) > 0
