@@ -1,6 +1,7 @@
 module Utils
 
 export configure_kernel, launch!, KernelParameters, kernel_time_step
+export GraphCache, execute_captured!, supports_graphs
 export prettytime, pretty_filesize
 export tupleit, parenttuple, datatuple, datatuples, named_tuple
 export ordered_dict_show
@@ -62,6 +63,7 @@ function get_active_cells_map end
 include("time_discretizations.jl")
 include("prettysummary.jl")
 include("kernel_launching.jl")
+include("graph_capture.jl")
 include("prettytime.jl")
 include("pretty_filesize.jl")
 include("tuple_utils.jl")
