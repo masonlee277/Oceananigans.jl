@@ -2,7 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using KernelAbstractions: KernelAbstractions, @kernel, @index
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
-                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints
+                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
+                          GraphCache, execute_captured!, supports_graphs, sync_device!
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -37,6 +38,20 @@ function _ptx_probe_packed_4d_kernel!(out, f2, f4, coords)
             a = f2(p)
             b = f4(p)
             out[i] = a[1] + a[2] + b[1] + b[2] + b[3] + b[4]
+        end
+    end
+    return nothing
+end
+
+@kernel function _graph_axpy!(y, x, Δτ)
+    i, j, k = @index(Global, NTuple)
+    @inbounds y[i, j, k] += Δτ * x[i, j, k]
+end
+
+function run_graph_step!(cache, arch, grid, y, x, Δτ, substeps)
+    execute_captured!(cache, arch, (y, x, Δτ, substeps)) do
+        for _ in 1:substeps
+            launch!(arch, grid, :xyz, _graph_axpy!, y, x, Δτ)
         end
     end
     return nothing
@@ -82,6 +97,8 @@ end
 end
 
 Oceananigans.Utils.kernel_backend(arch, grid, ::typeof(_hint_trait!)) = with_kernel_hints(device(arch); always_inline=false, maxregs=32)
+
+graph_replay_allocations(cache, arch, grid, y, x, Δτ, substeps) = @allocated run_graph_step!(cache, arch, grid, y, x, Δτ, substeps)
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -929,5 +946,197 @@ end
                 @test occursin("div.approx.ftz.f32", ptx_fast) || occursin("rcp.approx.ftz.f32", ptx_fast)
             end
         end
+    end
+
+    @testset "GraphCache and execute_captured! [$(typeof(arch))]" for arch in archs
+        FT = Float32
+        grid = RectilinearGrid(arch, FT; size=(8, 8, 4), extent=(1, 1, 1))
+
+        cache = GraphCache(2)
+        @test summary(cache) == "GraphCache(0/2)"
+        @test Adapt.adapt(nothing, cache) === nothing
+        @test_throws ArgumentError GraphCache(0)
+
+        x = CenterField(grid)
+        y_captured = CenterField(grid)
+        y_eager = CenterField(grid)
+        set!(x, (x, y, z) -> sin(2π * x) + cos(2π * y) + z)
+
+        Δτ₁ = FT(0.25)
+        Δτ₂ = FT(0.75)
+        Δτ₃ = FT(1.5)
+
+        # Two-hit admission: one-shot varying keys execute eagerly without populating the cache
+        for Δτ in (FT(0.1), FT(0.2), FT(0.3))
+            run_graph_step!(cache, arch, grid, y_captured, x, Δτ, 2)
+            for _ in 1:2
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        @test length(cache) == 0
+
+        # Call 1 warms/admits to seen, call 2 captures, calls 3..5 replay
+        for _ in 1:5
+            run_graph_step!(cache, arch, grid, y_captured, x, Δτ₁, 3)
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₁)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+
+        if supports_graphs(arch)
+            @test length(cache) == 1
+            # Steady-state replay allocates zero bytes on host
+            @test graph_replay_allocations(cache, arch, grid, y_captured, x, Δτ₁, 3) == 0
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₁)
+            end
+            sync_device!(arch)
+            @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        else
+            @test length(cache) == 0
+        end
+
+        # Changing array contents between replays uses the updated device values
+        set!(x, (x, y, z) -> FT(2) * x - y + FT(3) * z)
+        run_graph_step!(cache, arch, grid, y_captured, x, Δτ₁, 3)
+        for _ in 1:3
+            launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₁)
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+
+        # Changing scalar Δτ must invalidate/recapture (after 2 hits) and produce a distinct result
+        before_step = copy(Array(interior(y_captured)))
+        for _ in 1:2
+            run_graph_step!(cache, arch, grid, y_captured, x, Δτ₂, 3)
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₂)
+            end
+        end
+        sync_device!(arch)
+        after_step = Array(interior(y_captured))
+        @test all(after_step .=== Array(interior(y_eager)))
+        @test after_step != before_step
+        supports_graphs(arch) && @test length(cache) == 2
+
+        # Failed capture when cache is full preserves valid entries and is remembered (no repeated double-execution)
+        y_sync = CenterField(grid)
+        y_sync_eager = CenterField(grid)
+        host_calls = Ref(0)
+        for _ in 1:4
+            before_calls = host_calls[]
+            execute_captured!(cache, arch, (y_sync, x, Δτ₁)) do
+                host_calls[] += 1
+                launch!(arch, grid, :xyz, _graph_axpy!, y_sync, x, Δτ₁)
+                sync_device!(arch)
+            end
+            launch!(arch, grid, :xyz, _graph_axpy!, y_sync_eager, x, Δτ₁)
+            if host_calls[] > 3
+                @test host_calls[] - before_calls == 1
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_sync)) .=== Array(interior(y_sync_eager)))
+        if supports_graphs(arch)
+            @test length(cache) == 2
+            # Both existing entries survived the failed capture on a full cache (0-alloc replay)
+            @test graph_replay_allocations(cache, arch, grid, y_captured, x, Δτ₁, 3) == 0
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₁)
+            end
+            sync_device!(arch)
+            @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        end
+
+        # Exceeding capacity with matching topology updates in place, and mismatched topology re-instantiates
+        # (Note: Δτ₁ was just promoted to MRU above, so Δτ₂ is evicted and Δτ₁ remains hot!)
+        for _ in 1:2
+            run_graph_step!(cache, arch, grid, y_captured, x, Δτ₃, 3)
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₃)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        @test length(cache) <= 2
+        if supports_graphs(arch)
+            @test graph_replay_allocations(cache, arch, grid, y_captured, x, Δτ₁, 3) == 0
+            for _ in 1:3
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₁)
+            end
+            sync_device!(arch)
+            @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        end
+
+        for _ in 1:2
+            run_graph_step!(cache, arch, grid, y_captured, x, Δτ₃, 4)
+            for _ in 1:4
+                launch!(arch, grid, :xyz, _graph_axpy!, y_eager, x, Δτ₃)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_captured)) .=== Array(interior(y_eager)))
+        @test length(cache) <= 2
+
+        # Changing destination buffer must leave the previous buffer untouched
+        y_other = CenterField(grid)
+        y_other_eager = CenterField(grid)
+        y_prev_snapshot = copy(Array(interior(y_captured)))
+        for _ in 1:2
+            run_graph_step!(cache, arch, grid, y_other, x, Δτ₃, 2)
+            for _ in 1:2
+                launch!(arch, grid, :xyz, _graph_axpy!, y_other_eager, x, Δτ₃)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_other)) .=== Array(interior(y_other_eager)))
+        @test all(Array(interior(y_captured)) .=== y_prev_snapshot)
+
+        # Nested execute_captured! falls back to eager inside capture while supports_graphs stays static
+        outer_cache = GraphCache(2)
+        inner_cache = GraphCache(2)
+        y_nested = CenterField(grid)
+        y_nested_eager = CenterField(grid)
+        expected_support = supports_graphs(arch)
+        observed_static_support = Ref(true)
+        for _ in 1:3
+            execute_captured!(outer_cache, arch, (y_nested, x, Δτ₁)) do
+                observed_static_support[] &= (supports_graphs(arch) == expected_support)
+                execute_captured!(inner_cache, arch, (y_nested, x, Δτ₁)) do
+                    launch!(arch, grid, :xyz, _graph_axpy!, y_nested, x, Δτ₁)
+                end
+            end
+            launch!(arch, grid, :xyz, _graph_axpy!, y_nested_eager, x, Δτ₁)
+        end
+        sync_device!(arch)
+        @test observed_static_support[]
+        @test all(Array(interior(y_nested)) .=== Array(interior(y_nested_eager)))
+
+        # Non-CUDA Julia exceptions thrown during capture must propagate (even after an invalidating sync)
+        error_cache = GraphCache(2)
+        call_number = Ref(0)
+        function throw_on_capture()
+            call_number[] += 1
+            launch!(arch, grid, :xyz, _graph_axpy!, y_sync, x, Δτ₁)
+            if call_number[] == 3
+                try
+                    sync_device!(arch)
+                catch
+                end
+                error("user boom")
+            end
+            return nothing
+        end
+        execute_captured!(throw_on_capture, error_cache, arch, :err_key)
+        if supports_graphs(arch)
+            @test_throws ErrorException("user boom") execute_captured!(throw_on_capture, error_cache, arch, :err_key)
+        end
+
+        empty!(cache)
+        @test length(cache) == 0
     end
 end
