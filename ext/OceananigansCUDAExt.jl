@@ -179,8 +179,11 @@ AC.unified_array(::CUDAGPU, a::AbstractArray) = map(eltype(a), cu(a; unified = t
     return dst
 end
 
-@inline AC.convert_to_device(::CUDAGPU, args) = CUDA.cudaconvert(args)
-@inline AC.convert_to_device(::CUDAGPU, args::Tuple) = map(CUDA.cudaconvert, args)
+@inline adapt_cuda(to, arg) = Adapt.adapt(to, arg)
+@inline @generated adapt_cuda(to, args::Tuple) = :(($([:(adapt_cuda(to, getfield(args, $i))) for i in 1:fieldcount(args)]...),))
+@inline @generated adapt_cuda(to, args::NamedTuple{names}) where names = :(NamedTuple{names}(($([:(adapt_cuda(to, getfield(args, $i))) for i in 1:length(names)]...),)))
+
+@inline AC.convert_to_device(::CUDAGPU, args) = adapt_cuda(CUDA.KernelAdaptor(), args)
 
 BC.validate_boundary_condition_architecture(::CuArray, ::AC.GPU, bc, side) = nothing
 
