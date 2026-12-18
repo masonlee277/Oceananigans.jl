@@ -251,6 +251,7 @@ Keyword Arguments
 - `reduced_dimensions`: A tuple specifying the dimensions to be reduced in the work distribution. Default is an empty tuple.
 - `location`: The location of the kernel execution, used when `exclude_periphery = true`. Default is `nothing`.
 - `exclude_periphery`: A boolean indicating whether to exclude the periphery, used only for interior kernels.
+- `workgroup`: An optional `Val((Nx, Ny))` overriding the default workgroup on non-periphery `StaticSize` launches when the launch size is at least as large. Default is `nothing`.
 """
 @inline configure_kernel(arch, grid, workspec::Symbol, kernel!; kwargs...) =
     configure_kernel(arch, grid, Val(workspec), kernel!; kwargs...)
@@ -258,21 +259,34 @@ Keyword Arguments
 @inline function configure_kernel(arch, grid, workspec, kernel!;
                                   exclude_periphery = false,
                                   reduced_dimensions = (),
-                                  location = nothing)
+                                  location = nothing,
+                                  workgroup = nothing)
 
     # Transform keyword arguments into arguments to be able to dispatch correctly
     return configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
                             reduced_dimensions,
-                            location)
+                            location,
+                            workgroup)
+end
+
+@inline select_workgroup(::Nothing, default_workgroup, worksize) = default_workgroup
+
+@inline function select_workgroup(::Val{W}, default_workgroup, ::StaticSize{S}) where {W, S}
+    if length(S) >= 2 && S[1] >= W[1] && S[2] >= W[2]
+        return StaticSize(W)
+    end
+    return default_workgroup
 end
 
 @inline function configure_kernel(arch, grid, workspec, kernel!, ::Val;
                                   reduced_dimensions = (),
-                                  location = nothing)
+                                  location = nothing,
+                                  workgroup = nothing)
 
-    dev  = Architectures.device(arch)
-    workgroup, worksize = work_layout(dev, grid, workspec, reduced_dimensions)
-    loop = kernel!(dev, workgroup, worksize)
+    dev = Architectures.device(arch)
+    default_workgroup, worksize = work_layout(dev, grid, workspec, reduced_dimensions)
+    chosen_workgroup = select_workgroup(workgroup, default_workgroup, worksize)
+    loop = kernel!(dev, chosen_workgroup, worksize)
 
     return loop, worksize::StaticSize
 end
@@ -280,7 +294,8 @@ end
 # With a "true" exclude_periphery, we use the `interior_work_layout` function
 @inline function configure_kernel(arch, grid, workspec::Val, kernel!, ::Val{true};
                                   reduced_dimensions = (),
-                                  location = nothing)
+                                  location = nothing,
+                                  kwargs...)
 
     dev  = Architectures.device(arch)
     workgroup, worksize = interior_work_layout(dev, grid, workspec, location)
@@ -347,7 +362,8 @@ end
 # Inner interface
 @inline function _launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N};
                           exclude_periphery = false,
-                          reduced_dimensions = ()) where N
+                          reduced_dimensions = (),
+                          workgroup = nothing) where N
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
@@ -355,7 +371,8 @@ end
 
     loop!, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
                                        location,
-                                       reduced_dimensions)
+                                       reduced_dimensions,
+                                       workgroup)
 
     # Don't launch kernels with no size
     if length(worksize) > 0
