@@ -1,6 +1,46 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays
+using KernelAbstractions: @kernel, @index
+using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
+                          StaticStridesOffsetArray, foreach_name, SumOfArrays
+
+@kernel function _evaluate_tabulated_kernel!(out, f, coords)
+    i = @index(Global)
+    @inbounds out[i] = f(coords[i]...)
+end
+
+@kernel function _evaluate_tabulated_4d_kernel!(out_scalar, out_packed, f_scalar, f_packed, coords)
+    i = @index(Global)
+    @inbounds begin
+        x, y, z, w = coords[i]
+        p = prepare_interpolation(f_scalar, x, y, z, w)
+        out_scalar[i] = f_scalar(p)
+        out_packed[i] = f_packed(p)
+    end
+end
+
+@kernel function _evaluate_tabulated_5d_kernel!(out_packed, f_packed, coords)
+    i = @index(Global)
+    @inbounds begin
+        x₁, x₂, x₃, x₄, x₅ = coords[i]
+        p = prepare_interpolation(f_packed, x₁, x₂, x₃, x₄, x₅)
+        out_packed[i] = f_packed(p)
+    end
+end
+
+function _ptx_probe_packed_4d_kernel!(out, f2, f4, coords)
+    i = (CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x
+    if i <= length(out)
+        @inbounds begin
+            x, y, z, w = coords[i]
+            p = prepare_interpolation(f4, x, y, z, w)
+            a = f2(p)
+            b = f4(p)
+            out[i] = a[1] + a[2] + b[1] + b[2] + b[3] + b[4]
+        end
+    end
+    return nothing
+end
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -386,26 +426,30 @@ foreach_name_allocations(counts, weights, names) =
             # Test on_architecture for 1D
             f1 = TabulatedFunction(sin; range=(0, 2π), points=100)
             f1_cpu = on_architecture(CPU(), f1)
-            @test f1_cpu.table isa Vector
+            @test f1_cpu.table isa StaticStridesOffsetArray
+            @test parent(f1_cpu.table) isa Vector
             @test f1_cpu(π/2) ≈ f1(π/2)
 
             # Test on_architecture for 2D
             f2 = TabulatedFunction((x, y) -> x * y; range=((0, 1), (0, 1)), points=50)
             f2_cpu = on_architecture(CPU(), f2)
-            @test f2_cpu.table isa Matrix
+            @test f2_cpu.table isa StaticStridesOffsetArray
+            @test parent(f2_cpu.table) isa Matrix
             @test f2_cpu(0.5, 0.5) ≈ f2(0.5, 0.5)
 
             # Test on_architecture for 3D
             f3 = TabulatedFunction((x, y, z) -> x + y + z; range=((0, 1), (0, 1), (0, 1)), points=20)
             f3_cpu = on_architecture(CPU(), f3)
-            @test f3_cpu.table isa Array{Float64, 3}
+            @test f3_cpu.table isa StaticStridesOffsetArray
+            @test parent(f3_cpu.table) isa Array{Float64, 3}
             @test f3_cpu(0.5, 0.5, 0.5) ≈ f3(0.5, 0.5, 0.5)
 
             # Test on_architecture for 4D
             f4 = TabulatedFunction((x, y, z, w) -> x + y + z + w;
                                     range=((0, 1), (0, 1), (0, 1), (0, 1)), points=10)
             f4_cpu = on_architecture(CPU(), f4)
-            @test f4_cpu.table isa Array{Float64, 4}
+            @test f4_cpu.table isa StaticStridesOffsetArray
+            @test parent(f4_cpu.table) isa Array{Float64, 4}
             @test f4_cpu(0.5, 0.5, 0.5, 0.5) ≈ f4(0.5, 0.5, 0.5, 0.5)
 
             # A reshaped host array moves its parent and is reshaped again
@@ -502,6 +546,235 @@ foreach_name_allocations(counts, weights, names) =
             f5 = TabulatedFunction((a, b, c, d, e) -> a + b + c + d + e; range=((0,1), (0,1), (0,1), (0,1), (0,1)))
             @test f5 isa TabulatedFunction5D
             =#
+        end
+
+        #####
+        ##### PreparedInterpolation, precomputed arrays, and tuple-valued tables
+        #####
+
+        @testset "PreparedInterpolation and packed tuple-valued tables" begin
+            for FT in float_types
+                rtol = 2eps(FT)
+
+                # 1D–4D callable tuple-valued & NamedTuple-valued tables match scalar tables
+                f1_a = TabulatedFunction(sin, CPU(), FT; range=(0, 2π), points=64)
+                f1_b = TabulatedFunction(cos, CPU(), FT; range=(0, 2π), points=64)
+                f1_tup = TabulatedFunction(x -> (sin(x), cos(x)), CPU(), FT; range=(0, 2π), points=64)
+                f1_nt = TabulatedFunction(x -> (s = sin(x), c = cos(x)), CPU(), FT; range=(0, 2π), points=64)
+
+                for x in FT.((-0.5, 0.0, 0.7, π, 2π, 7.0))
+                    p = prepare_interpolation(f1_a, x)
+                    @test p isa PreparedInterpolation{1, Int32, FT}
+                    @test f1_a(p) ≈ f1_a(x) rtol=rtol
+                    @test f1_b(p) ≈ f1_b(x) rtol=rtol
+                    t1, t2 = f1_tup(p)
+                    @test t1 ≈ f1_a(x) rtol=rtol
+                    @test t2 ≈ f1_b(x) rtol=rtol
+                    nt = f1_nt(p)
+                    @test nt.s ≈ f1_a(x) rtol=rtol
+                    @test nt.c ≈ f1_b(x) rtol=rtol
+                end
+
+                # NaN propagates cleanly without out-of-bounds access
+                @test isnan(f1_a(FT(NaN)))
+                @test all(isnan, f1_tup(FT(NaN)))
+
+                # Callable singleton axes (points = 1)
+                f1_const = TabulatedFunction(sin, CPU(), FT; range=(0.5, 1.5), points=1)
+                @test f1_const(FT(0.5)) ≈ sin(FT(0.5)) rtol=rtol
+                @test f1_const(FT(2.0)) ≈ sin(FT(0.5)) rtol=rtol
+                @test isnan(f1_const(FT(NaN)))
+
+                f2_singleton = TabulatedFunction((x, y) -> x + 2y, CPU(), FT; range=((0.5, 1.5), (0, 4)), points=(1, 5))
+                @test f2_singleton(FT(0.75), FT(2.5)) ≈ FT(5.5) rtol=rtol
+
+                # 2D and 3D PreparedInterpolation + clamping
+                f2_a = TabulatedFunction((x, y) -> 2x + 3y, CPU(), FT; range=((-1, 2), (0, 4)), points=(7, 9))
+                f2_b = TabulatedFunction((x, y) -> x - y, CPU(), FT; range=((-1, 2), (0, 4)), points=(7, 9))
+                for (x, y) in ((FT(-2), FT(2)), (FT(-1), FT(0)), (FT(0.35), FT(1.7)), (FT(2), FT(4)), (FT(5), FT(6)))
+                    p = prepare_interpolation(f2_a, x, y)
+                    @test f2_a(p) ≈ f2_a(x, y) rtol=rtol
+                    @test f2_b(p) ≈ f2_b(x, y) rtol=rtol
+                end
+                @test isnan(f2_a(FT(NaN), FT(1)))
+
+                f3_a = TabulatedFunction((x, y, z) -> x + 2y + 3z, CPU(), FT;
+                                         range=((0, 1), (0, 2), (0, 3)), points=(5, 6, 7))
+                f3_b = TabulatedFunction((x, y, z) -> 3x - y + z, CPU(), FT;
+                                         range=((0, 1), (0, 2), (0, 3)), points=(5, 6, 7))
+                for pt in ((FT(-1), FT(0.5), FT(1.5)), (FT(0.4), FT(1.1), FT(2.2)), (FT(2), FT(3), FT(4)))
+                    p = prepare_interpolation(f3_a, pt...)
+                    @test f3_a(p) ≈ f3_a(pt...) rtol=rtol
+                    @test f3_b(p) ≈ f3_b(pt...) rtol=rtol
+                end
+
+                # Input validation: invalid dims, mismatched range, empty axes
+                @test_throws ArgumentError TabulatedFunction(zeros(FT, 2, 2, 2, 2, 2, 2); range=ntuple(_ -> (0, 1), 6))
+                @test_throws ArgumentError TabulatedFunction(zeros(FT, 3, 4); range=(0, 1))
+                @test_throws ArgumentError TabulatedFunction(zeros(FT, 0, 4); range=((0, 1), (0, 1)))
+                @test_throws ArgumentError TabulatedFunction(sin; range=(0, 1), points=0)
+
+                data_1pt = FT[42]
+                f_1pt = TabulatedFunction(data_1pt; range=(0, 1))
+                @test f_1pt(FT(0.5)) == FT(42)
+                @test isnan(f_1pt(FT(NaN)))
+
+                data_singleton_2d = reshape(FT[1, 2, 3, 4, 5], 1, 5)
+                f_singleton_2d = TabulatedFunction(data_singleton_2d; range=((0, 1), (0, 4)))
+                @test f_singleton_2d(FT(0.5), FT(2.5)) ≈ FT(3.5) rtol=rtol
+                @test f_singleton_2d(FT(0.5), FT(4.0)) ≈ FT(5) rtol=rtol
+
+                f_conv = TabulatedFunction(Float64[0, 1, 2], CPU(), FT; range=(0, 2))
+                @test eltype(f_conv.table) === FT
+                @test f_conv(FT(0.5)) ≈ FT(0.5) rtol=rtol
+
+                # Heterogeneous tuple elements are promoted/converted to homogeneous NTuple{M, FT}
+                f_het = TabulatedFunction([(0.0, 0.0f0), (2.0, 4.0f0)], CPU(), FT; range=(0, 1))
+                @test eltype(f_het.table) === NTuple{2, FT}
+                @test f_het(FT(0.5))[1] ≈ FT(1) rtol=rtol
+                @test f_het(FT(0.5))[2] ≈ FT(2) rtol=rtol
+
+                f_het_default = TabulatedFunction([(0.0, 0.0f0), (2.0, 4.0f0)]; range=(0, 1))
+                @test eltype(f_het_default.table) === NTuple{2, Float64}
+
+                dims4 = (6, 4, 4, 5)
+                ranges4 = ((FT(0), FT(1)), (FT(-1), FT(1)), (FT(0), FT(2)), (FT(1), FT(5)))
+                grid4 = [ntuple(d -> ranges4[d][1] + (I[d] - 1) * (ranges4[d][2] - ranges4[d][1]) / (dims4[d] - 1), 4)
+                         for I in CartesianIndices(dims4)]
+                s1 = [FT(x[1] + 2x[2] + 3x[3] + 4x[4]) for x in grid4]
+                s2 = [FT(2x[1] - x[2] + x[3] + 0.5 * x[4]) for x in grid4]
+                s3 = [FT(x[1] + x[2] - 2x[3] + x[4]) for x in grid4]
+                s4 = [FT(3x[1] + x[2] + x[3] - x[4]) for x in grid4]
+                packed4_data = [(s1[I], s2[I], s3[I], s4[I]) for I in CartesianIndices(dims4)]
+                packed2_data = [(s1[I], s2[I]) for I in CartesianIndices(dims4)]
+
+                tf4_s1 = TabulatedFunction(s1; range=ranges4)
+                tf4_s2 = TabulatedFunction(s2; range=ranges4)
+                tf4_s3 = TabulatedFunction(s3; range=ranges4)
+                tf4_s4 = TabulatedFunction(s4; range=ranges4)
+                tf4_p4 = TabulatedFunction(packed4_data; range=ranges4)
+                tf4_p2 = TabulatedFunction(packed2_data; range=ranges4)
+
+                test_pts4 = [
+                    (FT(-1), FT(0), FT(1), FT(3)),
+                    (FT(0), FT(-1), FT(0), FT(1)),
+                    (FT(0.37), FT(0.25), FT(1.13), FT(2.75)),
+                    (FT(1), FT(1), FT(2), FT(5)),
+                    (FT(2), FT(3), FT(5), FT(9)),
+                ]
+                for pt in test_pts4
+                    p = prepare_interpolation(tf4_s1, pt...)
+                    expected4 = (tf4_s1(pt...), tf4_s2(pt...), tf4_s3(pt...), tf4_s4(pt...))
+                    for m in 1:4
+                        @test tf4_p4(p)[m] ≈ expected4[m] rtol=rtol
+                        @test tf4_p4(pt...)[m] ≈ expected4[m] rtol=rtol
+                    end
+                    for m in 1:2
+                        @test tf4_p2(p)[m] ≈ expected4[m] rtol=rtol
+                    end
+                end
+                @test all(isnan, tf4_p4(FT(NaN), FT(0), FT(1), FT(3)))
+
+                # 5D precomputed packed 2-tuple table
+                dims5 = (3, 4, 2, 2, 5)
+                ranges5 = ntuple(d -> (FT(0), FT(d)), 5)
+                coeffs5 = FT.((1, 2, 3, 4, 5))
+                exact5(x) = sum(c * xi for (c, xi) in zip(coeffs5, x))
+                data5_a = [FT(exact5(ntuple(d -> ranges5[d][1] + (I[d] - 1) * (ranges5[d][2] - ranges5[d][1]) / (dims5[d] - 1), 5)))
+                           for I in CartesianIndices(dims5)]
+                data5_2 = [(data5_a[I], FT(2) * data5_a[I]) for I in CartesianIndices(dims5)]
+                tf5_2 = TabulatedFunction(data5_2; range=ranges5)
+
+                test_pts5 = [
+                    (FT(0), FT(2), FT(1.5), FT(4 / 3), FT(2.5)),
+                    (FT(0.4), FT(1.1), FT(0.75), FT(2.9), FT(4.2)),
+                    (FT(10), FT(-5), FT(0.75), FT(2.9), FT(4.2)),
+                ]
+                for pt in test_pts5
+                    clamped = ntuple(d -> clamp(pt[d], ranges5[d][1], ranges5[d][2]), 5)
+                    p = prepare_interpolation(tf5_2, pt...)
+                    v1, v2 = tf5_2(p)
+                    @test v1 ≈ exact5(clamped)
+                    @test v2 ≈ 2 * exact5(clamped)
+                end
+
+                # Kernel execution on active architecture(s) (1D–5D, NaN safety, vectorized CUDA loads)
+                for arch in archs
+                    dev = device(arch)
+                    k_eval! = _evaluate_tabulated_kernel!(dev, 16)
+
+                    # 1D, 2D, 3D + NaN on device
+                    pts1 = [(FT(0.7),), (FT(NaN),)]
+                    out1 = on_architecture(arch, zeros(FT, 2))
+                    k_eval!(out1, on_architecture(arch, f1_a), on_architecture(arch, pts1); ndrange=2)
+                    out1_host = Array(out1)
+                    @test out1_host[1] ≈ f1_a(FT(0.7)) rtol=rtol
+                    @test isnan(out1_host[2])
+
+                    pts2 = [(FT(0.35), FT(1.7)), (FT(NaN), FT(1))]
+                    out2 = on_architecture(arch, zeros(FT, 2))
+                    k_eval!(out2, on_architecture(arch, f2_a), on_architecture(arch, pts2); ndrange=2)
+                    out2_host = Array(out2)
+                    @test out2_host[1] ≈ f2_a(FT(0.35), FT(1.7)) rtol=rtol
+                    @test isnan(out2_host[2])
+
+                    pts3 = [(FT(0.4), FT(1.1), FT(2.2)), (FT(0.4), FT(NaN), FT(2.2))]
+                    out3 = on_architecture(arch, zeros(FT, 2))
+                    k_eval!(out3, on_architecture(arch, f3_a), on_architecture(arch, pts3); ndrange=2)
+                    out3_host = Array(out3)
+                    @test out3_host[1] ≈ f3_a(FT(0.4), FT(1.1), FT(2.2)) rtol=rtol
+                    @test isnan(out3_host[2])
+
+                    tf4_s1_dev = on_architecture(arch, tf4_s1)
+                    tf4_p4_dev = on_architecture(arch, tf4_p4)
+                    tf4_p2_dev = on_architecture(arch, tf4_p2)
+                    tf5_2_dev  = on_architecture(arch, tf5_2)
+
+                    coords4_dev = on_architecture(arch, test_pts4)
+                    out_s = on_architecture(arch, zeros(FT, length(test_pts4)))
+                    out_p4 = on_architecture(arch, fill(ntuple(_ -> zero(FT), 4), length(test_pts4)))
+                    out_p2 = on_architecture(arch, fill((zero(FT), zero(FT)), length(test_pts4)))
+
+                    k4! = _evaluate_tabulated_4d_kernel!(dev, 16)
+                    k4!(out_s, out_p4, tf4_s1_dev, tf4_p4_dev, coords4_dev; ndrange=length(test_pts4))
+                    k4!(out_s, out_p2, tf4_s1_dev, tf4_p2_dev, coords4_dev; ndrange=length(test_pts4))
+
+                    out_s_host = Array(out_s)
+                    out_p4_host = Array(out_p4)
+                    out_p2_host = Array(out_p2)
+                    for (idx, pt) in enumerate(test_pts4)
+                        @test out_s_host[idx] ≈ tf4_s1(pt...) rtol=rtol
+                        @test out_p4_host[idx][1] ≈ tf4_s1(pt...) rtol=rtol
+                        @test out_p4_host[idx][2] ≈ tf4_s2(pt...) rtol=rtol
+                        @test out_p4_host[idx][3] ≈ tf4_s3(pt...) rtol=rtol
+                        @test out_p4_host[idx][4] ≈ tf4_s4(pt...) rtol=rtol
+                        @test out_p2_host[idx][1] ≈ tf4_s1(pt...) rtol=rtol
+                        @test out_p2_host[idx][2] ≈ tf4_s2(pt...) rtol=rtol
+                    end
+
+                    coords5_dev = on_architecture(arch, test_pts5)
+                    out_5 = on_architecture(arch, fill((zero(FT), zero(FT)), length(test_pts5)))
+                    k5! = _evaluate_tabulated_5d_kernel!(dev, 16)
+                    k5!(out_5, tf5_2_dev, coords5_dev; ndrange=length(test_pts5))
+                    out_5_host = Array(out_5)
+                    for (idx, pt) in enumerate(test_pts5)
+                        v1, v2 = tf5_2(pt...)
+                        @test out_5_host[idx][1] ≈ v1 rtol=rtol
+                        @test out_5_host[idx][2] ≈ v2 rtol=rtol
+                    end
+
+                    # Verify CUDA emits read-only cached vector loads for packed Float32 tuples
+                    if arch isa GPU && FT === Float32 && CUDA.functional()
+                        probe_out = CUDA.zeros(Float32, length(test_pts4))
+                        probe_args = (probe_out, tf4_p2_dev, tf4_p4_dev, coords4_dev)
+                        ptx = sprint(io -> CUDA.code_ptx(io, _ptx_probe_packed_4d_kernel!,
+                                                         Tuple{map(typeof ∘ CUDA.cudaconvert, probe_args)...};
+                                                         kernel=true))
+                        @test count("ld.global.nc.b64", ptx) == 16
+                        @test count("ld.global.nc.v4.b32", ptx) == 16
+                    end
+                end
+            end
         end
     end
 end
