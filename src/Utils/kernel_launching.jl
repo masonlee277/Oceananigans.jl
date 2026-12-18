@@ -287,17 +287,17 @@ Keyword Arguments
 - `fastmath`: Optional `Bool` overriding backend fast-math codegen for this kernel. Default is `nothing` (inherit backend setting).
 - `maxregs`: Optional `Int` capping per-thread GPU register allocation for this kernel. Default is `nothing` (inherit backend setting).
 """
-@inline configure_kernel(arch, grid, workspec::Symbol, kernel!; kwargs...) =
+@inline configure_kernel(arch, grid, workspec::Symbol, kernel!::F; kwargs...) where F =
     configure_kernel(arch, grid, Val(workspec), kernel!; kwargs...)
 
-@inline function configure_kernel(arch, grid, workspec, kernel!;
+@inline function configure_kernel(arch, grid, workspec, kernel!::F;
                                   exclude_periphery = false,
                                   reduced_dimensions = (),
                                   location = nothing,
                                   workgroup = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
-                                  maxregs = nothing)
+                                  maxregs = nothing) where F
 
     # Transform keyword arguments into arguments to be able to dispatch correctly
     return configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
@@ -318,13 +318,13 @@ end
     return default_workgroup
 end
 
-@inline function configure_kernel(arch, grid, workspec, kernel!, ::Val;
+@inline function configure_kernel(arch, grid, workspec, kernel!::F, ::Val;
                                   reduced_dimensions = (),
                                   location = nothing,
                                   workgroup = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
-                                  maxregs = nothing)
+                                  maxregs = nothing) where F
 
     dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     default_workgroup, worksize = work_layout(dev, grid, workspec, reduced_dimensions)
@@ -335,13 +335,13 @@ end
 end
 
 # With a "true" exclude_periphery, we use the `interior_work_layout` function
-@inline function configure_kernel(arch, grid, workspec::Val, kernel!, ::Val{true};
+@inline function configure_kernel(arch, grid, workspec::Val, kernel!::F, ::Val{true};
                                   reduced_dimensions = (),
                                   location = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
-                                  kwargs...)
+                                  kwargs...) where F
 
     dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     workgroup, worksize = interior_work_layout(dev, grid, workspec, location)
@@ -351,12 +351,12 @@ end
 end
 
 # When there are KernelParameters, we use the `offset_work_layout` function
-@inline function configure_kernel(arch, grid, workspec::KernelParameters, kernel!, ::Val;
+@inline function configure_kernel(arch, grid, workspec::KernelParameters, kernel!::F, ::Val;
                                   reduced_dimensions = (),
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
-                                  kwargs...)
+                                  kwargs...) where F
 
     dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     workgroup, worksize = offset_work_layout(dev, grid, workspec, reduced_dimensions)
@@ -366,11 +366,11 @@ end
 end
 
 # An active cells map launches a linear kernel over the indices it holds
-@inline function configure_kernel(arch, grid, active_cells_map::AbstractArray, kernel!, ::Val;
+@inline function configure_kernel(arch, grid, active_cells_map::AbstractArray, kernel!::F, ::Val;
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
-                                  kwargs...)
+                                  kwargs...) where F
 
     dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
     loop = kernel!(dev, StaticSize((256,)), NDIteration.DynamicSize())
@@ -397,30 +397,30 @@ Kernels run on the default stream.
 See [configure_kernel](@ref) for more information and also a list of the
 keyword arguments `kw`.
 """
-@inline launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where N = _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
+@inline launch!(arch, grid, workspec, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N} = _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
 
-@inline launch!(arch, grid, workspec::NTuple{M, Int}, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where {M, N} =
+@inline launch!(arch, grid, workspec::NTuple{M, Int}, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {M, F, N} =
     _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
 
-@inline function launch!(arch, grid, workspec_tuple::Tuple, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where N
+@inline function launch!(arch, grid, workspec_tuple::Tuple, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N}
     _launch!(arch, grid, first(workspec_tuple), kernel!, kernel_args...; kwargs...)
     launch!(arch, grid, Base.tail(workspec_tuple), kernel!, kernel_args...; kwargs...)
     return nothing
 end
 
-@inline launch!(arch, grid, ::Tuple{}, kernel!, kernel_args...; kwargs...) = nothing
+@inline launch!(arch, grid, ::Tuple{}, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N} = nothing
 
-@inline launch!(arch, grid, workspec::Symbol, kernel!, kernel_args::Vararg{Any, N}; kw...) where N = _launch!(arch, grid, Val(workspec), kernel!, kernel_args...; kw...)
-@inline launch!(arch, grid, workspec::Val, kernel!, kernel_args::Vararg{Any, N}; kw...) where N = _launch!(arch, grid, workspec, kernel!, kernel_args...; kw...)
+@inline launch!(arch, grid, workspec::Symbol, kernel!::F, kernel_args::Vararg{Any, N}; kw...) where {F, N} = _launch!(arch, grid, Val(workspec), kernel!, kernel_args...; kw...)
+@inline launch!(arch, grid, workspec::Val, kernel!::F, kernel_args::Vararg{Any, N}; kw...) where {F, N} = _launch!(arch, grid, workspec, kernel!, kernel_args...; kw...)
 
 # Inner interface
-@inline function _launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N};
+@inline function _launch!(arch, grid, workspec, kernel!::F, kernel_args::Vararg{Any, N};
                           exclude_periphery = false,
                           reduced_dimensions = (),
                           workgroup = nothing,
                           always_inline = nothing,
                           fastmath = nothing,
-                          maxregs = nothing) where N
+                          maxregs = nothing) where {F, N}
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
