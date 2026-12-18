@@ -158,6 +158,150 @@ end
 @inline UT.sync_device!(::CUDAGPU)       = CUDA.synchronize()
 @inline UT.sync_device!(::CUDABackend)   = CUDA.synchronize()
 
+const HAS_CUDA_MAXREGS  = hasfield(CUDABackend, :maxregs)
+const HAS_CUDA_FASTMATH = hasfield(CUDABackend, :fastmath)
+const HAS_CUDA_RDC      = hasfield(CUDABackend, :rdc)
+
+if HAS_CUDA_MAXREGS
+    @inline function UT.with_kernel_hints(dev::CUDABackend;
+                                          always_inline = nothing,
+                                          fastmath = nothing,
+                                          maxregs = nothing)
+        UT.validate_maxregs(maxregs)
+        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
+        inline = something(always_inline, dev.always_inline)
+        resolved_fastmath = something(fastmath, dev.fastmath)
+        resolved_maxregs = maxregs === nothing ? dev.maxregs : Int(maxregs)
+        @static if HAS_CUDA_RDC
+            return CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline,
+                                 fastmath = resolved_fastmath, rdc = dev.rdc, maxregs = resolved_maxregs)
+        else
+            return CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline,
+                                 fastmath = resolved_fastmath, maxregs = resolved_maxregs)
+        end
+    end
+else
+    using Adapt: Adapt
+    using KernelAbstractions.NDIteration: NDIteration
+
+    const CUDABackendSupertype = supertype(CUDABackend)
+
+    struct CUDACompileHintBackend{M <: Union{Nothing, Int}} <: CUDABackendSupertype
+        backend :: CUDABackend
+        fastmath :: Bool
+        maxregs :: M
+    end
+
+    @inline UT.sync_device!(dev::CUDACompileHintBackend) = UT.sync_device!(dev.backend)
+    @inline KernelAbstractions.synchronize(dev::CUDACompileHintBackend) = KernelAbstractions.synchronize(dev.backend)
+    @inline KernelAbstractions.functional(dev::CUDACompileHintBackend) = KernelAbstractions.functional(dev.backend)
+    @inline KernelAbstractions.allocate(dev::CUDACompileHintBackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = KernelAbstractions.allocate(dev.backend, T, dims; unified)
+    @inline KernelAbstractions.ndevices(dev::CUDACompileHintBackend) = KernelAbstractions.ndevices(dev.backend)
+    @inline KernelAbstractions.device(dev::CUDACompileHintBackend) = KernelAbstractions.device(dev.backend)
+    @inline KernelAbstractions.device!(dev::CUDACompileHintBackend, id::Int) = KernelAbstractions.device!(dev.backend, id)
+    @inline KernelAbstractions.copyto!(dev::CUDACompileHintBackend, dst, src) = KernelAbstractions.copyto!(dev.backend, dst, src)
+    @inline KernelAbstractions.argconvert(::KernelAbstractions.Kernel{<:CUDACompileHintBackend}, arg) = CUDA.cudaconvert(arg)
+    @inline Adapt.adapt_storage(dev::CUDACompileHintBackend, a::AbstractArray) = Adapt.adapt_storage(dev.backend, a)
+
+    @inline function UT.with_kernel_hints(dev::CUDABackend;
+                                          always_inline = nothing,
+                                          fastmath = nothing,
+                                          maxregs = nothing)
+        UT.validate_maxregs(maxregs)
+        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
+        inline = something(always_inline, dev.always_inline)
+        default_fastmath = @static HAS_CUDA_FASTMATH ? dev.fastmath : (Base.JLOptions().fast_math == 1)
+        resolved_fastmath = something(fastmath, default_fastmath)
+        base = @static if HAS_CUDA_RDC
+            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline, fastmath = resolved_fastmath, rdc = dev.rdc)
+        elseif HAS_CUDA_FASTMATH
+            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline, fastmath = resolved_fastmath)
+        else
+            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline)
+        end
+        if maxregs === nothing
+            return (fastmath === nothing || HAS_CUDA_FASTMATH) ? base : CUDACompileHintBackend(base, resolved_fastmath, nothing)
+        else
+            return CUDACompileHintBackend(base, resolved_fastmath, Int(maxregs))
+        end
+    end
+
+    @inline function UT.with_kernel_hints(dev::CUDACompileHintBackend;
+                                          always_inline = nothing,
+                                          fastmath = nothing,
+                                          maxregs = nothing)
+        UT.validate_maxregs(maxregs)
+        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
+        resolved_always_inline = something(always_inline, dev.backend.always_inline)
+        resolved_fastmath = something(fastmath, dev.fastmath)
+        if maxregs === nothing
+            return UT.with_kernel_hints(dev.backend; always_inline = resolved_always_inline,
+                                        fastmath = resolved_fastmath, maxregs = dev.maxregs)
+        else
+            return UT.with_kernel_hints(dev.backend; always_inline = resolved_always_inline,
+                                        fastmath = resolved_fastmath, maxregs = Int(maxregs))
+        end
+    end
+
+    @inline distribute_threads(threads, total, ::Tuple{}) = ()
+    @inline function distribute_threads(threads, total, ndrange::Tuple)
+        dim = min(div(threads, total), first(ndrange))
+        return (dim, distribute_threads(threads, total * dim, Base.tail(ndrange))...)
+    end
+
+    function (obj::KernelAbstractions.Kernel{<:CUDACompileHintBackend})(args::Vararg{Any, N};
+                                                                        ndrange = nothing,
+                                                                        workgroupsize = nothing) where N
+        hint = KernelAbstractions.backend(obj)
+        kernel_function = getfield(obj, :f)
+        base_kernel = KernelAbstractions.Kernel{CUDABackend, KernelAbstractions.workgroupsize(obj),
+                                                KernelAbstractions.ndrange(obj), typeof(kernel_function)}(hint.backend, kernel_function)
+        ndrange, workgroupsize, iterspace, _ = KernelAbstractions.launch_config(base_kernel, ndrange, workgroupsize)
+        ctx = KernelAbstractions.mkcontext(base_kernel, ndrange, iterspace)
+        maxthreads = KernelAbstractions.workgroupsize(obj) <: NDIteration.StaticSize ?
+            prod(NDIteration.get(KernelAbstractions.workgroupsize(obj))) : nothing
+
+        if KernelAbstractions.workgroupsize(obj) <: NDIteration.DynamicSize && workgroupsize === nothing
+            prod(ndrange) == 0 && return nothing
+            compiled = @static if HAS_CUDA_RDC
+                CUDA.@cuda(launch = false, always_inline = hint.backend.always_inline,
+                           fastmath = hint.fastmath, rdc = hint.backend.rdc,
+                           maxthreads = maxthreads, maxregs = hint.maxregs, obj.f(ctx, args...))
+            else
+                CUDA.@cuda(launch = false, always_inline = hint.backend.always_inline,
+                           fastmath = hint.fastmath, maxthreads = maxthreads,
+                           maxregs = hint.maxregs, obj.f(ctx, args...))
+            end
+            config = CUDA.launch_configuration(compiled.fun; max_threads = prod(ndrange))
+            if hint.backend.prefer_blocks
+                threads = min(prod(ndrange), config.threads)
+                blocks_count = max(cld(prod(ndrange), threads), config.blocks)
+                threads = cld(prod(ndrange), blocks_count)
+            else
+                threads = config.threads
+            end
+            workgroupsize = distribute_threads(threads, 1, ndrange)
+            iterspace, _ = KernelAbstractions.partition(base_kernel, ndrange, workgroupsize)
+            ctx = KernelAbstractions.mkcontext(base_kernel, ndrange, iterspace)
+        end
+
+        blocks = length(NDIteration.blocks(iterspace))
+        threads = length(NDIteration.workitems(iterspace))
+        blocks == 0 && return nothing
+        @static if HAS_CUDA_RDC
+            CUDA.@cuda(threads = threads, blocks = blocks,
+                       always_inline = hint.backend.always_inline, fastmath = hint.fastmath,
+                       rdc = hint.backend.rdc, maxthreads = maxthreads, maxregs = hint.maxregs,
+                       obj.f(ctx, args...))
+        else
+            CUDA.@cuda(threads = threads, blocks = blocks,
+                       always_inline = hint.backend.always_inline, fastmath = hint.fastmath,
+                       maxthreads = maxthreads, maxregs = hint.maxregs, obj.f(ctx, args...))
+        end
+        return nothing
+    end
+end
+
 # MPI needs the event's context bound to the thread that posts (for CUDA IPC)
 struct ContextEvent
     event :: CUDA.CuEvent
