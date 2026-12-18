@@ -1,8 +1,8 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using KernelAbstractions: @kernel, @index
+using KernelAbstractions: KernelAbstractions, @kernel, @index
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
-                          StaticStridesOffsetArray, foreach_name, SumOfArrays
+                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -41,6 +41,47 @@ function _ptx_probe_packed_4d_kernel!(out, f2, f4, coords)
     end
     return nothing
 end
+
+@kernel function _hint_div_kernel!(out, a, b)
+    i, j, k = @index(Global, NTuple)
+    @inbounds out[i, j, k] = a[i, j, k] / b[i, j, k]
+end
+
+@kernel function _hint_register_heavy_kernel!(out, a, b)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        x = a[i, j, k]
+        y = b[i, j, k]
+        v01 = sin(x + 1 * y);  v02 = cos(x + 2 * y)
+        v03 = sin(x + 3 * y);  v04 = cos(x + 4 * y)
+        v05 = sin(x + 5 * y);  v06 = cos(x + 6 * y)
+        v07 = sin(x + 7 * y);  v08 = cos(x + 8 * y)
+        v09 = sin(x + 9 * y);  v10 = cos(x + 10 * y)
+        v11 = sin(x + 11 * y); v12 = cos(x + 12 * y)
+        v13 = sin(x + 13 * y); v14 = cos(x + 14 * y)
+        v15 = sin(x + 15 * y); v16 = cos(x + 16 * y)
+        v17 = exp(v01 + v02);  v18 = exp(v03 + v04)
+        v19 = exp(v05 + v06);  v20 = exp(v07 + v08)
+        v21 = exp(v09 + v10);  v22 = exp(v11 + v12)
+        v23 = exp(v13 + v14);  v24 = exp(v15 + v16)
+        out[i, j, k] = (v01 * v17 + v02 * v18) + (v03 * v19 + v04 * v20) +
+                       (v05 * v21 + v06 * v22) + (v07 * v23 + v08 * v24) +
+                       (v09 * v17 + v10 * v18) + (v11 * v19 + v12 * v20) +
+                       (v13 * v21 + v14 * v22) + (v15 * v23 + v16 * v24)
+    end
+end
+
+@kernel function _hint_trait!(out, a, b)
+    i, j, k = @index(Global, NTuple)
+    @inbounds out[i, j, k] = a[i, j, k] / b[i, j, k]
+end
+
+@kernel function _hint_dynamic_1d!(out)
+    i = @index(Global, Linear)
+    @inbounds out[i] = Float32(i)
+end
+
+Oceananigans.Utils.kernel_backend(arch, grid, ::typeof(_hint_trait!)) = with_kernel_hints(device(arch); always_inline=false, maxregs=32)
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -803,6 +844,89 @@ end
                         @test count("ld.global.nc.v4.b32", ptx) == 16
                     end
                 end
+            end
+        end
+    end
+
+    @testset "Per-kernel compile hints" begin
+        for arch in archs
+            grid = RectilinearGrid(arch, Float32; size = (4, 4, 4), extent = (1, 1, 1))
+            a = CenterField(grid)
+            b = CenterField(grid)
+            out_default = CenterField(grid)
+            out_hinted = CenterField(grid)
+            set!(a, (x, y, z) -> Float32(0.1) + Float32(0.2) * x)
+            set!(b, (x, y, z) -> Float32(1.5) + Float32(0.3) * y)
+
+            dev = device(arch)
+            @test with_kernel_hints(dev) === dev
+            @test kernel_backend(arch, grid, _hint_div_kernel!) === dev
+
+            for bad_maxregs in (0, -1, false, true)
+                @test_throws ArgumentError with_kernel_hints(dev; maxregs = bad_maxregs)
+            end
+
+            launch!(arch, grid, :xyz, _hint_div_kernel!, out_default, a, b)
+            launch!(arch, grid, :xyz, _hint_div_kernel!, out_hinted, a, b; always_inline = false, maxregs = 32)
+            @test Array(interior(out_hinted)) == Array(interior(out_default))
+
+            launch!(arch, grid, :xyz, _hint_trait!, out_hinted, a, b)
+            @test Array(interior(out_hinted)) == Array(interior(out_default))
+
+            launch!(arch, grid, :xyz, _hint_register_heavy_kernel!, out_default, a, b)
+            launch!(arch, grid, :xyz, _hint_register_heavy_kernel!, out_hinted, a, b; always_inline = false, maxregs = 32)
+            @test Array(interior(out_hinted)) == Array(interior(out_default))
+
+            # KernelParameters launch with hints
+            fill!(out_default, 0)
+            fill!(out_hinted, 0)
+            launch!(arch, grid, KernelParameters(1:4, 1:4, 1:4), _hint_div_kernel!, out_default, a, b)
+            launch!(arch, grid, KernelParameters(1:4, 1:4, 1:4), _hint_div_kernel!, out_hinted, a, b;
+                    always_inline = false, maxregs = 32)
+            @test Array(interior(out_hinted)) == Array(interior(out_default))
+
+            # ImmersedBoundaryGrid active_cells_map launch with hints
+            ibg = ImmersedBoundaryGrid(grid, GridFittedBottom((x, y) -> Float32(0.25)); active_cells_map = true)
+            a_ibg = CenterField(ibg); b_ibg = CenterField(ibg)
+            out_ibg_default = CenterField(ibg); out_ibg_hinted = CenterField(ibg)
+            set!(a_ibg, (x, y, z) -> Float32(0.1) + Float32(0.2) * x)
+            set!(b_ibg, (x, y, z) -> Float32(1.5) + Float32(0.3) * y)
+            launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_default, a_ibg, b_ibg)
+            launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_hinted, a_ibg, b_ibg; always_inline = false, maxregs = 32)
+            @test Array(interior(out_ibg_hinted)) == Array(interior(out_ibg_default))
+
+            if arch isa GPU && device(arch) isa CUDA.CUDABackend && CUDA.functional()
+                noinline_dev = with_kernel_hints(dev; always_inline = false)
+                @test noinline_dev isa CUDA.CUDABackend
+                @test noinline_dev.always_inline === false
+
+                hint_dev = with_kernel_hints(dev; always_inline = false, maxregs = 32)
+                chained_dev = with_kernel_hints(hint_dev; fastmath = true)
+                @test chained_dev.fastmath === true
+                @test chained_dev.maxregs === 32
+
+                # Backend contract forwarding & dynamic workgroupsize launch (> 1024 items)
+                @test KernelAbstractions.functional(hint_dev) === true
+                @test KernelAbstractions.synchronize(hint_dev) === nothing
+                @test sync_device!(hint_dev) === nothing
+                buf = KernelAbstractions.allocate(hint_dev, Float32, (2048,))
+                @test buf isa CuArray{Float32, 1}
+                _hint_dynamic_1d!(hint_dev)(buf; ndrange = 2048)
+                KernelAbstractions.synchronize(hint_dev)
+                @test Array(buf) == Float32.(1:2048)
+
+                ptx_default = sprint(io -> CUDA.@device_code_ptx io=io launch!(arch, grid, :xyz, _hint_register_heavy_kernel!, out_default, a, b))
+                ptx_capped  = sprint(io -> CUDA.@device_code_ptx io=io launch!(arch, grid, :xyz, _hint_register_heavy_kernel!, out_hinted, a, b; maxregs = 32))
+                @test !occursin(".maxnreg", ptx_default)
+                @test occursin(".maxnreg 32", ptx_capped)
+
+                ptx_trait = sprint(io -> CUDA.@device_code_ptx io=io launch!(arch, grid, :xyz, _hint_trait!, out_hinted, a, b))
+                @test occursin(".maxnreg 32", ptx_trait)
+
+                ptx_ieee = sprint(io -> CUDA.@device_code_ptx io=io launch!(arch, grid, :xyz, _hint_div_kernel!, out_default, a, b; fastmath = false))
+                ptx_fast = sprint(io -> CUDA.@device_code_ptx io=io launch!(arch, grid, :xyz, _hint_div_kernel!, out_hinted, a, b; fastmath = true))
+                @test occursin("div.rn.f32", ptx_ieee)
+                @test occursin("div.approx.ftz.f32", ptx_fast) || occursin("rcp.approx.ftz.f32", ptx_fast)
             end
         end
     end
