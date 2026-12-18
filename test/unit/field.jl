@@ -414,6 +414,28 @@ function nodes_of_field_views_are_consistent(grid)
 end
 
 
+function copy_ssoa_kernel!(dst, src, offsets::Tuple)
+    t = (CUDA.threadIdx().x, CUDA.threadIdx().y, CUDA.threadIdx().z)
+    idx = ntuple(d -> t[d] + offsets[d], Val(min(ndims(dst), 3)))
+    if ndims(dst) == 4
+        for l in one(offsets[4]):oftype(offsets[4], size(dst, 4))
+            dst[idx..., l + offsets[4]] = src[idx..., l + offsets[4]]
+        end
+    else
+        dst[idx...] = src[idx...]
+    end
+    return nothing
+end
+
+function copy_ssoa_parent_3d_kernel!(dst, src)
+    i = CUDA.threadIdx().x
+    j = CUDA.threadIdx().y
+    k = CUDA.threadIdx().z
+    parent(dst)[i, j, k] = parent(src)[i, j, k]
+    return nothing
+end
+
+
 #####
 #####
 #####
@@ -443,15 +465,106 @@ end
     end
 
     @testset "StaticStridesOffsetArray indexing" begin
-        underlying_data = reshape(collect(1.0:60.0), 3, 4, 5)
-        array = StaticStridesOffsetArray(copy(underlying_data), -1, 2, 0)
-        @test all(array[i, j, k] == underlying_data[i + 1, j - 2, k] for i in 0:2, j in 3:6, k in 1:5)
+        for FT in float_types
+            underlying_data = reshape(collect(FT, 1:60), 3, 4, 5)
+            array = StaticStridesOffsetArray(copy(underlying_data), -1, 2, 0)
+            @test all(array[i, j, k] == underlying_data[i + 1, j - 2, k] for i in 0:2, j in 3:6, k in 1:5)
+            @test all(array[Int32(i), Int32(j), Int32(k)] == underlying_data[i + 1, j - 2, k] for i in 0:2, j in 3:6, k in 1:5)
+            @test array[Int32(1), 4, Int32(3)] == underlying_data[2, 2, 3]
 
-        array[2, 6, 5] = -1
-        @test parent(array)[3, 4, 5] == -1
+            array[2, 6, 5] = -1
+            @test parent(array)[3, 4, 5] == -1
 
-        @test_throws BoundsError(array, (3, 3, 1)) array[3, 3, 1]
-        @test_throws BoundsError(array, (0, 2, 1)) array[0, 2, 1] = 0
+            array[Int32(0), Int32(3), Int32(1)] = -2
+            @test parent(array)[1, 1, 1] == -2
+            @test parent(array)[2, 1, 1] == underlying_data[2, 1, 1]
+
+            @test_throws BoundsError(array, (3, 3, 1)) array[3, 3, 1]
+            @test_throws BoundsError(array, (Int32(3), Int32(3), Int32(1))) array[Int32(3), Int32(3), Int32(1)]
+            @test_throws BoundsError(array, (0, 2, 1)) array[0, 2, 1] = 0
+            @test_throws BoundsError(array, (Int32(0), Int32(2), Int32(1))) array[Int32(0), Int32(2), Int32(1)] = 0
+            @test_throws ArgumentError array[true, true, true]
+
+            data4d = reshape(collect(FT, 1:48), 2, 3, 4, 2)
+            array4d = StaticStridesOffsetArray(copy(data4d), -2, 0, 1, -1)
+            @test array4d[Int32(-1), Int32(2), Int32(3), Int32(0)] == data4d[1, 2, 2, 1]
+            array4d[Int32(0), Int32(3), Int32(5), Int32(1)] = -3
+            @test parent(array4d)[2, 3, 4, 2] == -3
+        end
+    end
+
+    if any(a -> a isa GPU{<:CUDA.CUDABackend}, archs)
+        @testset "StaticStridesOffsetArray on CUDA GPU [$FT]" for FT in float_types
+            for (dims, offsets) in (
+                ((5,),         (-2,)),
+                ((4, 5),       (-1, 2)),
+                ((4, 5, 6),    (-2, 0, 3)),
+                ((3, 4, 5, 2), (-1, 2, -2, 1)),
+            )
+                host_src = reshape(collect(FT, 1:prod(dims)), dims)
+                src = StaticStridesOffsetArray(CuArray(host_src), offsets...)
+                @test sizeof(CUDA.cudaconvert(src)) == 8
+                @test Oceananigans.Architectures.architecture(CUDA.cudaconvert(src)) == GPU()
+
+                sentinel = FT(-99)
+                threads = length(dims) == 4 ? dims[1:3] : map(d -> d - 1, dims)
+                for IT in (Int32, Int64)
+                    dst = StaticStridesOffsetArray(CUDA.fill(sentinel, dims), offsets...)
+                    CUDA.@cuda threads=threads copy_ssoa_kernel!(dst, src, IT.(offsets))
+                    CUDA.synchronize()
+                    result = Array(parent(dst))
+                    if length(dims) == 4
+                        @test result == host_src
+                    else
+                        written = map(t -> 1:t, threads)
+                        @test result[written...] == host_src[written...]
+                        @test result[dims...] == sentinel
+                    end
+                end
+            end
+
+            # Multi-dimensional indexing on `parent(ssoa)` inside a GPU kernel, plus safe host show/indexing
+            host_3d = reshape(collect(FT, 1:60), 3, 4, 5)
+            src_3d = StaticStridesOffsetArray(CuArray(host_3d), -1, -2, -1)
+            dev_ssoa = CUDA.cudaconvert(src_3d)
+            dev_parent = parent(dev_ssoa)
+            @test startswith(sprint(show, dev_parent), "3×4×5 StaticDeviceArray{$FT} at 0x")
+            @test sprint(show, MIME("text/plain"), dev_parent) == sprint(show, dev_parent)
+            @test_throws ErrorException dev_parent[1]
+            @test_throws ErrorException dev_parent[1] = zero(FT)
+            @test_throws ErrorException repr(dev_ssoa)
+
+            dst_3d = StaticStridesOffsetArray(CUDA.zeros(FT, 3, 4, 5), -1, -2, -1)
+            CUDA.@cuda threads=(3, 4, 5) copy_ssoa_parent_3d_kernel!(dst_3d, src_3d)
+            CUDA.synchronize()
+            @test Array(parent(dst_3d)) == host_3d
+
+            # Packed tuple element type (e.g. NTuple{4, FT})
+            host_tuples = [(FT(i), FT(2i), FT(3i), FT(4i)) for i in 1:6]
+            tuple_src = StaticStridesOffsetArray(CuArray(host_tuples), -2)
+            tuple_dst = StaticStridesOffsetArray(CUDA.fill((zero(FT), zero(FT), zero(FT), zero(FT)), 6), -2)
+            @test sizeof(CUDA.cudaconvert(tuple_src)) == 8
+            CUDA.@cuda threads=(6,) copy_ssoa_kernel!(tuple_dst, tuple_src, (Int32(-2),))
+            CUDA.synchronize()
+            @test Array(parent(tuple_dst)) == host_tuples
+
+            # Field operations and non-isbitstype fallback
+            grid = RectilinearGrid(GPU(), FT; size=(6, 6, 6), extent=(1, 1, 1), halo=(2, 2, 2))
+            c = CenterField(grid)
+            @test sizeof(CUDA.cudaconvert(c.data)) == 8
+            set!(c, (x, y, z) -> x + 2y + 3z + 10)
+            fill_halo_regions!(c)
+            expected_interior = Array(interior(c))
+            @test sum(c) ≈ sum(expected_interior)
+            @test maximum(c) == maximum(expected_interior)
+            c .= 2 .* c .+ 1
+            @test Array(interior(c)) ≈ 2 .* expected_interior .+ 1
+            v = view(c, 2:4, 2:4, 2:4)
+            @test sum(v) ≈ sum(Array(interior(c))[2:4, 2:4, 2:4])
+
+            union_ssoa = StaticStridesOffsetArray(CuArray{Union{FT, Missing}}(undef, 4), -1)
+            @test parent(CUDA.cudaconvert(union_ssoa)) isa CUDA.CuDeviceArray
+        end
     end
 
     @testset "Field initialization" begin
