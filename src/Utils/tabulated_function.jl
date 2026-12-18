@@ -41,6 +41,30 @@ _normalize_range(range::Tuple{<:Tuple, <:Tuple, <:Tuple, <:Tuple, <:Tuple}) = ra
 _normalize_points(points::Integer, ::Val{N}) where N = ntuple(_ -> points, Val(N))
 _normalize_points(points::NTuple{N, <:Integer}, ::Val{N}) where N = points
 
+wrap_table(table::AbstractArray{<:Any, N}) where N = StaticStridesOffsetArray(table, ntuple(_ -> 0, Val(N))...)
+wrap_table(table::StaticStridesOffsetArray) = table
+
+table_element_type(::Real, FT) = FT
+table_element_type(t::Tuple, FT) = NTuple{length(t), FT}
+table_element_type(nt::NamedTuple{names}, FT) where names = NamedTuple{names, NTuple{length(names), FT}}
+
+table_float_type(::Type{T}) where T <: Real = float(T)
+table_float_type(::Type{T}) where T <: Union{Tuple, NamedTuple} = float(promote_type(fieldtypes(T)...))
+
+has_float_type(::Type{T}, ::Type{FT}) where {T, FT} = T === FT || T <: NTuple{<:Any, FT} || T <: NamedTuple{<:Any, <:NTuple{<:Any, FT}}
+
+convert_table_element(x::Real, ::Type{FT}) where FT = convert(FT, x)
+convert_table_element(x::Union{Tuple, NamedTuple}, ::Type{FT}) where FT = map(v -> convert(FT, v), x)
+
+function tabulated_axes(normalized_range, points, FT)
+    any(≤(0), points) && throw(ArgumentError("TabulatedFunction requires at least 1 point per dimension, received $points"))
+    converted_range = map(r -> (convert(FT, r[1]), convert(FT, r[2])), normalized_range)
+    inverse_Δ = map(normalized_range, points) do r, p
+        p == 1 ? zero(FT) : convert(FT, 1 / ((r[2] - r[1]) / (p - 1)))
+    end
+    return converted_range, inverse_Δ
+end
+
 #####
 ##### Constructor
 #####
@@ -122,32 +146,59 @@ function TabulatedFunction(func, arch=CPU(), FT=Oceananigans.defaults.FloatType;
     N = length(normalized_range)
     normalized_points = _normalize_points(points, Val(N))
 
-    # Compute grid spacings
-    inverse_Δ = map(normalized_range, normalized_points) do r, p
-        Δ = (r[2] - r[1]) / (p - 1)
-        convert(FT, 1 / Δ)
-    end
-
-    # Convert range tuples to FT
-    converted_range = map(r -> (convert(FT, r[1]), convert(FT, r[2])), normalized_range)
+    converted_range, inverse_Δ = tabulated_axes(normalized_range, normalized_points, FT)
 
     # Build lookup table directly on the target architecture
-    table = build_table(arch, func, converted_range, normalized_points, inverse_Δ)
+    table = wrap_table(build_table(arch, func, converted_range, normalized_points, inverse_Δ))
 
     return TabulatedFunction{N, typeof(func), typeof(table), typeof(converted_range), typeof(inverse_Δ)}(
         func, table, converted_range, inverse_Δ)
+end
+
+"""
+$(SIGNATURES)
+
+Construct a `TabulatedFunction` from a precomputed 1D–5D array `data` over `range`,
+moving `data` onto `arch`. `data` may have scalar, `NTuple`, or `NamedTuple` elements.
+
+# Examples
+
+```jldoctest
+using Oceananigans.Utils: TabulatedFunction
+
+data = [(x, 2x) for x in range(0, 1, length=11)]
+f = TabulatedFunction(data; range=(0, 1))
+f(0.25)
+
+# output
+(0.25, 0.5)
+```
+"""
+function TabulatedFunction(data::AbstractArray{T, N}, arch=CPU(), FT=table_float_type(T); range) where {T, N}
+    1 ≤ N ≤ 5 || throw(ArgumentError("TabulatedFunction supports 1 to 5 dimensions, received $N"))
+    normalized_range = _normalize_range(range)
+    length(normalized_range) == N || throw(ArgumentError("range must have $N axes to match data, received $(length(normalized_range))"))
+
+    converted_range, inverse_Δ = tabulated_axes(normalized_range, size(data), FT)
+    converted_data = has_float_type(T, FT) ? data : map(x -> convert_table_element(x, FT), data)
+    table = wrap_table(on_architecture(arch, converted_data))
+
+    return TabulatedFunction{N, Nothing, typeof(table), typeof(converted_range), typeof(inverse_Δ)}(
+        nothing, table, converted_range, inverse_Δ)
 end
 
 #####
 ##### Table building kernels
 #####
 
+@inline table_coordinate(lower, index, inverse_spacing) = ifelse(iszero(inverse_spacing), lower, lower + (index - 1) / inverse_spacing)
+
 @kernel function _build_table_1d_kernel!(table, func, range, inverse_Δ)
     i = @index(Global)
     @inbounds begin
         x_min = range[1][1]
         inv_Δx = inverse_Δ[1]
-        table[i] = func(x_min + (i - 1) / inv_Δx)
+        table[i] = convert(eltype(table), func(table_coordinate(x_min, i, inv_Δx)))
     end
 end
 
@@ -157,8 +208,8 @@ end
         x_rng, y_rng = range
         x_min, y_min = x_rng[1], y_rng[1]
         inv_Δx, inv_Δy = inverse_Δ
-        table[i, j] = func(x_min + (i - 1) / inv_Δx,
-                           y_min + (j - 1) / inv_Δy)
+        table[i, j] = convert(eltype(table), func(table_coordinate(x_min, i, inv_Δx),
+                                                  table_coordinate(y_min, j, inv_Δy)))
     end
 end
 
@@ -168,9 +219,9 @@ end
         x_rng, y_rng, z_rng = range
         x_min, y_min, z_min = x_rng[1], y_rng[1], z_rng[1]
         inv_Δx, inv_Δy, inv_Δz = inverse_Δ
-        table[i, j, k] = func(x_min + (i - 1) / inv_Δx,
-                              y_min + (j - 1) / inv_Δy,
-                              z_min + (k - 1) / inv_Δz)
+        table[i, j, k] = convert(eltype(table), func(table_coordinate(x_min, i, inv_Δx),
+                                                     table_coordinate(y_min, j, inv_Δy),
+                                                     table_coordinate(z_min, k, inv_Δz)))
     end
 end
 
@@ -180,10 +231,10 @@ end
         x_rng, y_rng, z_rng, w_rng = range
         x_min, y_min, z_min, w_min = x_rng[1], y_rng[1], z_rng[1], w_rng[1]
         inv_Δx, inv_Δy, inv_Δz, inv_Δw = inverse_Δ
-        table[i, j, k, l] = func(x_min + (i - 1) / inv_Δx,
-                                  y_min + (j - 1) / inv_Δy,
-                                  z_min + (k - 1) / inv_Δz,
-                                  w_min + (l - 1) / inv_Δw)
+        table[i, j, k, l] = convert(eltype(table), func(table_coordinate(x_min, i, inv_Δx),
+                                                        table_coordinate(y_min, j, inv_Δy),
+                                                        table_coordinate(z_min, k, inv_Δz),
+                                                        table_coordinate(w_min, l, inv_Δw)))
     end
 end
 
@@ -193,11 +244,11 @@ end
         r₁, r₂, r₃, r₄, r₅ = range
         x₁, x₂, x₃, x₄, x₅ = r₁[1], r₂[1], r₃[1], r₄[1], r₅[1]
         d₁, d₂, d₃, d₄, d₅ = inverse_Δ
-        table[i, j, k, l, m] = func(x₁ + (i - 1) / d₁,
-                                     x₂ + (j - 1) / d₂,
-                                     x₃ + (k - 1) / d₃,
-                                     x₄ + (l - 1) / d₄,
-                                     x₅ + (m - 1) / d₅)
+        table[i, j, k, l, m] = convert(eltype(table), func(table_coordinate(x₁, i, d₁),
+                                                           table_coordinate(x₂, j, d₂),
+                                                           table_coordinate(x₃, k, d₃),
+                                                           table_coordinate(x₄, l, d₄),
+                                                           table_coordinate(x₅, m, d₅)))
     end
 end
 
@@ -205,210 +256,103 @@ end
 ##### Table builders for each dimensionality
 #####
 
-function build_table(arch, func, range::NTuple{1}, points::NTuple{1}, inverse_Δ)
-    dev = device(arch)
+function allocate_table(arch, func, range, points, inverse_Δ)
     FT = eltype(inverse_Δ)
-    table = KernelInterface.zeros(dev, FT, points...)
-    kernel! = _build_table_1d_kernel!(dev, 256)
+    sample = func(map(first, range)...)
+    E = table_element_type(sample, FT)
+    return KernelInterface.allocate(device(arch), E, points...)
+end
+
+function build_table(arch, func, range::NTuple{1}, points::NTuple{1}, inverse_Δ)
+    table = allocate_table(arch, func, range, points, inverse_Δ)
+    kernel! = _build_table_1d_kernel!(device(arch), 256)
     kernel!(table, func, range, inverse_Δ; ndrange=points)
     return table
 end
 
 function build_table(arch, func, range::NTuple{2}, points::NTuple{2}, inverse_Δ)
-    dev = device(arch)
-    FT = eltype(inverse_Δ)
-    table = KernelInterface.zeros(dev, FT, points...)
-    kernel! = _build_table_2d_kernel!(dev, (16, 16))
+    table = allocate_table(arch, func, range, points, inverse_Δ)
+    kernel! = _build_table_2d_kernel!(device(arch), (16, 16))
     kernel!(table, func, range, inverse_Δ; ndrange=points)
     return table
 end
 
 function build_table(arch, func, range::NTuple{3}, points::NTuple{3}, inverse_Δ)
-    dev = device(arch)
-    FT = eltype(inverse_Δ)
-    table = KernelInterface.zeros(dev, FT, points...)
-    kernel! = _build_table_3d_kernel!(dev, (8, 8, 8))
+    table = allocate_table(arch, func, range, points, inverse_Δ)
+    kernel! = _build_table_3d_kernel!(device(arch), (8, 8, 8))
     kernel!(table, func, range, inverse_Δ; ndrange=points)
     return table
 end
 
 function build_table(arch, func, range::NTuple{4}, points::NTuple{4}, inverse_Δ)
-    dev = device(arch)
-    FT = eltype(inverse_Δ)
-    table = KernelInterface.zeros(dev, FT, points...)
-    kernel! = _build_table_4d_kernel!(dev, (4, 4, 4, 4))
+    table = allocate_table(arch, func, range, points, inverse_Δ)
+    kernel! = _build_table_4d_kernel!(device(arch), (4, 4, 4, 4))
     kernel!(table, func, range, inverse_Δ; ndrange=points)
     return table
 end
 
 function build_table(arch, func, range::NTuple{5}, points::NTuple{5}, inverse_Δ)
-    dev = device(arch)
-    FT = eltype(inverse_Δ)
-    table = KernelInterface.zeros(dev, FT, points...)
-    kernel! = _build_table_5d_kernel!(dev, (4, 4, 4, 4, 4))
+    table = allocate_table(arch, func, range, points, inverse_Δ)
+    kernel! = _build_table_5d_kernel!(device(arch), (4, 4, 4, 4, 4))
     kernel!(table, func, range, inverse_Δ; ndrange=points)
     return table
 end
 
-# Interpolation utilities (interpolator, _interpolate, ϕ₁-ϕ₈) are defined in interpolation.jl
-
 #####
-##### Evaluation: 1D linear interpolation
+##### Evaluation & prepared interpolation
 #####
 
-@inline function (f::TabulatedFunction1D)(x)
-    x_min, x_max = f.range[1]
-    x_clamped = clamp(x, x_min, x_max)
-
-    fractional_idx = (x_clamped - x_min) * f.inverse_Δ[1]
-    i⁻, i⁺, ξ = interpolator(fractional_idx)
-
-    n = length(f.table)
-    i⁻ = i⁻ + 1
-    i⁺ = min(i⁺ + 1, n)
-
-    return _interpolate(f.table, (i⁻, i⁺, ξ))
+@inline function prepare_axis(coordinate, (lower, upper), inverse_spacing, length::Int32)
+    clamped = clamp(coordinate, lower, upper)
+    fractional = (clamped - lower) * inverse_spacing
+    length == Int32(1) && return Int32(0), ifelse(isnan(coordinate), fractional, zero(fractional))
+    maximum_index = length - Int32(2)
+    safe_fractional = ifelse(isnan(fractional), zero(fractional), fractional)
+    index = Base.unsafe_trunc(Int32, safe_fractional)
+    at_upper = (coordinate >= upper) | (index > maximum_index)
+    clamped_index = ifelse(at_upper, maximum_index, max(Int32(0), index))
+    fraction = ifelse(at_upper, one(fractional), fractional - clamped_index)
+    return clamped_index, fraction
 end
 
-#####
-##### Evaluation: 2D bilinear interpolation
-#####
+"""
+$(TYPEDSIGNATURES)
 
-@inline function (f::TabulatedFunction2D)(x, y)
-    x_min, x_max = f.range[1]
-    y_min, y_max = f.range[2]
+Precompute a [`PreparedInterpolation`](@ref) bracket for coordinates `x...` on the axes
+of `f`. The returned bracket can be reused to evaluate any co-indexed
+[`TabulatedFunction`](@ref) with `g(p)` without repeating clamping or index arithmetic.
 
-    x_clamped = clamp(x, x_min, x_max)
-    y_clamped = clamp(y, y_min, y_max)
+# Examples
 
-    frac_i = (x_clamped - x_min) * f.inverse_Δ[1]
-    frac_j = (y_clamped - y_min) * f.inverse_Δ[2]
+```jldoctest
+using Oceananigans.Utils: TabulatedFunction, prepare_interpolation
 
-    i⁻, i⁺, ξ = interpolator(frac_i)
-    j⁻, j⁺, η = interpolator(frac_j)
+f = TabulatedFunction(x -> x; range=(0, 1), points=11)
+g = TabulatedFunction(x -> 2x; range=(0, 1), points=11)
+p = prepare_interpolation(f, 0.25)
+(f(p), g(p))
 
-    nx, ny = size(f.table)
-    i⁻ = i⁻ + 1
-    i⁺ = min(i⁺ + 1, nx)
-    j⁻ = j⁻ + 1
-    j⁺ = min(j⁺ + 1, ny)
-
-    return _interpolate(f.table, (i⁻, i⁺, ξ), (j⁻, j⁺, η))
+# output
+(0.25, 0.5)
+```
+"""
+@inline function prepare_interpolation(f::TabulatedFunction{N}, x::Vararg{Number, N}) where N
+    dims = size(f.table)
+    points = map(Int32, dims)
+    strides = unit_strides(dims, Int32(1))
+    prepared = ntuple(Val(N)) do d
+        @inbounds prepare_axis(x[d], f.range[d], f.inverse_Δ[d], points[d])
+    end
+    indices = map(first, prepared)
+    raw_fractions = map(last, prepared)
+    FT = promote_type(map(typeof, raw_fractions)...)
+    fractions = map(FT, raw_fractions)
+    base = foldl(+, map(*, indices, strides); init=Int32(1))
+    return PreparedInterpolation{N, typeof(base), FT}(base, fractions)
 end
 
-#####
-##### Evaluation: 3D trilinear interpolation
-#####
-
-@inline function (f::TabulatedFunction3D)(x, y, z)
-    x_min, x_max = f.range[1]
-    y_min, y_max = f.range[2]
-    z_min, z_max = f.range[3]
-
-    x_clamped = clamp(x, x_min, x_max)
-    y_clamped = clamp(y, y_min, y_max)
-    z_clamped = clamp(z, z_min, z_max)
-
-    frac_i = (x_clamped - x_min) * f.inverse_Δ[1]
-    frac_j = (y_clamped - y_min) * f.inverse_Δ[2]
-    frac_k = (z_clamped - z_min) * f.inverse_Δ[3]
-
-    i⁻, i⁺, ξ = interpolator(frac_i)
-    j⁻, j⁺, η = interpolator(frac_j)
-    k⁻, k⁺, ζ = interpolator(frac_k)
-
-    nx, ny, nz = size(f.table)
-    i⁻ = i⁻ + 1
-    i⁺ = min(i⁺ + 1, nx)
-    j⁻ = j⁻ + 1
-    j⁺ = min(j⁺ + 1, ny)
-    k⁻ = k⁻ + 1
-    k⁺ = min(k⁺ + 1, nz)
-
-    return _interpolate(f.table, (i⁻, i⁺, ξ), (j⁻, j⁺, η), (k⁻, k⁺, ζ))
-end
-
-#####
-##### Evaluation: 4D quadrilinear interpolation
-#####
-
-@inline function (f::TabulatedFunction4D)(x, y, z, w)
-    x_min, x_max = f.range[1]
-    y_min, y_max = f.range[2]
-    z_min, z_max = f.range[3]
-    w_min, w_max = f.range[4]
-
-    x_clamped = clamp(x, x_min, x_max)
-    y_clamped = clamp(y, y_min, y_max)
-    z_clamped = clamp(z, z_min, z_max)
-    w_clamped = clamp(w, w_min, w_max)
-
-    frac_i = (x_clamped - x_min) * f.inverse_Δ[1]
-    frac_j = (y_clamped - y_min) * f.inverse_Δ[2]
-    frac_k = (z_clamped - z_min) * f.inverse_Δ[3]
-    frac_l = (w_clamped - w_min) * f.inverse_Δ[4]
-
-    i⁻, i⁺, ξ = interpolator(frac_i)
-    j⁻, j⁺, η = interpolator(frac_j)
-    k⁻, k⁺, ζ = interpolator(frac_k)
-    l⁻, l⁺, θ = interpolator(frac_l)
-
-    nx, ny, nz, nw = size(f.table)
-    i⁻ = i⁻ + 1
-    i⁺ = min(i⁺ + 1, nx)
-    j⁻ = j⁻ + 1
-    j⁺ = min(j⁺ + 1, ny)
-    k⁻ = k⁻ + 1
-    k⁺ = min(k⁺ + 1, nz)
-    l⁻ = l⁻ + 1
-    l⁺ = min(l⁺ + 1, nw)
-
-    return _interpolate(f.table, (i⁻, i⁺, ξ), (j⁻, j⁺, η), (k⁻, k⁺, ζ), (l⁻, l⁺, θ))
-end
-
-#####
-##### Evaluation: 5D quintilinear interpolation
-#####
-
-@inline function (f::TabulatedFunction5D)(x₁, x₂, x₃, x₄, x₅)
-    a₁, b₁ = f.range[1]
-    a₂, b₂ = f.range[2]
-    a₃, b₃ = f.range[3]
-    a₄, b₄ = f.range[4]
-    a₅, b₅ = f.range[5]
-
-    c₁ = clamp(x₁, a₁, b₁)
-    c₂ = clamp(x₂, a₂, b₂)
-    c₃ = clamp(x₃, a₃, b₃)
-    c₄ = clamp(x₄, a₄, b₄)
-    c₅ = clamp(x₅, a₅, b₅)
-
-    frac_i = (c₁ - a₁) * f.inverse_Δ[1]
-    frac_j = (c₂ - a₂) * f.inverse_Δ[2]
-    frac_k = (c₃ - a₃) * f.inverse_Δ[3]
-    frac_l = (c₄ - a₄) * f.inverse_Δ[4]
-    frac_m = (c₅ - a₅) * f.inverse_Δ[5]
-
-    i⁻, i⁺, ξ = interpolator(frac_i)
-    j⁻, j⁺, η = interpolator(frac_j)
-    k⁻, k⁺, ζ = interpolator(frac_k)
-    l⁻, l⁺, θ = interpolator(frac_l)
-    m⁻, m⁺, ψ = interpolator(frac_m)
-
-    n₁, n₂, n₃, n₄, n₅ = size(f.table)
-    i⁻ = i⁻ + 1
-    i⁺ = min(i⁺ + 1, n₁)
-    j⁻ = j⁻ + 1
-    j⁺ = min(j⁺ + 1, n₂)
-    k⁻ = k⁻ + 1
-    k⁺ = min(k⁺ + 1, n₃)
-    l⁻ = l⁻ + 1
-    l⁺ = min(l⁺ + 1, n₄)
-    m⁻ = m⁻ + 1
-    m⁺ = min(m⁺ + 1, n₅)
-
-    return _interpolate(f.table, (i⁻, i⁺, ξ), (j⁻, j⁺, η), (k⁻, k⁺, ζ), (l⁻, l⁺, θ), (m⁻, m⁺, ψ))
-end
+@inline (f::TabulatedFunction{N})(p::PreparedInterpolation{N}) where N = _interpolate(f.table, p)
+@inline (f::TabulatedFunction{N})(x::Vararg{Number, N}) where N = _interpolate(f.table, prepare_interpolation(f, x...))
 
 #####
 ##### GPU/architecture support

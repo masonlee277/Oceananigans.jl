@@ -254,4 +254,42 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
+const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
+const CachedTableVec128 = Union{NTuple{4, Float32}, NTuple{2, Float64}}
+const CachedTableVec128Ptr = Union{Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},
+                                   Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}}
+
+# Single base pointer + immediate-offset read-only loads for scalar and packed lookup tables
+@inline UT.table_base(A::CuDeviceArray{T, N, CUDA.AS.Global}, base::Integer) where {T <: CachedTableScalar, N} = pointer(A, base)
+
+# Pack NTuple{2, Float32} as UInt64 so unsafe_cached_load emits ld.global.nc.b64 instead of uncached v2.b32
+@inline function UT.table_base(A::CuDeviceArray{NTuple{2, Float32}, N, CUDA.AS.Global}, base::Integer) where N
+    return reinterpret(Core.LLVMPtr{UInt64, CUDA.AS.Global}, pointer(A, base))
+end
+
+@inline function UT.table_base(A::CuDeviceArray{T, N, CUDA.AS.Global}, base::Integer) where {T <: CachedTableVec128, N}
+    return reinterpret(Core.LLVMPtr{NTuple{fieldcount(T), VecElement{eltype(T)}}, CUDA.AS.Global}, pointer(A, base))
+end
+
+@inline function UT.table_load(ptr::Core.LLVMPtr{T, CUDA.AS.Global}, offset::Integer) where {T <: Union{Float32, Float64}}
+    return CUDA.unsafe_cached_load(ptr, Int(offset) + 1, Val(sizeof(T)))
+end
+
+@inline function UT.table_load(ptr::Core.LLVMPtr{UInt64, CUDA.AS.Global}, offset::Integer)
+    bits = CUDA.unsafe_cached_load(ptr, Int(offset) + 1, Val(8))
+    return (reinterpret(Float32, bits % UInt32), reinterpret(Float32, (bits >> 32) % UInt32))
+end
+
+@inline function UT.table_load(ptr::CachedTableVec128Ptr, offset::Integer)
+    return map(x -> x.value, CUDA.unsafe_cached_load(ptr, Int(offset) + 1, Val(16)))
+end
+
+@inline function UT.table_load(ptr::Core.LLVMPtr{NTuple{4, Float64}, CUDA.AS.Global}, offset::Integer)
+    p2 = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}, ptr)
+    i = 2 * Int(offset)
+    v₁ = CUDA.unsafe_cached_load(p2, i + 1, Val(16))
+    v₂ = CUDA.unsafe_cached_load(p2, i + 2, Val(16))
+    return (v₁[1].value, v₁[2].value, v₂[1].value, v₂[2].value)
+end
+
 end # module OceananigansCUDAExt
