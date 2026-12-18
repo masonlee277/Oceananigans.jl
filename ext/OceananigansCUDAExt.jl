@@ -21,6 +21,7 @@ using Base.Libc.Libdl: dllist, dlopen, dlsym
 using KernelAbstractions: KernelAbstractions
 using SparseArrays: SparseMatrixCSC
 
+using Oceananigans.Advection: Advection as AD
 using Oceananigans.Architectures: Architectures as AC
 using Oceananigans.BoundaryConditions: BoundaryConditions as BC
 using Oceananigans.DistributedComputations: DistributedComputations as DC, Distributed
@@ -202,6 +203,8 @@ end
 @inline UT.sync_device!(::CuDevice)      = CUDA.synchronize()
 @inline UT.sync_device!(::CUDAGPU)       = CUDA.synchronize()
 @inline UT.sync_device!(::CUDABackend)   = CUDA.synchronize()
+
+AD._advection_workgroup(::CUDAGPU) = Val((32, 4))
 
 # MPI needs the event's context bound to the thread that posts (for CUDA IPC)
 struct ContextEvent
