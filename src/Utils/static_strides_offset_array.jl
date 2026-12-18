@@ -52,12 +52,14 @@ end
 @inline Base.checkbounds(a::SSOA, I...) = (checkbounds(Bool, a, I...) || throw_ssoa_boundserror(a, I); nothing)
 Base.dropdims(a::SSOA; dims) = StaticStridesOffsetArray(dropdims(parent(a); dims), OffsetArrays.offsets(a)[setdiff(1:ndims(a), dims)]...)
 
-@inline function Base.getindex(a::SSOA{T, N, S, O, <:DenseArray}, I::Vararg{Int, N}) where {T, N, S, O}
+const IntegerIndex = Union{Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128}
+
+@inline function Base.getindex(a::SSOA{T, N, S, O, <:DenseArray}, I::Vararg{IntegerIndex, N}) where {T, N, S, O}
     @boundscheck checkbounds(a, I...)
     return @inbounds parent(a)[linear_index(a, I)]
 end
 
-@inline function Base.setindex!(a::SSOA{T, N, S, O, <:DenseArray}, v, I::Vararg{Int, N}) where {T, N, S, O}
+@inline function Base.setindex!(a::SSOA{T, N, S, O, <:DenseArray}, v, I::Vararg{IntegerIndex, N}) where {T, N, S, O}
     @boundscheck checkbounds(a, I...)
     @inbounds parent(a)[linear_index(a, I)] = v
     return a
