@@ -14,7 +14,7 @@ export apply_regionally!, construct_regionally, @apply_regionally, MultiRegionOb
 export isregional, getregion, _getregion, regions, sync_device!, @regional
 export newton_div, NormalDivision, ConvertingDivision, BackendOptimizedDivision
 export f32_safe_cbrt
-export TabulatedFunction
+export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
 
@@ -75,9 +75,9 @@ include("multi_region_transformation.jl")
 include("sum_of_arrays.jl")
 include("newton_div.jl")
 include("f32_safe_cbrt.jl")
+include("static_strides_offset_array.jl")
 include("interpolation.jl")
 include("tabulated_function.jl")
-include("static_strides_offset_array.jl")
 include("getvalue.jl")
 
 end # module
