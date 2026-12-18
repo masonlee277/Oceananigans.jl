@@ -1,6 +1,14 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays
+using Oceananigans.Architectures: convert_to_device
+using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays,
+                          MultiRegionObject, isregional, apply_regionally!
+
+_region_noop(args...; kwargs...) = nothing
+_region_first_scaled(x; scale=1) = scale * first(x)
+_set_region_scaled!(r, x; scale=1) = (r[] = scale * x; nothing)
+isregional_allocations(x) = @allocated isregional(x)
+apply_regionally_allocations(f::F, x) where F = @allocated apply_regionally!(f, x)
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -502,6 +510,56 @@ foreach_name_allocations(counts, weights, names) =
             f5 = TabulatedFunction((a, b, c, d, e) -> a + b + c + d + e; range=((0,1), (0,1), (0,1), (0,1), (0,1)))
             @test f5 isa TabulatedFunction5D
             =#
+        end
+    end
+
+    @testset "isregional and apply_regionally!" begin
+        names40 = ntuple(i -> Symbol(:f, i), Val(40))
+        vals40 = ntuple(i -> iseven(i) ? Float64(i) : i, Val(40))
+        nt40 = NamedTuple{names40}(vals40)
+        nt40_regional = merge(nt40, (; regional = MultiRegionObject((1, 2))))
+
+        @test @inferred(isregional(nt40)) === false
+        @test @inferred(isregional(vals40)) === false
+        @test @inferred(isregional(nt40_regional)) === true
+        @test @inferred(isregional(values(nt40_regional))) === true
+
+        isregional_allocations(nt40)
+        isregional_allocations(vals40)
+        @test isregional_allocations(nt40) == 0
+        @test isregional_allocations(vals40) == 0
+
+        apply_regionally_allocations(_region_noop, nt40)
+        @test apply_regionally_allocations(_region_noop, nt40) == 0
+        @test apply_regionally!(_region_first_scaled, nt40) == 1
+        @test apply_regionally!(_region_first_scaled, nt40; scale=3) == 3
+
+        out = MultiRegionObject((Ref(0), Ref(0)))
+        apply_regionally!(_set_region_scaled!, out, MultiRegionObject((2, 5)))
+        @test (out.regional_objects[1][], out.regional_objects[2][]) == (2, 5)
+
+        apply_regionally!(_set_region_scaled!, out, MultiRegionObject((2, 5)); scale=MultiRegionObject((3, 4)))
+        @test (out.regional_objects[1][], out.regional_objects[2][]) == (6, 20)
+
+        f_mro = MultiRegionObject(((r, x; scale=1) -> (r[] = scale * x + 1; nothing),
+                                   (r, x; scale=1) -> (r[] = scale * x + 2; nothing)))
+        apply_regionally!(f_mro, out, MultiRegionObject((10, 20)))
+        @test (out.regional_objects[1][], out.regional_objects[2][]) == (11, 22)
+
+        apply_regionally!(f_mro, out, MultiRegionObject((10, 20)); scale=MultiRegionObject((2, 3)))
+        @test (out.regional_objects[1][], out.regional_objects[2][]) == (21, 62)
+
+        for arch in archs
+            @test convert_to_device(arch, nt40) === nt40
+
+            grid = RectilinearGrid(arch; size=(2, 2, 2), extent=(1, 1, 1))
+            f_center = CenterField(grid)
+            fields40 = NamedTuple{names40}(ntuple(_ -> f_center, Val(40)))
+            converted_fields = convert_to_device(arch, fields40)
+            converted_single = convert_to_device(arch, f_center)
+            @test keys(converted_fields) == names40
+            @test typeof(first(converted_fields)) == typeof(converted_single)
+            @test typeof(last(converted_fields)) == typeof(converted_single)
         end
     end
 end

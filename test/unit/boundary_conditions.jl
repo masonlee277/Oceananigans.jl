@@ -9,6 +9,10 @@ using Oceananigans.Grids: Pole, with_halo
 
 simple_bc(ξ, η, t) = exp(ξ) * cos(η) * sin(t)
 
+compute_x_bcs_allocations(Gc, c, arch, clock, fields) = @allocated compute_x_bcs!(Gc, c, arch, clock, fields)
+compute_y_bcs_allocations(Gc, c, arch, clock, fields) = @allocated compute_y_bcs!(Gc, c, arch, clock, fields)
+compute_z_bcs_allocations(Gc, c, arch, clock, fields) = @allocated compute_z_bcs!(Gc, c, arch, clock, fields)
+
 function can_instantiate_boundary_condition(bc, C, FT=Float64, ArrayType=Array)
     success = try
         bc(C, FT, ArrayType)
@@ -596,5 +600,40 @@ end
         @test_throws ArgumentError FieldBoundaryConditions(grid, loc; top=GradientBoundaryCondition(view(ρ, 1:2, :, Nz)))
         @test_throws ArgumentError FieldBoundaryConditions(grid, loc; top=GradientBoundaryCondition(view(ρ, 2, 2:3, Nz)))
         @test_throws ArgumentError FieldBoundaryConditions(grid, loc; top=ValueBoundaryCondition(view(cᵗ, 1:2, :, :)))
+    end
+
+    @testset "Flux BC dispatch allocations [$(typeof(arch))]" for arch in archs
+        grid = RectilinearGrid(arch; size=(4, 4, 4), extent=(1, 1, 1), topology=(Bounded, Bounded, Bounded))
+        Gc = CenterField(grid)
+        c_noflux = CenterField(grid)
+        clock = (; time = 0.0)
+        names16 = ntuple(i -> Symbol(:c, i), Val(16))
+        model_fields = NamedTuple{names16}(ntuple(_ -> c_noflux, Val(16)))
+
+        compute_x_bcs_allocations(Gc, c_noflux, arch, clock, model_fields)
+        compute_y_bcs_allocations(Gc, c_noflux, arch, clock, model_fields)
+        compute_z_bcs_allocations(Gc, c_noflux, arch, clock, model_fields)
+        @test compute_x_bcs_allocations(Gc, c_noflux, arch, clock, model_fields) == 0
+        @test compute_y_bcs_allocations(Gc, c_noflux, arch, clock, model_fields) == 0
+        @test compute_z_bcs_allocations(Gc, c_noflux, arch, clock, model_fields) == 0
+
+        loc = (Center(), Center(), Center())
+        flux_bcs = FieldBoundaryConditions(grid, loc;
+                                           west   = FluxBoundaryCondition(1.0),
+                                           east   = FluxBoundaryCondition(1.0),
+                                           south  = FluxBoundaryCondition(1.0),
+                                           north  = FluxBoundaryCondition(1.0),
+                                           bottom = FluxBoundaryCondition(1.0),
+                                           top    = FluxBoundaryCondition(1.0))
+        c_flux = CenterField(grid; boundary_conditions=flux_bcs)
+
+        for (compute_bcs!, dim) in ((compute_x_bcs!, 1), (compute_y_bcs!, 2), (compute_z_bcs!, 3))
+            fill!(Gc, 0)
+            compute_bcs!(Gc, c_flux, arch, clock, model_fields)
+            G = Array(interior(Gc))
+            @test all(==(4.0),  selectdim(G, dim, 1))
+            @test all(==(-4.0), selectdim(G, dim, 4))
+            @test all(==(0.0),  selectdim(G, dim, 2:3))
+        end
     end
 end

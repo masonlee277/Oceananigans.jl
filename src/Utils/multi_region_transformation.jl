@@ -104,9 +104,15 @@ end
 @inline isregional(a)                   = false
 @inline isregional(::MultiRegionObject) = true
 
-@inline isregional(::Tuple{}) = false
-@inline isregional(t::Tuple) = isregional(first(t)) || isregional(Base.tail(t))
-@inline isregional(nt::NamedTuple) = isregional(values(nt))
+@inline @generated function isregional(t::Union{Tuple, NamedTuple})
+    N = fieldcount(t)
+    N == 0 && return :(false)
+    expr = :(isregional(getfield(t, 1)))
+    for i in 2:N
+        expr = :($expr || isregional(getfield(t, $i)))
+    end
+    return expr
+end
 
 @inline regions(t::Union{Tuple, NamedTuple}) = regions(first(t))
 @inline regions(mo::MultiRegionObject) = 1:length(mo.regional_objects)
@@ -119,10 +125,18 @@ Base.parent(mo::MultiRegionObject) = construct_regionally(parent, mo)
 
 Architectures.on_architecture(arch, mo::MultiRegionObject) = MultiRegionObject(on_architecture(arch, mo.regional_objects))
 
-# `isregional(args)` and `isregional(values(kwargs))` fold to compile-time constants for
+# `isregional(args)` and `isregional(kwargs)` fold to compile-time constants for
 # non-regional arguments, so the multi-region branch is dead code (and is not inferred) for them.
-@inline function apply_regionally!(regional_func!, args...; kwargs...)
-    if isregional(args) || isregional(values(kwargs))
+@inline function apply_regionally!(regional_func!::F, args::Vararg{Any, N}) where {F, N}
+    if isregional(args)
+        return multi_region_apply!(regional_func!, args...)
+    else
+        return regional_func!(args...)
+    end
+end
+
+@inline function Core.kwcall(kwargs::NamedTuple, ::typeof(apply_regionally!), regional_func!::F, args::Vararg{Any, N}) where {F, N}
+    if isregional(args) || isregional(kwargs)
         return multi_region_apply!(regional_func!, args...; kwargs...)
     else
         return regional_func!(args...; kwargs...)
@@ -145,19 +159,27 @@ end
 # For `MultiRegionObject` calls (think kernels with different sizes for different regions)
 # we also `getregion` for the function. Since the function itself is multiregional we do not
 # need to check if the call is single region or not.
-@inline function apply_regionally!(regional_func!::MultiRegionObject, args...; kwargs...)
+@inline function apply_regionally!(regional_func!::MultiRegionObject, args::Vararg{Any, N}) where N
     R = regions(regional_func!)
     for r in R
-        getregion(regional_func!, r)(map(Base.Fix2(getregion, r), args)...; map(Base.Fix2(getregion, r), values(kwargs))...)
+        getregion(regional_func!, r)(map(Base.Fix2(getregion, r), args)...)
     end
     return nothing
 end
 
-@inline construct_regionally(regional_func::Base.Callable, args...; kwargs...) =
+@inline function Core.kwcall(kwargs::NamedTuple, ::typeof(apply_regionally!), regional_func!::MultiRegionObject, args::Vararg{Any, N}) where N
+    R = regions(regional_func!)
+    for r in R
+        getregion(regional_func!, r)(map(Base.Fix2(getregion, r), args)...; map(Base.Fix2(getregion, r), kwargs)...)
+    end
+    return nothing
+end
+
+@inline construct_regionally(regional_func::F, args::Vararg{Any, N}; kwargs...) where {F<:Base.Callable, N} =
     construct_regionally(1, regional_func, args...; kwargs...)
 
 # For functions with return statements -> BLOCKING! (use as seldom as possible)
-@inline function construct_regionally(Nreturns::Int, regional_func::Base.Callable, args...; kwargs...)
+@inline function construct_regionally(Nreturns::Int, regional_func::F, args::Vararg{Any, N}; kwargs...) where {F<:Base.Callable, N}
     if isregional(args) || isregional(values(kwargs))
         return multi_region_construct(Nreturns, regional_func, args...; kwargs...)
     else
