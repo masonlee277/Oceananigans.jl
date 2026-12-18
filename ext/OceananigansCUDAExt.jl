@@ -102,6 +102,7 @@ Base.size(::StaticDeviceArray{T, N, S}) where {T, N, S} = S
 Base.IndexStyle(::Type{<:StaticDeviceArray}) = IndexLinear()
 Base.elsize(::Type{<:StaticDeviceArray{T}}) where {T} = aligned_sizeof(T)
 Base.pointer(a::StaticDeviceArray) = a.ptr
+@inline Base.pointer(a::StaticDeviceArray{T}, i::Integer) where {T} = a.ptr + (Int(i) - 1) * aligned_sizeof(T)
 Base.unsafe_convert(::Type{Core.LLVMPtr{T, AS}}, a::StaticDeviceArray{T, <:Any, <:Any, AS}) where {T, AS} = a.ptr
 Base.show(io::IO, a::StaticDeviceArray{T, N, S}) where {T, N, S} = print(io, join(S, '×'), " StaticDeviceArray{", T, "} at ", repr(UInt(a.ptr)))
 Base.show(io::IO, ::MIME"text/plain", a::StaticDeviceArray) = show(io, a)
@@ -268,20 +269,21 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
+const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
 const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
 const CachedTableVec128 = Union{NTuple{4, Float32}, NTuple{2, Float64}}
 const CachedTableVec128Ptr = Union{Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},
                                    Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}}
 
 # Single base pointer + immediate-offset read-only loads for scalar and packed lookup tables
-@inline UT.table_base(A::CuDeviceArray{T, N, CUDA.AS.Global}, base::Integer) where {T <: CachedTableScalar, N} = pointer(A, base)
+@inline UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableScalar, N} = pointer(A, base)
 
 # Pack NTuple{2, Float32} as UInt64 so unsafe_cached_load emits ld.global.nc.b64 instead of uncached v2.b32
-@inline function UT.table_base(A::CuDeviceArray{NTuple{2, Float32}, N, CUDA.AS.Global}, base::Integer) where N
+@inline function UT.table_base(A::GlobalDeviceArray{NTuple{2, Float32}, N}, base::Integer) where N
     return reinterpret(Core.LLVMPtr{UInt64, CUDA.AS.Global}, pointer(A, base))
 end
 
-@inline function UT.table_base(A::CuDeviceArray{T, N, CUDA.AS.Global}, base::Integer) where {T <: CachedTableVec128, N}
+@inline function UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableVec128, N}
     return reinterpret(Core.LLVMPtr{NTuple{fieldcount(T), VecElement{eltype(T)}}, CUDA.AS.Global}, pointer(A, base))
 end
 
