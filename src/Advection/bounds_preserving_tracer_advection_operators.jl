@@ -145,10 +145,12 @@ function update_bounds_preserving_limiter!(scheme::BoundsPreservingWENO, grid, c
     return nothing
 end
 
+@inline rescaled_reconstruction(ĉ, cᵢ, θᵢ) = θᵢ * (ĉ - cᵢ) + cᵢ
+
 @inline function rescaled_reconstruction(ĉ, i, j, k, grid, θ, c)
     cᵢ = @inbounds c[i, j, k]
     θᵢ = @inbounds θ[i, j, k]
-    return θᵢ * (ĉ - cᵢ) + cᵢ
+    return rescaled_reconstruction(ĉ, cᵢ, θᵢ)
 end
 
 #####

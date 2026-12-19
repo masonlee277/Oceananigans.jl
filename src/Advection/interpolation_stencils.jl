@@ -105,9 +105,7 @@ end
 #
 # With data on one side of x only, every node takes the value of the node next to x with data (d = 0): active = 0 0 1 | 0 0 0 gives
 # c c c | c c c. With no data next to x the values are ψₛ.
-@inline function stencil_values(i, j, k, grid, scheme::AbstractAdvectionScheme{B}, dir, ℓ, ψ, args...) where B
-    ψₛ = ntuple(@inline(n -> getvalue(ψ, shifted_indices(i, j, k, dir, n - B - 1)..., grid, args...)), Val(2B))
-
+@inline function extrapolate_stencil(ψₛ, i, j, k, grid, scheme::AbstractAdvectionScheme{B}, dir, ℓ, ψ, args...) where B
     # Bypass the case in which the data is already available
     if every_node_has_data(i, j, k, grid, scheme, dir, ℓ)
         return ψₛ
@@ -124,6 +122,11 @@ end
         s = ifelse(n ≤ B, s⁻, s⁺)
         extrapolated_value(extrapolation, ψc[n], d[n], s, shifted_indices(i, j, k, dir, n - B - 1)..., grid, ℓ, ψ, args...)
     end
+end
+
+@inline function stencil_values(i, j, k, grid, scheme::AbstractAdvectionScheme{B}, dir, ℓ, ψ, args...) where B
+    ψₛ = ntuple(@inline(n -> getvalue(ψ, shifted_indices(i, j, k, dir, n - B - 1)..., grid, args...)), Val(2B))
+    return extrapolate_stencil(ψₛ, i, j, k, grid, scheme, dir, ℓ, ψ, args...)
 end
 
 @inline stencil_values(i, j, k, grid, ::AbstractAdvectionScheme{1}, dir, ℓ, ψ, args...) = (getvalue(ψ, shifted_indices(i, j, k, dir, -1)..., grid, args...), getvalue(ψ, i, j, k, grid, args...))
