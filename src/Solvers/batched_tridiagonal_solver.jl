@@ -134,6 +134,8 @@ Solve the batched tridiagonal system of linear equations with right hand side
 TriDiagonal Matrix Algorithm (TDMA).
 
 The result is stored in `ϕ` which must have size `(grid.Nx, grid.Ny, grid.Nz)`.
+`ϕ` and `rhs` may also be tuples of arrays of the same length, in which case all right-hand
+sides are solved in one pass sharing a single factorization and scratch array `solver.t`.
 
 The `ZDirection` sweep masks products with a zero off-diagonal, so that `0 * NaN` gives `0`
 rather than `NaN`. A `NaN` in an inactive cell of an immersed column therefore stays there
@@ -150,6 +152,11 @@ Press William, H., Teukolsky Saul, A., Vetterling William, T., & Flannery Brian,
     Numerical recipes: the art of scientific computing. Cambridge University Press
 """
 function solve!(ϕ, solver::BatchedTridiagonalSolver, rhs, args...)
+    if ϕ isa Tuple || rhs isa Tuple
+        ϕ isa Tuple && rhs isa Tuple && length(ϕ) == length(rhs) ||
+            throw(ArgumentError("Solution and right-hand-side arguments must both be tuples of the same length."))
+        isempty(ϕ) && return nothing
+    end
 
     launch_config = main_diagonal_launch_configuration(solver.tridiagonal_direction)
 
@@ -276,19 +283,61 @@ end
     solve_batched_tridiagonal_system!(m₁, m₂, N, ϕ, a, b, c, f, t, grid, p, args, tridiagonal_direction, factors)
 end
 
+@inline function solve_first_level!(i, j, k, grid, ϕ, f, p, tridiagonal_direction, args, β)
+    f₁ = get_coefficient(i, j, k, grid, f, p, tridiagonal_direction, args...)
+    ϕ⁻ = convert(eltype(ϕ), f₁ / β)
+    @inbounds ϕ[i, j, k] = ϕ⁻
+    return ϕ⁻
+end
+
+@inline solve_first_level!(i, j, k, grid, ::Tuple{}, ::Tuple{}, p, tridiagonal_direction, args, β) = ()
+
+@inline function solve_first_level!(i, j, k, grid, ϕ::Tuple, f::Tuple, p, tridiagonal_direction, args, β)
+    ϕ⁻ = solve_first_level!(i, j, k, grid, first(ϕ), first(f), p, tridiagonal_direction, args, β)
+    return (ϕ⁻, solve_first_level!(i, j, k, grid, Base.tail(ϕ), Base.tail(f), p, tridiagonal_direction, args, β)...)
+end
+
+@inline function eliminate_level!(i, j, k, grid, ϕ, f, ϕ⁻, p, tridiagonal_direction, args, aᵏ⁻¹, β)
+    fᵏ = get_coefficient(i, j, k, grid, f, p, tridiagonal_direction, args...)
+    # If the problem is not diagonally-dominant such that `β ≈ 0`,
+    # the algorithm is unstable and we store the right-hand side instead.
+    definitely_diagonally_dominant = abs(β) > 10 * eps(float_eltype(ϕ))
+    ϕ★ = (fᵏ - off_diagonal_multiply(tridiagonal_direction, aᵏ⁻¹, ϕ⁻)) / β
+    ϕᵏ = convert(eltype(ϕ), ifelse(definitely_diagonally_dominant, ϕ★, fᵏ))
+    @inbounds ϕ[i, j, k] = ϕᵏ
+    return ϕᵏ
+end
+
+@inline eliminate_level!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, p, tridiagonal_direction, args, aᵏ⁻¹, β) = ()
+
+@inline function eliminate_level!(i, j, k, grid, ϕ::Tuple, f::Tuple, ϕ⁻::Tuple, p, tridiagonal_direction, args, aᵏ⁻¹, β)
+    ϕᵏ = eliminate_level!(i, j, k, grid, first(ϕ), first(f), first(ϕ⁻), p, tridiagonal_direction, args, aᵏ⁻¹, β)
+    return (ϕᵏ, eliminate_level!(i, j, k, grid, Base.tail(ϕ), Base.tail(f), Base.tail(ϕ⁻), p, tridiagonal_direction, args, aᵏ⁻¹, β)...)
+end
+
+@inline function substitute_level!(i, j, k, ϕ, ϕ⁺, tᵏ⁺¹, tridiagonal_direction)
+    ϕᵏ = @inbounds convert(eltype(ϕ), ϕ[i, j, k] - off_diagonal_multiply(tridiagonal_direction, tᵏ⁺¹, ϕ⁺))
+    @inbounds ϕ[i, j, k] = ϕᵏ
+    return ϕᵏ
+end
+
+@inline substitute_level!(i, j, k, ::Tuple{}, ::Tuple{}, tᵏ⁺¹, tridiagonal_direction) = ()
+
+@inline function substitute_level!(i, j, k, ϕ::Tuple, ϕ⁺::Tuple, tᵏ⁺¹, tridiagonal_direction)
+    ϕᵏ = substitute_level!(i, j, k, first(ϕ), first(ϕ⁺), tᵏ⁺¹, tridiagonal_direction)
+    return (ϕᵏ, substitute_level!(i, j, k, Base.tail(ϕ), Base.tail(ϕ⁺), tᵏ⁺¹, tridiagonal_direction)...)
+end
+
 # Thomas sweep along column `(m₁, m₂)`. β, tᵏ and the last solved level are carried in local
 # variables rather than re-read from `t` and `ϕ`, which the compiler cannot prove are unaliased.
 @inline function solve_batched_tridiagonal_system!(m₁, m₂, N, ϕ, a, b, c, f, t, grid, p, args,
                                                    tridiagonal_direction, factors)
-    Φ = eltype(ϕ)
     Τ = eltype(t)
 
     @inbounds begin
         i, j, k = column_index(1, m₁, m₂, tridiagonal_direction)
         β  = pivot(i, j, k, grid, factors, b, p, tridiagonal_direction, args, zero(Τ), zero(Τ))
-        f₁ = get_coefficient(i, j, k, grid, f, p, tridiagonal_direction, args...)
-        ϕ⁻ = convert(Φ, f₁ / β)
-        ϕ[i, j, k] = ϕ⁻
+        ϕ⁻ = solve_first_level!(i, j, k, grid, ϕ, f, p, tridiagonal_direction, args, β)
 
         for n = 2:N
             i⁻, j⁻, k⁻ = column_index(n-1, m₁, m₂, tridiagonal_direction)
@@ -297,23 +346,15 @@ end
             aᵏ⁻¹ = lower_diagonal(i⁻, j⁻, k⁻, grid, factors, a, p, tridiagonal_direction, args)
             tᵏ = elimination_ratio!(t, i, j, k, factors, i⁻, j⁻, k⁻, grid, c, p, tridiagonal_direction, args, β)
             β = pivot(i, j, k, grid, factors, b, p, tridiagonal_direction, args, aᵏ⁻¹, tᵏ)
-
-            fᵏ = get_coefficient(i, j, k, grid, f, p, tridiagonal_direction, args...)
-
-            # If the problem is not diagonally-dominant such that `β ≈ 0`,
-            # the algorithm is unstable and we store the right-hand side instead.
-            definitely_diagonally_dominant = abs(β) > 10 * eps(float_eltype(ϕ))
-            ϕ★ = (fᵏ - off_diagonal_multiply(tridiagonal_direction, aᵏ⁻¹, ϕ⁻)) / β
-            ϕ⁻ = convert(Φ, ifelse(definitely_diagonally_dominant, ϕ★, fᵏ))
-            ϕ[i, j, k] = ϕ⁻
+            ϕ⁻ = eliminate_level!(i, j, k, grid, ϕ, f, ϕ⁻, p, tridiagonal_direction, args, aᵏ⁻¹, β)
         end
 
         ϕ⁺ = ϕ⁻
         for n = N-1:-1:1
             i,  j,  k  = column_index(n,   m₁, m₂, tridiagonal_direction)
             i⁺, j⁺, k⁺ = column_index(n+1, m₁, m₂, tridiagonal_direction)
-            ϕ⁺ = convert(Φ, ϕ[i, j, k] - off_diagonal_multiply(tridiagonal_direction, t[i⁺, j⁺, k⁺], ϕ⁺))
-            ϕ[i, j, k] = ϕ⁺
+            tᵏ⁺¹ = t[i⁺, j⁺, k⁺]
+            ϕ⁺ = substitute_level!(i, j, k, ϕ, ϕ⁺, tᵏ⁺¹, tridiagonal_direction)
         end
     end
 end
