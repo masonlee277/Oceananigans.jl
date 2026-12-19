@@ -50,4 +50,9 @@ for fill_periodic_halo! in (:fill_periodic_west_and_east_halo!, :fill_periodic_s
         ntuple(n -> (@inline; $fill_periodic_halo!(i, j, c[n], Val(N), Val(H))), Val(length(c)))
         return nothing
     end
+
+    @eval @inline function $fill_periodic_halo!(i, j, k, c::Tuple, ::Val{N}, ::Val{H}) where {N, H}
+        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], Val(N), Val(H))), Val(length(c)))
+        return nothing
+    end
 end
