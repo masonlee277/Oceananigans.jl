@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays
+using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays, with_l2_persistence
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -502,6 +502,104 @@ foreach_name_allocations(counts, weights, names) =
             f5 = TabulatedFunction((a, b, c, d, e) -> a + b + c + d + e; range=((0,1), (0,1), (0,1), (0,1), (0,1)))
             @test f5 isa TabulatedFunction5D
             =#
+        end
+    end
+
+    @testset "L2 cache persistence" begin
+        l2_return_constant() = 42
+        l2_allocations(f::F, arch, data) where F = @allocated with_l2_persistence(f, arch, data)
+
+        for arch in archs
+            data = on_architecture(arch, zeros(Float32, 64))
+            @test with_l2_persistence(l2_return_constant, arch, data) == 42
+            @test with_l2_persistence(l2_return_constant, arch, nothing) == 42
+            @test with_l2_persistence(l2_return_constant, arch, (data,)) == 42
+            @test_throws ErrorException with_l2_persistence(arch, data) do
+                error("l2-propagate")
+            end
+            @test_throws ArgumentError with_l2_persistence(l2_return_constant, arch, data; hit_ratio = -0.1f0)
+            @test_throws ArgumentError with_l2_persistence(l2_return_constant, arch, data; hit_ratio = 1.1f0)
+
+            is_cuda_gpu = arch isa GPU && device(arch) isa CUDA.CUDABackend && CUDA.functional()
+
+            if arch isa CPU || (is_cuda_gpu && CUDA.capability(CUDA.device()) < v"8.0")
+                l2_allocations(l2_return_constant, arch, data)
+                @test l2_allocations(l2_return_constant, arch, data) == 0
+            end
+
+            if is_cuda_gpu
+                slab = CUDA.zeros(Float32, 64)
+                first_half = reshape(view(slab, 1:32), 4, 8)
+                second_half = reshape(view(slab, 33:64), 4, 8)
+                separate = CUDA.zeros(Float32, 4, 8)
+                @test with_l2_persistence(l2_return_constant, arch, (first_half, second_half)) == 42
+                @test with_l2_persistence(l2_return_constant, arch, (second_half, first_half)) == 42
+                @test with_l2_persistence(l2_return_constant, arch, (first_half, separate)) == 42
+                @test with_l2_persistence(l2_return_constant, arch, OffsetArray(slab, -3)) == 42
+                @test with_l2_persistence(l2_return_constant, arch, StaticStridesOffsetArray(slab, -3)) == 42
+
+                cuda_ext = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
+                @test cuda_ext.l2_persistence_span((first_half, second_half)) == (reinterpret(CUDA.CuPtr{Cvoid}, pointer(slab)), sizeof(slab))
+                @test cuda_ext.l2_persistence_span((second_half, first_half)) == (reinterpret(CUDA.CuPtr{Cvoid}, pointer(slab)), sizeof(slab))
+                # Overlapping / duplicate slice with a gap to a third slice must not be reported as contiguous
+                first_quarter = view(slab, 1:16)
+                fourth_quarter = view(slab, 49:64)
+                span_ptr, span_bytes = cuda_ext.l2_persistence_span((first_quarter, first_quarter, fourth_quarter))
+                @test span_bytes == sizeof(first_quarter)
+                @test cuda_ext.l2_persistence_span(OffsetArray(slab, -3)) == (reinterpret(CUDA.CuPtr{Cvoid}, pointer(slab)), sizeof(slab))
+
+                function eval_table_kernel!(dst, table)
+                    i = CUDA.threadIdx().x
+                    if i <= length(dst)
+                        FT = eltype(dst)
+                        x = FT(i) / FT(17)
+                        @inbounds dst[i] = table(x, FT(0.25), FT(0.5), FT(0.75))
+                    end
+                    return nothing
+                end
+
+                code_ptx_kwargs(ver) = isdefined(CUDA, :with_l2_access_policy) ? (; arch=ver) : (; cap=ver)
+                cuda_driver = parentmodule(CUDA.isdone)
+
+                for (FT, sm75_pat, sm90_pat) in ((Float32, r"ld\.global\.nc\.(?:b32|f32)", r"ld\.global\.nc\.L2::cache_hint\.b32"),
+                                                 (Float64, r"ld\.global\.nc\.(?:b64|f64)", r"ld\.global\.nc\.L2::cache_hint\.b64"))
+                    tf4 = TabulatedFunction((x, y, z, w) -> x + y + z + w, arch, FT;
+                                            range=((0, 1), (0, 1), (0, 1), (0, 1)), points=(4, 4, 4, 4))
+                    @test with_l2_persistence(l2_return_constant, arch, tf4) == 42
+
+                    out = CUDA.zeros(FT, 16)
+                    CUDA.@cuda threads=16 eval_table_kernel!(out, tf4)
+                    out_host = Array(out)
+                    for i in 1:16
+                        @test isapprox(out_host[i], FT(i) / FT(17) + FT(1.5); atol=FT(1e-5))
+                    end
+
+                    tf_dev_t = typeof(CUDA.cudaconvert(tf4))
+                    ptx_75 = sprint(io -> CUDA.code_ptx(io, eval_table_kernel!,
+                                                        Tuple{CUDA.CuDeviceVector{FT, 1}, tf_dev_t};
+                                                        code_ptx_kwargs(v"7.5")..., kernel=true, raw=true, dump_module=true))
+                    ptx_90 = sprint(io -> CUDA.code_ptx(io, eval_table_kernel!,
+                                                        Tuple{CUDA.CuDeviceVector{FT, 1}, tf_dev_t};
+                                                        code_ptx_kwargs(v"9.0")..., kernel=true, raw=true, dump_module=true))
+                    @test !occursin("L2::cache_hint", ptx_75)
+                    @test !occursin("ld.global.nc.b8", ptx_75)
+                    @test length(collect(eachmatch(sm75_pat, ptx_75))) == 16
+                    @test length(collect(eachmatch(r"createpolicy\.fractional\.L2::evict_last\.b64", ptx_90))) == 1
+                    @test length(collect(eachmatch(sm90_pat, ptx_90))) == 16
+
+                    if isdefined(cuda_driver, :CUDA_Compiler) && isdefined(cuda_driver.CUDA_Compiler, :ptxas_path)
+                        mktempdir() do dir
+                            ptx_file = joinpath(dir, "tab.ptx")
+                            cubin_file = joinpath(dir, "tab.cubin")
+                            write(ptx_file, ptx_90)
+                            buf = IOBuffer()
+                            run(pipeline(`$(cuda_driver.CUDA_Compiler.ptxas_path) -arch=sm_90 --verbose $ptx_file -o $cubin_file`;
+                                         stdout=buf, stderr=buf))
+                            @test occursin("0 bytes spill stores, 0 bytes spill loads", String(take!(buf)))
+                        end
+                    end
+                end
+            end
         end
     end
 end

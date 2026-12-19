@@ -55,6 +55,40 @@ unparameterized_type(T::Type) = getglobal(parentmodule(T), nameof(T))
 
 function get_active_cells_map end
 
+@inline function validate_l2_hit_ratio(hit_ratio)
+    ratio = Float32(hit_ratio)
+    (zero(Float32) <= ratio <= one(Float32)) || throw(ArgumentError("hit_ratio must be in [0, 1], got $hit_ratio"))
+    return ratio
+end
+
+"""
+$(SIGNATURES)
+
+Execute `f()` while hinting to `arch` that `data` should persist in L2 cache with
+fractional hit ratio `hit_ratio ∈ [0, 1]`.
+
+Backends without L2 persistence support execute `f()` directly.
+
+# Example
+
+```jldoctest
+using Oceananigans
+using Oceananigans.Utils: with_l2_persistence
+
+data = zeros(Float32, 16)
+with_l2_persistence(CPU(), data) do
+    sum(data)
+end
+
+# output
+0.0f0
+```
+"""
+function with_l2_persistence(f::F, arch, data; hit_ratio = one(Float32)) where F
+    validate_l2_hit_ratio(hit_ratio)
+    return f()
+end
+
 #####
 ##### Include utils
 #####
