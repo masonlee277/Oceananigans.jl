@@ -1,6 +1,8 @@
 module Utils
 
 export configure_kernel, launch!, KernelParameters, kernel_time_step
+export autotune_mode, set_autotune_mode!, load_autotune_cache!, save_autotune_cache, clear_autotune_cache!
+export autotune_cache, autotune_measurements, autotuner_config
 export prettytime, pretty_filesize
 export tupleit, parenttuple, datatuple, datatuples, named_tuple
 export ordered_dict_show
@@ -62,6 +64,7 @@ function get_active_cells_map end
 include("time_discretizations.jl")
 include("prettysummary.jl")
 include("kernel_launching.jl")
+include("launch_autotuner.jl")
 include("prettytime.jl")
 include("pretty_filesize.jl")
 include("tuple_utils.jl")

@@ -328,12 +328,12 @@ Kernels run on the default stream.
 See [configure_kernel](@ref) for more information and also a list of the
 keyword arguments `kw`.
 """
-@inline launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where N = _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
+@inline launch!(arch, grid, workspec, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N} = _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
 
-@inline launch!(arch, grid, workspec::NTuple{M, Int}, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where {M, N} =
+@inline launch!(arch, grid, workspec::NTuple{M, Int}, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {M, F, N} =
     _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
 
-@inline function launch!(arch, grid, workspec_tuple::Tuple, kernel!, kernel_args::Vararg{Any, N}; kwargs...) where N
+@inline function launch!(arch, grid, workspec_tuple::Tuple, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N}
     _launch!(arch, grid, first(workspec_tuple), kernel!, kernel_args...; kwargs...)
     launch!(arch, grid, Base.tail(workspec_tuple), kernel!, kernel_args...; kwargs...)
     return nothing
@@ -341,13 +341,13 @@ end
 
 @inline launch!(arch, grid, ::Tuple{}, kernel!, kernel_args...; kwargs...) = nothing
 
-@inline launch!(arch, grid, workspec::Symbol, kernel!, kernel_args::Vararg{Any, N}; kw...) where N = _launch!(arch, grid, Val(workspec), kernel!, kernel_args...; kw...)
-@inline launch!(arch, grid, workspec::Val, kernel!, kernel_args::Vararg{Any, N}; kw...) where N = _launch!(arch, grid, workspec, kernel!, kernel_args...; kw...)
+@inline launch!(arch, grid, workspec::Symbol, kernel!::F, kernel_args::Vararg{Any, N}; kw...) where {F, N} = _launch!(arch, grid, Val(workspec), kernel!, kernel_args...; kw...)
+@inline launch!(arch, grid, workspec::Val, kernel!::F, kernel_args::Vararg{Any, N}; kw...) where {F, N} = _launch!(arch, grid, workspec, kernel!, kernel_args...; kw...)
 
 # Inner interface
-@inline function _launch!(arch, grid, workspec, kernel!, kernel_args::Vararg{Any, N};
+@inline function _launch!(arch, grid, workspec, kernel!::F, kernel_args::Vararg{Any, N};
                           exclude_periphery = false,
-                          reduced_dimensions = ()) where N
+                          reduced_dimensions = ()) where {F, N}
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
@@ -359,7 +359,11 @@ end
 
     # Don't launch kernels with no size
     if length(worksize) > 0
-        loop!(Architectures.convert_to_device(arch, kernel_args)...)
+        if AUTOTUNE_MODE[] !== :off
+            autotune_or_replay_launch!(arch, grid, kernel!, loop!, worksize, kernel_args)
+        else
+            loop!(Architectures.convert_to_device(arch, kernel_args)...)
+        end
     end
 
     return nothing
