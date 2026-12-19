@@ -24,7 +24,7 @@ using Adapt: Adapt, adapt
 using KernelAbstractions: @index, @kernel
 
 using Oceananigans: Oceananigans, defaults
-using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, on_architecture
+using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, child_architecture, on_architecture
 using Oceananigans.Grids: Grids, AbstractGrid, Center, CenterFolded, CenterFoldConnected, Closed, Connected, Face, FaceFolded,
                           FaceFoldConnected, Flat, LatitudeLongitudeGrid, Open, TwoSided,
                           connected_range, open_boundary_range, halo_size, left_domain_halo, node, Pole, right_domain_halo, λnode, φnode, λnodes, φnodes, topology
