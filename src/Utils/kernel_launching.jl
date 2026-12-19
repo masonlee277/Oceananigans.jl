@@ -399,7 +399,11 @@ end
 
     # Don't launch kernels with no size
     if length(worksize) > 0
-        loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+        if AUTOTUNE_MODE[] !== :off
+            autotune_or_replay_launch!(arch, grid, kernel!, loop!, worksize, kernel_args)
+        else
+            loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+        end
     end
 
     return nothing
