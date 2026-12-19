@@ -134,11 +134,23 @@ function can_isolate_decoupled_rows(arch, FT, Nx, Ny, Nz; garbage_end = :bottom)
                                         upper_diagonal = c)
 
     ϕ = zeros(FT, Nx, Ny, Nz) |> ArrayType
-
     solve!(ϕ, btsolver, f)
     ϕ = Array(ϕ)
 
-    return all(isfinite, ϕ[remaining]) && ϕ[remaining] ≈ expected_solution[remaining]
+    f₂ = rand(FT, Nx, Ny, Nz)
+    f₂[.!remaining] .= FT(NaN)
+    f₂ = ArrayType(f₂)
+    ϕ₂ = zeros(FT, Nx, Ny, Nz) |> ArrayType
+    solve!(ϕ₂, btsolver, f₂)
+    ϕ₂ = Array(ϕ₂)
+
+    ψ = (zeros(FT, Nx, Ny, Nz) |> ArrayType, zeros(FT, Nx, Ny, Nz) |> ArrayType)
+    solve!(ψ, btsolver, (f, f₂))
+    ψ₁, ψ₂ = Array(ψ[1]), Array(ψ[2])
+
+    return all(isfinite, ϕ[remaining]) && ϕ[remaining] ≈ expected_solution[remaining] &&
+           all(isfinite, ϕ₂[remaining]) &&
+           ψ₁[remaining] == ϕ[remaining] && ψ₂[remaining] == ϕ₂[remaining]
 end
 
 function factorized_solve_reproduces_solve(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection())
@@ -186,6 +198,36 @@ function factorized_solve_reproduces_solve(arch, FT, Nx, Ny, Nz; tridiagonal_dir
     return same
 end
 
+function multi_rhs_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; tridiagonal_direction = ZDirection(), factorized = false)
+    ArrayType = array_type(arch)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+
+    a = ArrayType(rand(FT, Nx, Ny, Nz))
+    b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
+    c = ArrayType(rand(FT, Nx, Ny, Nz))
+
+    solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c,
+                                      tridiagonal_direction, factorized)
+    factorized && compute_factorization!(solver)
+
+    rhs_tuple = ntuple(_ -> ArrayType(rand(FT, Nx, Ny, Nz)), num_rhs)
+    references = map(rhs_tuple) do f
+        ϕ = zeros(arch, FT, Nx, Ny, Nz)
+        solve!(ϕ, solver, f)
+        Array(ϕ)
+    end
+
+    # Out-of-place tuple solve
+    solutions = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
+    solve!(solutions, solver, rhs_tuple)
+
+    # In-place tuple solve
+    in_place = map(copy, rhs_tuple)
+    solve!(in_place, solver, in_place)
+
+    return all(n -> Array(solutions[n]) == references[n] && Array(in_place[n]) == references[n], 1:num_rhs)
+end
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -211,6 +253,23 @@ end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
             @test factorized_solve_reproduces_solve(arch, FT, 5, 6, 7; tridiagonal_direction)
+        end
+
+        for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection()), factorized in (false, true), num_rhs in (1, 4)
+            @test multi_rhs_tuple_solve_reproduces_solve(arch, FT, 5, 6, 7, num_rhs; tridiagonal_direction, factorized)
+        end
+
+        let grid = RectilinearGrid(arch, size=(2, 2, 3), extent=(1, 1, 1)),
+            FT = eltype(grid),
+            solver = BatchedTridiagonalSolver(grid;
+                                              lower_diagonal = on_architecture(arch, zeros(FT, 2)),
+                                              diagonal       = on_architecture(arch, ones(FT, 3)),
+                                              upper_diagonal = on_architecture(arch, zeros(FT, 2))),
+            a = zeros(arch, FT, 2, 2, 3)
+            @test isnothing(solve!((), solver, ()))
+            @test_throws ArgumentError solve!((a,), solver, (a, a))
+            @test_throws ArgumentError solve!((a,), solver, a)
+            @test_throws ArgumentError solve!(a, solver, (a,))
         end
     end
 end
