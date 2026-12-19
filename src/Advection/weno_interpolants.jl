@@ -515,12 +515,17 @@ for buffer in advection_buffers[2:end]
     @eval @inline weno_reconstruction(scheme::WENO{$buffer}, ψ₀, δ, ω) = @inbounds @muladd $(metaprogrammed_weno_reconstruction(buffer))
 end
 
-@inline function weno_interpolate(i, j, k, grid, scheme::WENO, bias, dir, ℓ, stencil, ψ, args...)
-    ψₛ = upwind_stencil(i, j, k, grid, scheme, bias, dir, ℓ, ψ, args...)
-    δ  = weno_differences(scheme, ψₛ)
-    δˢ = smoothness_differences(i, j, k, grid, scheme, bias, dir, ℓ, stencil, args...)
+@inline function weno_reconstruct_stencil(ψₛ, grid, scheme::WENO, bias, δˢ=nothing)
+    ψᵤ = ifelse(bias == LeftBias, ψₛ, reverse(ψₛ))
+    δ  = weno_differences(scheme, ψᵤ)
     ω  = biased_weno_weights(something(δˢ, δ), grid, scheme)
-    return weno_reconstruction(scheme, weno_anchor(scheme, ψₛ), δ, ω)
+    return weno_reconstruction(scheme, weno_anchor(scheme, ψᵤ), δ, ω)
+end
+
+@inline function weno_interpolate(i, j, k, grid, scheme::WENO, bias, dir, ℓ, stencil, ψ, args...)
+    ψₛ = stencil_values(i, j, k, grid, scheme, dir, ℓ, ψ, args...)
+    δˢ = smoothness_differences(i, j, k, grid, scheme, bias, dir, ℓ, stencil, args...)
+    return weno_reconstruct_stencil(ψₛ, grid, scheme, bias, δˢ)
 end
 
 @inline biased_interpolate(i, j, k, grid, scheme::WENO, bias, dir, ℓ, ψ, args...) = weno_interpolate(i, j, k, grid, scheme, bias, dir, ℓ, DefaultStencil(), ψ, args...)
