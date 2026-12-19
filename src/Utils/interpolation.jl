@@ -43,6 +43,8 @@ end
 
 @inline interpolator(::Nothing) = (1, 1, 0)
 
+@inline table_load(table, indices...) = @inbounds table[indices...]
+
 #####
 ##### Generic interpolation functions
 #####
@@ -60,14 +62,14 @@ Additional indices `in...` are passed through for higher-dimensional arrays.
     j⁻, j⁺, η = iy
     k⁻, k⁺, ζ = iz
 
-    return @inbounds ϕ₁(ξ, η, ζ) * getindex(data, i⁻, j⁻, k⁻, in...) +
-                     ϕ₂(ξ, η, ζ) * getindex(data, i⁻, j⁻, k⁺, in...) +
-                     ϕ₃(ξ, η, ζ) * getindex(data, i⁻, j⁺, k⁻, in...) +
-                     ϕ₄(ξ, η, ζ) * getindex(data, i⁻, j⁺, k⁺, in...) +
-                     ϕ₅(ξ, η, ζ) * getindex(data, i⁺, j⁻, k⁻, in...) +
-                     ϕ₆(ξ, η, ζ) * getindex(data, i⁺, j⁻, k⁺, in...) +
-                     ϕ₇(ξ, η, ζ) * getindex(data, i⁺, j⁺, k⁻, in...) +
-                     ϕ₈(ξ, η, ζ) * getindex(data, i⁺, j⁺, k⁺, in...)
+    return ϕ₁(ξ, η, ζ) * table_load(data, i⁻, j⁻, k⁻, in...) +
+           ϕ₂(ξ, η, ζ) * table_load(data, i⁻, j⁻, k⁺, in...) +
+           ϕ₃(ξ, η, ζ) * table_load(data, i⁻, j⁺, k⁻, in...) +
+           ϕ₄(ξ, η, ζ) * table_load(data, i⁻, j⁺, k⁺, in...) +
+           ϕ₅(ξ, η, ζ) * table_load(data, i⁺, j⁻, k⁻, in...) +
+           ϕ₆(ξ, η, ζ) * table_load(data, i⁺, j⁻, k⁺, in...) +
+           ϕ₇(ξ, η, ζ) * table_load(data, i⁺, j⁺, k⁻, in...) +
+           ϕ₈(ξ, η, ζ) * table_load(data, i⁺, j⁺, k⁺, in...)
 end
 
 """
@@ -82,15 +84,15 @@ interpolator tuples `ix`, `iy`, `iz`, `iw` of the form `(i⁻, i⁺, ξ)`.
     k⁻, k⁺, ζ = iz
     l⁻, l⁺, θ = iw
 
-    return @inbounds (
-        ϕ₁(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁻, k⁻, l⁻] + ϕ₁(ξ, η, ζ) * θ * data[i⁻, j⁻, k⁻, l⁺] +
-        ϕ₂(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁻, k⁺, l⁻] + ϕ₂(ξ, η, ζ) * θ * data[i⁻, j⁻, k⁺, l⁺] +
-        ϕ₃(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁺, k⁻, l⁻] + ϕ₃(ξ, η, ζ) * θ * data[i⁻, j⁺, k⁻, l⁺] +
-        ϕ₄(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁺, k⁺, l⁻] + ϕ₄(ξ, η, ζ) * θ * data[i⁻, j⁺, k⁺, l⁺] +
-        ϕ₅(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁻, k⁻, l⁻] + ϕ₅(ξ, η, ζ) * θ * data[i⁺, j⁻, k⁻, l⁺] +
-        ϕ₆(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁻, k⁺, l⁻] + ϕ₆(ξ, η, ζ) * θ * data[i⁺, j⁻, k⁺, l⁺] +
-        ϕ₇(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁺, k⁻, l⁻] + ϕ₇(ξ, η, ζ) * θ * data[i⁺, j⁺, k⁻, l⁺] +
-        ϕ₈(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁺, k⁺, l⁻] + ϕ₈(ξ, η, ζ) * θ * data[i⁺, j⁺, k⁺, l⁺])
+    return (
+        ϕ₁(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁻, k⁻, l⁻) + ϕ₁(ξ, η, ζ) * θ * table_load(data, i⁻, j⁻, k⁻, l⁺) +
+        ϕ₂(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁻, k⁺, l⁻) + ϕ₂(ξ, η, ζ) * θ * table_load(data, i⁻, j⁻, k⁺, l⁺) +
+        ϕ₃(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁺, k⁻, l⁻) + ϕ₃(ξ, η, ζ) * θ * table_load(data, i⁻, j⁺, k⁻, l⁺) +
+        ϕ₄(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁺, k⁺, l⁻) + ϕ₄(ξ, η, ζ) * θ * table_load(data, i⁻, j⁺, k⁺, l⁺) +
+        ϕ₅(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁻, k⁻, l⁻) + ϕ₅(ξ, η, ζ) * θ * table_load(data, i⁺, j⁻, k⁻, l⁺) +
+        ϕ₆(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁻, k⁺, l⁻) + ϕ₆(ξ, η, ζ) * θ * table_load(data, i⁺, j⁻, k⁺, l⁺) +
+        ϕ₇(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁺, k⁻, l⁻) + ϕ₇(ξ, η, ζ) * θ * table_load(data, i⁺, j⁺, k⁻, l⁺) +
+        ϕ₈(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁺, k⁺, l⁻) + ϕ₈(ξ, η, ζ) * θ * table_load(data, i⁺, j⁺, k⁺, l⁺))
 end
 
 """
@@ -107,15 +109,15 @@ function _interpolate(data, ix, iy, iz, iw::Tuple{Any, Any, Any}, m::Integer)
     k⁻, k⁺, ζ = iz
     l⁻, l⁺, θ = iw
 
-    return @inbounds (
-        ϕ₁(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁻, k⁻, l⁻, m] + ϕ₁(ξ, η, ζ) * θ * data[i⁻, j⁻, k⁻, l⁺, m] +
-        ϕ₂(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁻, k⁺, l⁻, m] + ϕ₂(ξ, η, ζ) * θ * data[i⁻, j⁻, k⁺, l⁺, m] +
-        ϕ₃(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁺, k⁻, l⁻, m] + ϕ₃(ξ, η, ζ) * θ * data[i⁻, j⁺, k⁻, l⁺, m] +
-        ϕ₄(ξ, η, ζ) * (1 - θ) * data[i⁻, j⁺, k⁺, l⁻, m] + ϕ₄(ξ, η, ζ) * θ * data[i⁻, j⁺, k⁺, l⁺, m] +
-        ϕ₅(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁻, k⁻, l⁻, m] + ϕ₅(ξ, η, ζ) * θ * data[i⁺, j⁻, k⁻, l⁺, m] +
-        ϕ₆(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁻, k⁺, l⁻, m] + ϕ₆(ξ, η, ζ) * θ * data[i⁺, j⁻, k⁺, l⁺, m] +
-        ϕ₇(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁺, k⁻, l⁻, m] + ϕ₇(ξ, η, ζ) * θ * data[i⁺, j⁺, k⁻, l⁺, m] +
-        ϕ₈(ξ, η, ζ) * (1 - θ) * data[i⁺, j⁺, k⁺, l⁻, m] + ϕ₈(ξ, η, ζ) * θ * data[i⁺, j⁺, k⁺, l⁺, m])
+    return (
+        ϕ₁(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁻, k⁻, l⁻, m) + ϕ₁(ξ, η, ζ) * θ * table_load(data, i⁻, j⁻, k⁻, l⁺, m) +
+        ϕ₂(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁻, k⁺, l⁻, m) + ϕ₂(ξ, η, ζ) * θ * table_load(data, i⁻, j⁻, k⁺, l⁺, m) +
+        ϕ₃(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁺, k⁻, l⁻, m) + ϕ₃(ξ, η, ζ) * θ * table_load(data, i⁻, j⁺, k⁻, l⁺, m) +
+        ϕ₄(ξ, η, ζ) * (1 - θ) * table_load(data, i⁻, j⁺, k⁺, l⁻, m) + ϕ₄(ξ, η, ζ) * θ * table_load(data, i⁻, j⁺, k⁺, l⁺, m) +
+        ϕ₅(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁻, k⁻, l⁻, m) + ϕ₅(ξ, η, ζ) * θ * table_load(data, i⁺, j⁻, k⁻, l⁺, m) +
+        ϕ₆(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁻, k⁺, l⁻, m) + ϕ₆(ξ, η, ζ) * θ * table_load(data, i⁺, j⁻, k⁺, l⁺, m) +
+        ϕ₇(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁺, k⁻, l⁻, m) + ϕ₇(ξ, η, ζ) * θ * table_load(data, i⁺, j⁺, k⁻, l⁺, m) +
+        ϕ₈(ξ, η, ζ) * (1 - θ) * table_load(data, i⁺, j⁺, k⁺, l⁻, m) + ϕ₈(ξ, η, ζ) * θ * table_load(data, i⁺, j⁺, k⁺, l⁺, m))
 end
 
 """
@@ -140,10 +142,10 @@ Perform bilinear interpolation on 2D `data` using interpolator tuples `ix`, `iy`
     i⁻, i⁺, ξ = ix
     j⁻, j⁺, η = iy
 
-    return @inbounds (1 - ξ) * (1 - η) * data[i⁻, j⁻] +
-                          ξ  * (1 - η) * data[i⁺, j⁻] +
-                     (1 - ξ) *      η  * data[i⁻, j⁺] +
-                          ξ  *      η  * data[i⁺, j⁺]
+    return (1 - ξ) * (1 - η) * table_load(data, i⁻, j⁻) +
+                 ξ  * (1 - η) * table_load(data, i⁺, j⁻) +
+           (1 - ξ) *      η  * table_load(data, i⁻, j⁺) +
+                 ξ  *      η  * table_load(data, i⁺, j⁺)
 end
 
 """
@@ -153,7 +155,7 @@ Perform linear interpolation on 1D `data` using interpolator tuple `ix`.
 """
 @inline function _interpolate(data, ix)
     i⁻, i⁺, ξ = ix
-    return @inbounds (1 - ξ) * data[i⁻] + ξ * data[i⁺]
+    return (1 - ξ) * table_load(data, i⁻) + ξ * table_load(data, i⁺)
 end
 
 #####
