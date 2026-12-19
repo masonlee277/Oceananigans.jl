@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, MixedBoundaryCondition
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, MixedBoundaryCondition, compute_z_bcs!
 using Oceananigans.Fields: tupled_fillable, halo_fill_groups, select_fields
 
 function tupled_halo_test_fields(grid)
@@ -119,4 +119,45 @@ halo_test_grid(arch, topology) = RectilinearGrid(arch; topology, size = (4, 5, 6
         fill_halo_regions!(tupled_fillable_fields)
         @test (@allocated fill_halo_regions!(tupled_fillable_fields)) == 0
     end
+
+    @testset "Flux boundary conditions strip their condition for halo fills and group with no-flux [$(typeof(arch))]" for arch in archs
+        grid = RectilinearGrid(arch; size = (4, 5, 6), halo = (2, 3, 2),
+                               x = (0, 1), y = (0, 2), z = (0, 3),
+                               topology = (Periodic, Periodic, Bounded))
+        bottom_flux = FluxBoundaryCondition((x, y, t, p) -> p.scale * (x + y + t); parameters = (; scale = 2))
+        flux_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Center()); bottom = bottom_flux)
+
+        no_flux_field = CenterField(grid)
+        flux_field = CenterField(grid; boundary_conditions = flux_bcs)
+        @test flux_field.boundary_conditions.bottom.condition.func === bottom_flux.condition.func
+        @test flux_field.boundary_conditions.bottom.condition.parameters === bottom_flux.condition.parameters
+        @test tupled_fillable(flux_field)
+        @test halo_fill_groups((no_flux_field, flux_field)) === ((no_flux_field, flux_field),)
+
+        individual = (CenterField(grid), CenterField(grid; boundary_conditions = flux_bcs))
+        tupled = (no_flux_field, flux_field)
+        set_random_interiors!(individual, 3)
+        set_random_interiors!(tupled, 3)
+
+        foreach(fill_halo_regions!, individual)
+        fill_halo_regions!(tupled)
+
+        for (single, batched) in zip(individual, tupled)
+            @test Array(parent(single)) == Array(parent(batched))
+        end
+
+        # Verify flux tendency evaluation still applies the user's FluxBoundaryCondition closure and parameters
+        Gc = CenterField(grid)
+        clock = Clock(grid)
+        clock.time = 3
+        compute_z_bcs!(Gc, flux_field, arch, clock, tuple())
+        tendency = Array(interior(Gc))
+        Δz = grid.Lz / size(grid, 3)
+        xᶜ = Array(xnodes(grid, Center()))
+        yᶜ = Array(ynodes(grid, Center()))
+        expected_bottom = [2 * (xᶜ[i] + yᶜ[j] + 3) / Δz for i in 1:4, j in 1:5]
+        @test tendency[:, :, 1] ≈ expected_bottom
+        @test all(iszero, tendency[:, :, 2:end])
+    end
+
 end

@@ -43,8 +43,13 @@ construct_boundary_conditions_kernels(::Missing, data, grid, loc, indices) = mis
         fill_halo_kernel(side, bc, grid, size, offset, data, reduced_dims)
     end
 
-    return NamedTuple{names}(kernels!), NamedTuple{names}(ordered_bcs)
+    ordered_halo_bcs = map(side_bcs -> map(halo_fill_bc, side_bcs), ordered_bcs)
+    return NamedTuple{names}(kernels!), NamedTuple{names}(ordered_halo_bcs)
 end
+
+# Flux halo filling reflects the boundary cell and never reads the flux condition
+@inline halo_fill_bc(bc) = bc
+@inline halo_fill_bc(::FBC) = NoFluxBoundaryCondition()
 
 # Direction spanned by the first index of a lateral fill kernel
 @inline tangential_dimension(::WEB) = 2
