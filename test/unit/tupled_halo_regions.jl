@@ -160,4 +160,79 @@ halo_test_grid(arch, topology) = RectilinearGrid(arch; topology, size = (4, 5, 6
         @test all(iszero, tendency[:, :, 2:end])
     end
 
+    @testset "Large-halo, triply-periodic, and immersed periodic fills [$(typeof(arch)), $FT]" for arch in archs, FT in (Float32, Float64)
+        for grid_topology in ((Periodic, Periodic, Bounded), (Periodic, Periodic, Periodic))
+            grid = RectilinearGrid(arch, FT; size = (8, 9, 10), halo = (5, 5, 5),
+                                   x = (0, 1), y = (0, 2), z = (0, 3), topology = grid_topology)
+            individual = (ntuple(_ -> CenterField(grid), 8)..., ZFaceField(grid))
+            tupled = (ntuple(_ -> CenterField(grid), 8)..., ZFaceField(grid))
+            set_random_interiors!(individual, 4)
+            set_random_interiors!(tupled, 4)
+
+            foreach(fill_halo_regions!, individual)
+            fill_halo_regions!(tupled)
+
+            Nx, Ny, Nz = size(grid)
+            Hx, Hy, Hz = halo_size(grid)
+            for (single, batched) in zip(individual, tupled)
+                data = Array(parent(batched))
+                @test data == Array(parent(single))
+                @test data[1:Hx, :, :] == data[Nx+1:Nx+Hx, :, :]
+                @test data[Nx+Hx+1:Nx+2Hx, :, :] == data[Hx+1:2Hx, :, :]
+                @test data[:, 1:Hy, :] == data[:, Ny+1:Ny+Hy, :]
+                @test data[:, Ny+Hy+1:Ny+2Hy, :] == data[:, Hy+1:2Hy, :]
+                if grid_topology[3] === Periodic
+                    @test data[:, :, 1:Hz] == data[:, :, Nz+1:Nz+Hz]
+                    @test data[:, :, Nz+Hz+1:Nz+2Hz] == data[:, :, Hz+1:2Hz]
+                end
+            end
+        end
+
+        underlying = RectilinearGrid(arch, FT; size = (8, 9, 10), halo = (5, 5, 5),
+                                     x = (0, 1), y = (0, 2), z = (0, 3),
+                                     topology = (Periodic, Periodic, Bounded))
+        immersed_grid = ImmersedBoundaryGrid(underlying, GridFittedBottom((x, y) -> FT(0.5)))
+        individual = (CenterField(immersed_grid), CenterField(immersed_grid))
+        tupled = (CenterField(immersed_grid), CenterField(immersed_grid))
+        set_random_interiors!(individual, 5)
+        set_random_interiors!(tupled, 5)
+
+        foreach(fill_halo_regions!, individual)
+        fill_halo_regions!(tupled)
+
+        Nx, Ny, _ = size(immersed_grid)
+        Hx, Hy, _ = halo_size(immersed_grid)
+        for (single, batched) in zip(individual, tupled)
+            data = Array(parent(batched))
+            @test data == Array(parent(single))
+            @test data[1:Hx, :, :] == data[Nx+1:Nx+Hx, :, :]
+            @test data[Nx+Hx+1:Nx+2Hx, :, :] == data[Hx+1:2Hx, :, :]
+            @test data[:, 1:Hy, :] == data[:, Ny+1:Ny+Hy, :]
+            @test data[:, Ny+Hy+1:Ny+2Hy, :] == data[:, Hy+1:2Hy, :]
+        end
+    end
+
+    @testset "Periodic fill with Hz > Nz matches CPU reference [$(typeof(arch)), $FT]" for arch in archs, FT in (Float32, Float64)
+        cpu_grid = RectilinearGrid(CPU(), FT; size = (8, 8, 2), halo = (3, 3, 5),
+                                   x = (0, 1), y = (0, 1), z = (0, 1),
+                                   topology = (Periodic, Periodic, Periodic))
+        test_grid = RectilinearGrid(arch, FT; size = (8, 8, 2), halo = (3, 3, 5),
+                                    x = (0, 1), y = (0, 1), z = (0, 1),
+                                    topology = (Periodic, Periodic, Periodic))
+        cpu_fields = (CenterField(cpu_grid), CenterField(cpu_grid))
+        single_fields = (CenterField(test_grid), CenterField(test_grid))
+        tupled_fields = (CenterField(test_grid), CenterField(test_grid))
+        set_random_interiors!(cpu_fields, 6)
+        set_random_interiors!(single_fields, 6)
+        set_random_interiors!(tupled_fields, 6)
+
+        foreach(fill_halo_regions!, cpu_fields)
+        foreach(fill_halo_regions!, single_fields)
+        fill_halo_regions!(tupled_fields)
+
+        for (reference, single, batched) in zip(cpu_fields, single_fields, tupled_fields)
+            @test Array(parent(single)) == Array(parent(reference))
+            @test Array(parent(batched)) == Array(parent(reference))
+        end
+    end
 end
