@@ -5,7 +5,10 @@ using Oceananigans.Architectures: convert_to_device
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
                           StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
                           GraphCache, execute_captured!, supports_graphs, sync_device!,
-                          MultiRegionObject, isregional, apply_regionally!
+                          MultiRegionObject, isregional, apply_regionally!,
+                          TunedLaunchConfig, autotune_mode, set_autotune_mode!,
+                          load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
+                          autotune_cache, autotune_measurements, autotuner_config
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -107,6 +110,137 @@ _region_first_scaled(x; scale=1) = scale * first(x)
 _set_region_scaled!(r, x; scale=1) = (r[] = scale * x; nothing)
 isregional_allocations(x) = @allocated isregional(x)
 apply_regionally_allocations(f::F, x) where F = @allocated apply_regionally!(f, x)
+
+struct AutotuneMutableBox{A}
+    buffer :: A
+end
+
+Adapt.adapt_structure(to, box::AutotuneMutableBox) = AutotuneMutableBox(Adapt.adapt(to, box.buffer))
+
+@kernel function _autotune_test_3d!(output, scale, input)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = scale * input[i, j, k] + Float32(i) + Float32(2) * Float32(j) + Float32(3) * Float32(k)
+end
+
+@kernel function _autotune_test_accumulate!(output, increment)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] += increment[i, j, k]
+end
+
+@kernel function _autotune_test_2d!(output, input)
+    i, j = @index(Global, NTuple)
+    @inbounds output[i, j, 1] = input[i, j, 1] + Float32(i) * Float32(4) + Float32(j)
+end
+
+@kernel function _autotune_test_mapped!(output, input)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = input[i, j, k] * Float32(2) + Float32(i + j + k)
+end
+
+@kernel function _autotune_test_miss!(output, input)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = input[i, j, k] - Float32(1)
+end
+
+@kernel function _autotune_test_apply!(output, transform, input)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = transform(input[i, j, k])
+end
+
+@kernel function _autotune_test_typed!(output, ::Type{FT}, input) where FT
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = Float32(FT(input[i, j, k]) + one(FT))
+end
+
+@kernel function _autotune_test_subnormal!(output, input)
+    i, j, k = @index(Global, NTuple)
+    @inbounds output[i, j, k] = input[i, j, k] / Float32(2)
+end
+
+@kernel function _autotune_test_box_and_fields!(box, binary_op, zero_field, constant_field, aliased_view)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        value = binary_op[i, j, k] + zero_field[i, j, k] + constant_field[i, j, k]
+        box.buffer[i, j, k] += value
+        aliased_view[i, j, k] += Float32(0.5) * value
+    end
+end
+
+@kernel function _autotune_test_disjoint_slices!(first_slice, second_slice, increment)
+    i, j, k = @index(Global, NTuple)
+    @inbounds begin
+        delta = increment[i, j, k]
+        first_slice[i, j, k] += delta
+        second_slice[i, j, k] += Float32(2) * delta
+    end
+end
+
+@kernel function _autotune_test_4d!(output, input)
+    i, j, k, l = @index(Global, NTuple)
+    @inbounds output[i, j, k, l] = input[i, j, k, l] + Float32(i + 2j + 3k + 4l)
+end
+
+@kernel function _autotune_test_high_register!(output, input)
+    i, j, k = @index(Global, NTuple)
+    x = @inbounds input[i, j, k]
+    s1 = sin(x + Float32(0.1));  c1 = cos(x + Float32(0.1))
+    s2 = sin(x + Float32(0.2));  c2 = cos(x + Float32(0.2))
+    s3 = sin(x + Float32(0.3));  c3 = cos(x + Float32(0.3))
+    s4 = sin(x + Float32(0.4));  c4 = cos(x + Float32(0.4))
+    s5 = sin(x + Float32(0.5));  c5 = cos(x + Float32(0.5))
+    s6 = sin(x + Float32(0.6));  c6 = cos(x + Float32(0.6))
+    s7 = sin(x + Float32(0.7));  c7 = cos(x + Float32(0.7))
+    s8 = sin(x + Float32(0.8));  c8 = cos(x + Float32(0.8))
+    s9 = sin(x + Float32(0.9));  c9 = cos(x + Float32(0.9))
+    s10 = sin(x + Float32(1.0)); c10 = cos(x + Float32(1.0))
+    s11 = sin(x + Float32(1.1)); c11 = cos(x + Float32(1.1))
+    s12 = sin(x + Float32(1.2)); c12 = cos(x + Float32(1.2))
+    s13 = sin(x + Float32(1.3)); c13 = cos(x + Float32(1.3))
+    s14 = sin(x + Float32(1.4)); c14 = cos(x + Float32(1.4))
+    s15 = sin(x + Float32(1.5)); c15 = cos(x + Float32(1.5))
+    s16 = sin(x + Float32(1.6)); c16 = cos(x + Float32(1.6))
+    a1 = exp(Float32(0.05) * (s1 + c2)) + log(Float32(2) + abs(s3 - c4))
+    a2 = exp(Float32(0.05) * (s5 + c6)) + log(Float32(2) + abs(s7 - c8))
+    a3 = exp(Float32(0.05) * (s9 + c10)) + log(Float32(2) + abs(s11 - c12))
+    a4 = exp(Float32(0.05) * (s13 + c14)) + log(Float32(2) + abs(s15 - c16))
+    b1 = atan(s1 * c16, c1 * s16 + Float32(1)) + atan(s2 * c15, c2 * s15 + Float32(1))
+    b2 = atan(s3 * c14, c3 * s14 + Float32(1)) + atan(s4 * c13, c4 * s13 + Float32(1))
+    b3 = atan(s5 * c12, c5 * s12 + Float32(1)) + atan(s6 * c11, c6 * s11 + Float32(1))
+    b4 = atan(s7 * c10, c7 * s10 + Float32(1)) + atan(s8 * c9, c8 * s9 + Float32(1))
+    @inbounds output[i, j, k] = (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1) +
+                                (s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 +
+                                 s9 + s10 + s11 + s12 + s13 + s14 + s15 + s16) *
+                                (c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 +
+                                 c9 + c10 + c11 + c12 + c13 + c14 + c15 + c16)
+end
+
+function launch_autotune_3d!(arch, grid, output, scale, input)
+    launch!(arch, grid, :xyz, _autotune_test_3d!, output, scale, input)
+    return nothing
+end
+
+launch_autotune_3d_allocations(arch, grid, output, scale, input) =
+    @allocated launch_autotune_3d!(arch, grid, output, scale, input)
+
+function run_autotune_variants(arch, grid, input, active_map, kernel_parameters; include_miss = true)
+    output_3d = CenterField(grid)
+    output_2d = CenterField(grid)
+    output_offset = CenterField(grid)
+    output_interior = CenterField(grid)
+    output_mapped = CenterField(grid)
+    output_accumulated = CenterField(grid)
+    output_miss = CenterField(grid)
+    fill!(parent(output_accumulated), Float32(1))
+    launch_autotune_3d!(arch, grid, output_3d, Float32(2.5), input)
+    launch!(arch, grid, :xy, _autotune_test_2d!, output_2d, input)
+    launch!(arch, grid, kernel_parameters, _autotune_test_3d!, output_offset, Float32(1.5), input)
+    launch!(arch, grid, :xyz, _autotune_test_3d!, output_interior, Float32(1.25), input; exclude_periphery = true)
+    launch!(arch, grid, active_map, _autotune_test_mapped!, output_mapped, input)
+    launch!(arch, grid, :xyz, _autotune_test_accumulate!, output_accumulated, input)
+    include_miss && launch!(arch, grid, :xyz, _autotune_test_miss!, output_miss, input)
+    sync_device!(arch)
+    return (output_3d, output_2d, output_offset, output_interior, output_mapped, output_accumulated, output_miss)
+end
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -1166,6 +1300,368 @@ foreach_name_allocations(counts, weights, names) =
             @test keys(converted_fields) == names40
             @test typeof(first(converted_fields)) == typeof(converted_single)
             @test typeof(last(converted_fields)) == typeof(converted_single)
+        end
+    end
+
+    @testset "Launch autotuner" begin
+        saved_mode = autotune_mode()
+        saved_2d = copy(autotuner_config.candidates_2d)
+        saved_1d = copy(autotuner_config.candidates_1d)
+        saved_maxregs = copy(autotuner_config.maxregs_candidates)
+        saved_min_blocks = copy(autotuner_config.min_blocks_candidates)
+        saved_threshold = autotuner_config.maxregs_register_threshold
+        saved_warmup = autotuner_config.warmup_launches
+        saved_timed = autotuner_config.timed_launches
+
+        try
+            @test autotune_mode() === :off
+            @test set_autotune_mode!(:replay) === :replay
+            @test set_autotune_mode!(:tune) === :tune
+            @test set_autotune_mode!(:off) === :off
+            @test_throws ArgumentError set_autotune_mode!(:invalid)
+
+            @testset "Portable TOML cache and environment loading" begin
+                mktempdir() do temporary_directory
+                    input_cache_path = joinpath(temporary_directory, "input.toml")
+                    roundtrip_cache_path = joinpath(temporary_directory, "roundtrip.toml")
+                    write(input_cache_path, """
+                    # Leading file comment
+                    version = 1 # inline header comment
+                    generator = "unit-test"
+
+                    [[entries]] # first entry
+                    gpu_name = "Tesla T4" # quoted string with inline comment
+                    compute_capability = '7.5' # literal string
+                    kernel_key = "TestMod._kernel_3d!::Float32[ai=1,fm=0,sig=0123456789abcdef]"
+                    worksize = [128, 128, 64] # 3D worksize
+                    workgroup_x = 32
+                    workgroup_y = 4
+                    maxregs = 80
+                    min_blocks = 0
+
+                    [[entries]]
+                    gpu_name = "NVIDIA H100 \\"SXM\\""
+                    compute_capability = "9.0"
+                    kernel_key = 'TestMod._kernel_4d!::Float64[ai=1,fm=1,sig=fedcba9876543210]'
+                    worksize = [4, 4, 4, 5]
+                    workgroup_x = 16
+                    workgroup_y = 16
+                    maxregs = 0
+                    min_blocks = 2
+                    """)
+
+                    key_t4 = ("Tesla T4", "7.5", "TestMod._kernel_3d!::Float32[ai=1,fm=0,sig=0123456789abcdef]", [128, 128, 64])
+                    key_h100 = ("NVIDIA H100 \"SXM\"", "9.0", "TestMod._kernel_4d!::Float64[ai=1,fm=1,sig=fedcba9876543210]", [4, 4, 4, 5])
+
+                    clear_autotune_cache!()
+                    @test load_autotune_cache!(input_cache_path) == 2
+                    loaded_snapshot = autotune_cache()
+                    @test loaded_snapshot[key_t4] == TunedLaunchConfig(32, 4, 80, 0)
+                    @test loaded_snapshot[key_h100] == TunedLaunchConfig(16, 16, 0, 2)
+
+                    # Mutating the returned copy must not mutate internal cache state
+                    delete!(loaded_snapshot, key_t4)
+                    @test haskey(autotune_cache(), key_t4)
+
+                    save_autotune_cache(roundtrip_cache_path)
+                    clear_autotune_cache!()
+                    @test isempty(autotune_cache())
+                    @test load_autotune_cache!(roundtrip_cache_path) == 2
+                    @test autotune_cache()[key_t4] == TunedLaunchConfig(32, 4, 80, 0)
+                    @test autotune_cache()[key_h100] == TunedLaunchConfig(16, 16, 0, 2)
+
+                    # ENV["OCEANANIGANS_AUTOTUNE_CACHE"] auto-loading
+                    clear_autotune_cache!()
+                    set_autotune_mode!(:off)
+                    withenv("OCEANANIGANS_AUTOTUNE_CACHE" => roundtrip_cache_path) do
+                        Oceananigans.Utils.__init__()
+                    end
+                    @test autotune_mode() === :replay
+                    @test length(autotune_cache()) == 2
+
+                    clear_autotune_cache!()
+                    set_autotune_mode!(:off)
+                    missing_env_path = joinpath(temporary_directory, "nonexistent.toml")
+                    withenv("OCEANANIGANS_AUTOTUNE_CACHE" => missing_env_path) do
+                        @test_logs (:warn, r"OCEANANIGANS_AUTOTUNE_CACHE") Oceananigans.Utils.__init__()
+                    end
+                    @test autotune_mode() === :off
+                    @test isempty(autotune_cache())
+
+                    # Validation of malformed TOML cache files
+                    invalid_files = [
+                        ("bad_version.toml", "version = 99\n"),
+                        ("missing_key.toml", "version = 1\n[[entries]]\ngpu_name = \"Tesla T4\"\n"),
+                        ("empty_entry.toml", "version = 1\n[[entries]]\n"),
+                        ("no_equals.toml", "version = 1\nnot_a_key_value_line\n"),
+                        ("empty_worksize.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = []\nworkgroup_x = 16\nworkgroup_y = 16\n"),
+                        ("zero_worksize.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 0]\nworkgroup_x = 16\nworkgroup_y = 16\n"),
+                        ("zero_workgroup.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 16]\nworkgroup_x = 0\nworkgroup_y = 16\n"),
+                        ("negative_maxregs.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 16]\nworkgroup_x = 16\nworkgroup_y = 16\nmaxregs = -1\n"),
+                        ("rank_1d_with_wy.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [128]\nworkgroup_x = 64\nworkgroup_y = 16\n"),
+                        ("rank_2d_with_zero_wy.toml", "version = 1\n[[entries]]\ngpu_name = \"T4\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [32, 32]\nworkgroup_x = 64\nworkgroup_y = 0\n"),
+                        ("embedded_quote_junk.toml", "version = 1\n[[entries]]\ngpu_name = \"foo\" junk \"bar\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 16]\nworkgroup_x = 16\nworkgroup_y = 16\n"),
+                        ("embedded_single_quote.toml", "version = 1\n[[entries]]\ngpu_name = 'foo' junk 'bar'\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 16]\nworkgroup_x = 16\nworkgroup_y = 16\n"),
+                        ("unterminated_escape.toml", "version = 1\n[[entries]]\ngpu_name = \"foo\\\"\ncompute_capability = \"7.5\"\nkernel_key = \"k\"\nworksize = [16, 16]\nworkgroup_x = 16\nworkgroup_y = 16\n"),
+                    ]
+                    for (filename, contents) in invalid_files
+                        invalid_path = joinpath(temporary_directory, filename)
+                        write(invalid_path, contents)
+                        @test_throws ArgumentError load_autotune_cache!(invalid_path)
+                    end
+                    clear_autotune_cache!()
+                end
+            end
+
+            for arch in archs
+                @testset "Architecture $(typeof(arch))" begin
+                    grid = RectilinearGrid(arch, Float32; size=(32, 32, 8), extent=(1, 1, 1),
+                                           topology=(Periodic, Periodic, Bounded))
+                    input = CenterField(grid)
+                    set!(input, (x, y, z) -> Float32(x + 2y + 3z))
+
+                    output_off = CenterField(grid)
+                    set_autotune_mode!(:off)
+                    @inferred launch_autotune_3d!(arch, grid, output_off, Float32(2.5), input)
+                    sync_device!(arch)
+                    allocations_off = launch_autotune_3d_allocations(arch, grid, output_off, Float32(2.5), input)
+                    sync_device!(arch)
+
+                    if arch isa CPU
+                        @test allocations_off == 0
+                        output_cpu = CenterField(grid)
+                        set_autotune_mode!(:replay)
+                        launch_autotune_3d!(arch, grid, output_cpu, Float32(2.5), input)
+                        @test Array(interior(output_cpu)) == Array(interior(output_off))
+                        set_autotune_mode!(:tune)
+                        launch_autotune_3d!(arch, grid, output_cpu, Float32(2.5), input)
+                        @test Array(interior(output_cpu)) == Array(interior(output_off))
+                        set_autotune_mode!(:off)
+                    else
+                        autotuner_config.candidates_2d = [(16, 16), (32, 4), (32, 8), (64, 4), (2048, 1), (64, 64)]
+                        autotuner_config.candidates_1d = [32, 64, 128, 256, 4096]
+                        autotuner_config.maxregs_candidates = Int[]
+                        autotuner_config.min_blocks_candidates = Int[]
+                        autotuner_config.warmup_launches = 1
+                        autotuner_config.timed_launches = 3
+
+                        kernel_parameters = KernelParameters((16, 16, 4), (4, 4, 2))
+                        active_map = on_architecture(arch, [(i, j, k) for k in 1:4 for j in 1:16 for i in 1:16])
+
+                        set_autotune_mode!(:off)
+                        reference_outputs = run_autotune_variants(arch, grid, input, active_map, kernel_parameters)
+
+                        clear_autotune_cache!()
+                        set_autotune_mode!(:tune)
+                        tuned_outputs = run_autotune_variants(arch, grid, input, active_map, kernel_parameters; include_miss = false)
+                        @test length(autotune_cache()) >= 5
+                        @test length(autotune_measurements()) == length(autotune_cache())
+                        @test all(Array(interior(tuned_outputs[1])) .=== Array(interior(reference_outputs[1])))
+                        @test all(Array(interior(tuned_outputs[6])) .=== Array(interior(reference_outputs[6])))
+
+                        mktempdir() do temporary_directory
+                            cache_file = joinpath(temporary_directory, "gpu_autotune.toml")
+                            saved_count = length(autotune_cache())
+                            save_autotune_cache(cache_file)
+                            clear_autotune_cache!()
+                            @test load_autotune_cache!(cache_file) == saved_count
+
+                            set_autotune_mode!(:replay)
+                            replayed_outputs = run_autotune_variants(arch, grid, input, active_map, kernel_parameters)
+                            launch_autotune_3d!(arch, grid, replayed_outputs[1], Float32(2.5), input)
+                            sync_device!(arch)
+                            allocations_replay = launch_autotune_3d_allocations(arch, grid, replayed_outputs[1], Float32(2.5), input)
+                            sync_device!(arch)
+                            allocations_replay_second = launch_autotune_3d_allocations(arch, grid, replayed_outputs[1], Float32(2.5), input)
+                            sync_device!(arch)
+                            @test allocations_replay == allocations_replay_second
+                            @test allocations_replay <= allocations_off + 256
+                            for (actual, expected) in zip(replayed_outputs, reference_outputs)
+                                @test all(Array(parent(actual)) .=== Array(parent(expected)))
+                            end
+
+                            # Replay inside CUDA stream capture; :tune inside capture must throw
+                            if arch isa GPU{<:CUDA.CUDABackend}
+                                captured_output = CenterField(grid)
+                                graph = CUDA.capture() do
+                                    launch_autotune_3d!(arch, grid, captured_output, Float32(2.5), input)
+                                end
+                                CUDA.instantiate(graph) |> CUDA.launch
+                                sync_device!(arch)
+                                @test all(Array(interior(captured_output)) .=== Array(interior(reference_outputs[1])))
+
+                                set_autotune_mode!(:tune)
+                                uncached_output = CenterField(grid)
+                                @test_throws ArgumentError CUDA.capture() do
+                                    launch!(arch, grid, :xyz, _autotune_test_miss!, uncached_output, input)
+                                end
+                                set_autotune_mode!(:off)
+                            end
+                        end
+
+                        @testset "Specializations, 4D worksizes, mutable structs, fastmath, and register hints" begin
+                            # Distinct specializations (identity vs sin, and Type args Float32 vs Float64)
+                            clear_autotune_cache!()
+                            set_autotune_mode!(:off)
+                            ref_identity = CenterField(grid)
+                            ref_sin = CenterField(grid)
+                            ref_f32 = CenterField(grid)
+                            ref_f64 = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, ref_identity, identity, input)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, ref_sin, sin, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, ref_f32, Float32, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, ref_f64, Float64, input)
+                            sync_device!(arch)
+
+                            set_autotune_mode!(:tune)
+                            tuned_identity = CenterField(grid)
+                            tuned_sin = CenterField(grid)
+                            tuned_f32 = CenterField(grid)
+                            tuned_f64 = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, tuned_identity, identity, input)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, tuned_sin, sin, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, tuned_f32, Float32, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, tuned_f64, Float64, input)
+                            sync_device!(arch)
+                            @test length(autotune_cache()) == 4
+
+                            set_autotune_mode!(:replay)
+                            replay_identity = CenterField(grid)
+                            replay_sin = CenterField(grid)
+                            replay_f32 = CenterField(grid)
+                            replay_f64 = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, replay_identity, identity, input)
+                            launch!(arch, grid, :xyz, _autotune_test_apply!, replay_sin, sin, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, replay_f32, Float32, input)
+                            launch!(arch, grid, :xyz, _autotune_test_typed!, replay_f64, Float64, input)
+                            sync_device!(arch)
+                            @test all(Array(interior(replay_identity)) .=== Array(interior(ref_identity)))
+                            @test all(Array(interior(replay_sin)) .=== Array(interior(ref_sin)))
+                            @test all(Array(interior(replay_f32)) .=== Array(interior(ref_f32)))
+                            @test all(Array(interior(replay_f64)) .=== Array(interior(ref_f64)))
+
+                            # BinaryOperation, ZeroField, ConstantField, custom mutable-CuArray struct, and reshaped alias
+                            clear_autotune_cache!()
+                            second_input = CenterField(grid)
+                            set!(second_input, (x, y, z) -> Float32(0.25) * Float32(x + y))
+                            binary_op = input + second_input
+                            zero_field = ZeroField(Float32)
+                            constant_field = ConstantField(Float32(3))
+
+                            set_autotune_mode!(:off)
+                            ref_box_buffer = on_architecture(arch, fill(Float32(10), size(grid)))
+                            ref_alias_base = on_architecture(arch, fill(Float32(5), prod(size(grid))))
+                            ref_alias_view = reshape(ref_alias_base, size(grid))
+                            launch!(arch, grid, :xyz, _autotune_test_box_and_fields!,
+                                    AutotuneMutableBox(ref_box_buffer), binary_op, zero_field, constant_field, ref_alias_view)
+                            sync_device!(arch)
+
+                            set_autotune_mode!(:tune)
+                            tuned_box_buffer = on_architecture(arch, fill(Float32(10), size(grid)))
+                            tuned_alias_base = on_architecture(arch, fill(Float32(5), prod(size(grid))))
+                            tuned_alias_view = reshape(tuned_alias_base, size(grid))
+                            launch!(arch, grid, :xyz, _autotune_test_box_and_fields!,
+                                    AutotuneMutableBox(tuned_box_buffer), binary_op, zero_field, constant_field, tuned_alias_view)
+                            sync_device!(arch)
+                            @test all(Array(tuned_box_buffer) .=== Array(ref_box_buffer))
+                            @test all(Array(tuned_alias_base) .=== Array(ref_alias_base))
+
+                            # Disjoint CuArray slices sharing one underlying allocation must both be snapshotted
+                            clear_autotune_cache!()
+                            total_cells = prod(size(grid))
+                            set_autotune_mode!(:off)
+                            ref_disjoint_base = on_architecture(arch, fill(Float32(3), 2 * total_cells))
+                            ref_first_slice = reshape(view(ref_disjoint_base, 1:total_cells), size(grid))
+                            ref_second_slice = reshape(view(ref_disjoint_base, (total_cells + 1):(2 * total_cells)), size(grid))
+                            launch!(arch, grid, :xyz, _autotune_test_disjoint_slices!, ref_first_slice, ref_second_slice, input)
+                            sync_device!(arch)
+
+                            set_autotune_mode!(:tune)
+                            tuned_disjoint_base = on_architecture(arch, fill(Float32(3), 2 * total_cells))
+                            tuned_first_slice = reshape(view(tuned_disjoint_base, 1:total_cells), size(grid))
+                            tuned_second_slice = reshape(view(tuned_disjoint_base, (total_cells + 1):(2 * total_cells)), size(grid))
+                            launch!(arch, grid, :xyz, _autotune_test_disjoint_slices!, tuned_first_slice, tuned_second_slice, input)
+                            sync_device!(arch)
+                            @test all(Array(tuned_disjoint_base) .=== Array(ref_disjoint_base))
+
+                            # 4D worksizes (4, 4, 4, 2) vs (4, 4, 4, 5) must not collide
+                            clear_autotune_cache!()
+                            set_autotune_mode!(:tune)
+                            input_4d_short = on_architecture(arch, fill(Float32(1), (4, 4, 4, 2)))
+                            output_4d_short = on_architecture(arch, zeros(Float32, (4, 4, 4, 2)))
+                            input_4d_long = on_architecture(arch, fill(Float32(1), (4, 4, 4, 5)))
+                            output_4d_long = on_architecture(arch, zeros(Float32, (4, 4, 4, 5)))
+                            launch!(arch, grid, (4, 4, 4, 2), _autotune_test_4d!, output_4d_short, input_4d_short)
+                            launch!(arch, grid, (4, 4, 4, 5), _autotune_test_4d!, output_4d_long, input_4d_long)
+                            sync_device!(arch)
+                            @test length(autotune_cache()) == 2
+                            @test Set(key[4] for key in keys(autotune_cache())) == Set([[4, 4, 4, 2], [4, 4, 4, 5]])
+
+                            # fastmath = true vs fastmath = false separation (Float32 subnormal probe)
+                            if arch isa GPU{<:CUDA.CUDABackend} && hasfield(CUDA.CUDABackend, :fastmath)
+                                clear_autotune_cache!()
+                                arch_strict = GPU(CUDA.CUDABackend(; always_inline = true, fastmath = false))
+                                arch_fast = GPU(CUDA.CUDABackend(; always_inline = true, fastmath = true))
+                                subnormal_input = CenterField(grid)
+                                fill!(parent(subnormal_input), Float32(1e-40))
+
+                                set_autotune_mode!(:tune)
+                                strict_output = CenterField(grid)
+                                fast_output = CenterField(grid)
+                                launch!(arch_strict, grid, :xyz, _autotune_test_subnormal!, strict_output, subnormal_input)
+                                launch!(arch_fast, grid, :xyz, _autotune_test_subnormal!, fast_output, subnormal_input)
+                                sync_device!(arch)
+                                @test length(autotune_cache()) == 2
+
+                                set_autotune_mode!(:replay)
+                                replay_strict = CenterField(grid)
+                                replay_fast = CenterField(grid)
+                                launch!(arch_strict, grid, :xyz, _autotune_test_subnormal!, replay_strict, subnormal_input)
+                                launch!(arch_fast, grid, :xyz, _autotune_test_subnormal!, replay_fast, subnormal_input)
+                                sync_device!(arch)
+                                @test all(>(Float32(0)), Array(interior(replay_strict)))
+                                @test all(==(Float32(0)), Array(interior(replay_fast)))
+                            end
+
+                            # Stage-2 maxregs and min_blocks sweep on a high-register kernel
+                            clear_autotune_cache!()
+                            autotuner_config.candidates_2d = [(16, 16), (32, 8)]
+                            autotuner_config.maxregs_candidates = [64, 96]
+                            autotuner_config.min_blocks_candidates = [2]
+                            autotuner_config.maxregs_register_threshold = 0
+                            set_autotune_mode!(:off)
+                            ref_high_register = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_high_register!, ref_high_register, input)
+                            sync_device!(arch)
+
+                            set_autotune_mode!(:tune)
+                            tuned_high_register = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_high_register!, tuned_high_register, input)
+                            sync_device!(arch)
+                            @test length(autotune_measurements()) == 1
+                            measurement = first(values(autotune_measurements()))
+                            @test measurement.candidates_tested >= 3
+
+                            set_autotune_mode!(:replay)
+                            replay_high_register = CenterField(grid)
+                            launch!(arch, grid, :xyz, _autotune_test_high_register!, replay_high_register, input)
+                            sync_device!(arch)
+                            @test all(Array(interior(replay_high_register)) .=== Array(interior(ref_high_register)))
+                            set_autotune_mode!(:off)
+                        end
+                    end
+                end
+            end
+        finally
+            set_autotune_mode!(saved_mode)
+            clear_autotune_cache!()
+            autotuner_config.candidates_2d = saved_2d
+            autotuner_config.candidates_1d = saved_1d
+            autotuner_config.maxregs_candidates = saved_maxregs
+            autotuner_config.min_blocks_candidates = saved_min_blocks
+            autotuner_config.maxregs_register_threshold = saved_threshold
+            autotuner_config.warmup_launches = saved_warmup
+            autotuner_config.timed_launches = saved_timed
         end
     end
 end

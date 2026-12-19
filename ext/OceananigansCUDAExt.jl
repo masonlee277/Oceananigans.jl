@@ -18,8 +18,11 @@ end
 using GPUArraysCore: allowscalar
 using MPI: MPI
 using Base.Libc.Libdl: dllist, dlopen, dlsym
-using KernelAbstractions: KernelAbstractions, __iterspace, __dynamic_checkbounds
+using KernelAbstractions: KernelAbstractions, Kernel, backend, launch_config, mkcontext,
+    workgroupsize, __iterspace, __dynamic_checkbounds
+using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using SparseArrays: SparseMatrixCSC
+using Statistics: median
 
 using Oceananigans.Advection: Advection as AD
 using Oceananigans.Architectures: Architectures as AC
@@ -29,7 +32,8 @@ using Oceananigans.Fields: Fields as FD
 using Oceananigans.Grids: Grids as GD
 using Oceananigans.MultiRegion: MultiRegion as MR
 using Oceananigans.Solvers: Solvers as SO
-using Oceananigans.Utils: Utils as UT, apply_regionally!, linear_expand, __linear_ndrange, MappedCompilerMetadata
+using Oceananigans.Utils: Utils as UT, apply_regionally!, linear_expand, __linear_ndrange,
+    MappedCompilerMetadata, MappedKernel
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
@@ -244,9 +248,6 @@ if HAS_CUDA_MAXREGS
         end
     end
 else
-    using Adapt: Adapt
-    using KernelAbstractions.NDIteration: NDIteration
-
     const CUDABackendSupertype = supertype(CUDABackend)
 
     struct CUDACompileHintBackend{M <: Union{Nothing, Int}} <: CUDABackendSupertype
@@ -507,5 +508,418 @@ function UT.update_graph(::CUDAGPU, exec::CUDA.CuGraphExec, f)
 end
 
 UT.launch_graph(::CUDAGPU, exec::CUDA.CuGraphExec) = (CUDA.launch(exec); nothing)
+
+#####
+##### Opt-in CUDA kernel launch autotuner and replay
+#####
+
+const HAS_CUDA_KERNEL_CALL = isdefined(CUDA, :KernelCall) &&
+                             isdefined(CUDA, :kernel_compile) &&
+                             isdefined(CUDA, :kernel_launch)
+const HostArray = isdefined(Base, :Memory) ? Union{Array, Base.Memory} : Array
+const CUDA_REPLAY_MISS = UT.TunedLaunchConfig(0, 0, 0, 0)
+const CUDA_CONFIG_CACHE = Dict{Tuple{UInt, UInt, UInt, Int, Int}, UT.TunedLaunchConfig}()
+const CUDA_CONFIG_EPOCH = Ref{Int}(-1)
+
+@inline backend_fastmath(device_backend::CUDABackend) =
+    @static HAS_CUDA_FASTMATH ? device_backend.fastmath : (Base.JLOptions().fast_math == 1)
+
+@inline @generated function argument_signature_id(arguments::A) where A <: Tuple
+    expression = :($(objectid(A)))
+    for (index, parameter) in enumerate(A.parameters)
+        if !isconcretetype(parameter) || parameter <: Type
+            expression = :(hash(objectid(Core.Typeof(arguments[$index])), $expression))
+        end
+    end
+    return expression
+end
+
+@inline @generated function build_cuda_kernel_call(kernel_function, context, arguments::Tuple)
+    argument_expressions = [:(arguments[$index]) for index in 1:fieldcount(arguments)]
+    return :(CUDA.KernelCall(kernel_function, context, $(argument_expressions...)))
+end
+
+@inline function compile_cuda_kernel(kernel_function, context, arguments::Tuple,
+                                     device_backend::CUDABackend, maxthreads::Int,
+                                     maxregs::Int, min_blocks::Int)
+    always_inline = device_backend.always_inline
+    fastmath = backend_fastmath(device_backend)
+    @static if HAS_CUDA_KERNEL_CALL
+        call = build_cuda_kernel_call(kernel_function, context, arguments)
+        host_kernel = if maxregs == 0 && min_blocks == 0
+            CUDA.kernel_compile(call; always_inline, fastmath, maxthreads)
+        else
+            CUDA.kernel_compile(call; always_inline, fastmath, maxthreads,
+                                maxregs = maxregs > 0 ? maxregs : nothing,
+                                blocks_per_sm = min_blocks > 0 ? min_blocks : nothing)
+        end
+        return host_kernel, call
+    else
+        converted_context = CUDA.cudaconvert(context)
+        converted_arguments = map(CUDA.cudaconvert, arguments)
+        signature = Tuple{Core.Typeof(converted_context), map(Core.Typeof, converted_arguments)...}
+        host_kernel = if maxregs == 0 && min_blocks == 0
+            CUDA.cufunction(kernel_function, signature; always_inline, fastmath, maxthreads)
+        else
+            CUDA.cufunction(kernel_function, signature; always_inline, fastmath, maxthreads,
+                            maxregs = maxregs > 0 ? maxregs : nothing,
+                            blocks_per_sm = min_blocks > 0 ? min_blocks : nothing)
+        end
+        return host_kernel, context
+    end
+end
+
+@inline function execute_cuda_kernel!(host_kernel, payload, kernel_arguments::Tuple,
+                                      threads::Int, blocks::Int)
+    @static if HAS_CUDA_KERNEL_CALL
+        CUDA.kernel_launch(host_kernel, payload; threads, blocks)
+    else
+        host_kernel(payload, kernel_arguments...; threads, blocks)
+    end
+    return nothing
+end
+
+@inline function tuned_cuda_iterspace(loop::Kernel{CUDABackend}, ::StaticSize{W}) where W
+    device_backend = backend(loop)
+    raw_function = getfield(loop, :f)
+    tuned_loop = Kernel{typeof(device_backend), StaticSize{W},
+                        KernelAbstractions.ndrange(loop), typeof(raw_function)}(device_backend, raw_function)
+    ndrange_value, _, iterspace, _ = launch_config(tuned_loop, nothing, nothing)
+    tuned_context = mkcontext(tuned_loop, ndrange_value, iterspace)
+    threads = length(NDIteration.workitems(iterspace))
+    blocks = length(NDIteration.blocks(iterspace))
+    return device_backend, tuned_loop.f, tuned_context, threads, blocks
+end
+
+@noinline function launch_tuned_cuda!(loop::Kernel{CUDABackend}, workgroup::StaticSize{W},
+                                      maxregs::Int, min_blocks::Int,
+                                      kernel_arguments::A) where {W, A <: Tuple}
+    device_backend, kernel_function, tuned_context, threads, blocks = tuned_cuda_iterspace(loop, workgroup)
+    blocks == 0 && return nothing
+    host_kernel, payload = compile_cuda_kernel(kernel_function, tuned_context, kernel_arguments,
+                                               device_backend, threads, maxregs, min_blocks)
+    execute_cuda_kernel!(host_kernel, payload, kernel_arguments, threads, blocks)
+    return nothing
+end
+
+@noinline function dispatch_tuned_workgroup!(::Val{1}, loop::Kernel{CUDABackend},
+                                             config::UT.TunedLaunchConfig,
+                                             kernel_arguments::A) where A <: Tuple
+    wx = config.workgroup_x
+    maxregs = config.maxregs
+    min_blocks = config.min_blocks
+    wx == 32  && return launch_tuned_cuda!(loop, StaticSize{(32,)}(),  maxregs, min_blocks, kernel_arguments)
+    wx == 64  && return launch_tuned_cuda!(loop, StaticSize{(64,)}(),  maxregs, min_blocks, kernel_arguments)
+    wx == 128 && return launch_tuned_cuda!(loop, StaticSize{(128,)}(), maxregs, min_blocks, kernel_arguments)
+    wx == 256 && return launch_tuned_cuda!(loop, StaticSize{(256,)}(), maxregs, min_blocks, kernel_arguments)
+    wx == 512 && return launch_tuned_cuda!(loop, StaticSize{(512,)}(), maxregs, min_blocks, kernel_arguments)
+    return launch_tuned_cuda!(loop, StaticSize{(wx,)}(), maxregs, min_blocks, kernel_arguments)
+end
+
+@noinline function dispatch_tuned_workgroup!(::Val{2}, loop::Kernel{CUDABackend},
+                                             config::UT.TunedLaunchConfig,
+                                             kernel_arguments::A) where A <: Tuple
+    wx = config.workgroup_x
+    wy = config.workgroup_y
+    maxregs = config.maxregs
+    min_blocks = config.min_blocks
+    wx == 16  && wy == 16 && return launch_tuned_cuda!(loop, StaticSize{(16, 16)}(), maxregs, min_blocks, kernel_arguments)
+    wx == 32  && wy == 4  && return launch_tuned_cuda!(loop, StaticSize{(32, 4)}(),  maxregs, min_blocks, kernel_arguments)
+    wx == 32  && wy == 8  && return launch_tuned_cuda!(loop, StaticSize{(32, 8)}(),  maxregs, min_blocks, kernel_arguments)
+    wx == 64  && wy == 4  && return launch_tuned_cuda!(loop, StaticSize{(64, 4)}(),  maxregs, min_blocks, kernel_arguments)
+    wx == 128 && wy == 2  && return launch_tuned_cuda!(loop, StaticSize{(128, 2)}(), maxregs, min_blocks, kernel_arguments)
+    wx == 256 && wy == 1  && return launch_tuned_cuda!(loop, StaticSize{(256, 1)}(), maxregs, min_blocks, kernel_arguments)
+    wx == 32  && wy == 16 && return launch_tuned_cuda!(loop, StaticSize{(32, 16)}(), maxregs, min_blocks, kernel_arguments)
+    return launch_tuned_cuda!(loop, StaticSize{(wx, wy)}(), maxregs, min_blocks, kernel_arguments)
+end
+
+@noinline function dispatch_tuned_workgroup!(::Val, loop::Kernel{CUDABackend},
+                                             config::UT.TunedLaunchConfig,
+                                             kernel_arguments::A) where A <: Tuple
+    workgroup = config.workgroup_y == 0 ? (config.workgroup_x,) : (config.workgroup_x, config.workgroup_y)
+    return launch_tuned_cuda!(loop, StaticSize{workgroup}(), config.maxregs, config.min_blocks, kernel_arguments)
+end
+
+@noinline function compile_tuned_candidate(loop::Kernel{CUDABackend}, workgroup::StaticSize{W},
+                                           maxregs::Int, min_blocks::Int,
+                                           kernel_arguments::A) where {W, A <: Tuple}
+    device_backend, kernel_function, tuned_context, threads, blocks = tuned_cuda_iterspace(loop, workgroup)
+    blocks == 0 && return nothing
+    compiled = try
+        compile_cuda_kernel(kernel_function, tuned_context, kernel_arguments,
+                            device_backend, threads, maxregs, min_blocks)
+    catch error
+        (error isa CUDA.CuError || error isa CUDA.InvalidIRError) || rethrow()
+        return nothing
+    end
+    host_kernel, payload = compiled
+    threads <= Int(CUDA.maxthreads(host_kernel)) || return nothing
+    return (host_kernel, payload, threads, blocks, Int(CUDA.registers(host_kernel)))
+end
+
+function compile_cuda_candidate(@nospecialize(loop::Kernel{CUDABackend}), workgroup::Tuple,
+                                maxregs::Int, min_blocks::Int,
+                                @nospecialize(kernel_arguments::Tuple),
+                                maximum_threads::Int, maximum_x::Int, maximum_y::Int)
+    valid = if length(workgroup) == 1
+        1 <= workgroup[1] <= min(maximum_threads, maximum_x)
+    else
+        1 <= workgroup[1] <= maximum_x &&
+        1 <= workgroup[2] <= maximum_y &&
+        workgroup[1] * workgroup[2] <= maximum_threads
+    end
+    valid || return nothing
+    return compile_tuned_candidate(loop, StaticSize{workgroup}(), maxregs, min_blocks, kernel_arguments)
+end
+
+function collect_mutable_cuda_arrays!(arrays::Vector{CuArray}, seen_objects::Base.IdSet{Any},
+                                      seen_storage::Set{Tuple{UInt, Int}}, @nospecialize(value))
+    if isbitstype(typeof(value)) || value isa Union{Type, Module, Symbol, AbstractString}
+        return nothing
+    end
+    value in seen_objects && return nothing
+    push!(seen_objects, value)
+
+    if value isa CuArray
+        storage_key = (UInt(pointer(value)), sizeof(value))
+        if !(storage_key in seen_storage)
+            push!(seen_storage, storage_key)
+            push!(arrays, value)
+        end
+        return nothing
+    end
+
+    if value isa HostArray
+        if !isbitstype(eltype(value))
+            for index in eachindex(value)
+                if isassigned(value, index)
+                    collect_mutable_cuda_arrays!(arrays, seen_objects, seen_storage, value[index])
+                end
+            end
+        end
+        return nothing
+    end
+
+    for field_index in 1:nfields(value)
+        if isdefined(value, field_index)
+            collect_mutable_cuda_arrays!(arrays, seen_objects, seen_storage, getfield(value, field_index))
+        end
+    end
+    return nothing
+end
+
+function time_cuda_candidate!(@nospecialize(loop::Kernel{CUDABackend}), workgroup::Tuple,
+                              maxregs::Int, min_blocks::Int,
+                              @nospecialize(kernel_arguments::Tuple), limits::Tuple{Int, Int, Int},
+                              start_event::CUDA.CuEvent, stop_event::CUDA.CuEvent,
+                              mutable_arrays::Vector{CuArray}, snapshots::Vector{CuArray})
+    compiled = compile_cuda_candidate(loop, workgroup, maxregs, min_blocks, kernel_arguments, limits...)
+    compiled === nothing && return nothing
+    host_kernel, payload, threads, blocks, registers = compiled
+    config = UT.autotuner_config
+
+    for _ in 1:config.warmup_launches
+        isempty(snapshots) || foreach(copyto!, mutable_arrays, snapshots)
+        execute_cuda_kernel!(host_kernel, payload, kernel_arguments, threads, blocks)
+    end
+    CUDA.synchronize()
+
+    samples = Vector{Float64}(undef, config.timed_launches)
+    for sample_index in 1:config.timed_launches
+        isempty(snapshots) || foreach(copyto!, mutable_arrays, snapshots)
+        CUDA.record(start_event)
+        execute_cuda_kernel!(host_kernel, payload, kernel_arguments, threads, blocks)
+        CUDA.record(stop_event)
+        CUDA.synchronize(stop_event)
+        samples[sample_index] = Float64(CUDA.elapsed(start_event, stop_event)) * 1_000_000
+    end
+    return (median(samples), threads, registers)
+end
+
+function sweep_cuda_candidates!(@nospecialize(kernel!), @nospecialize(loop::Kernel{CUDABackend}),
+                                worksize_tuple::Tuple, @nospecialize(kernel_arguments::Tuple),
+                                limits::Tuple{Int, Int, Int}, maximum_threads_per_multiprocessor::Int)
+    if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+        throw(ArgumentError("Cannot autotune kernels while CUDA stream capture is active."))
+    end
+
+    config = UT.autotuner_config
+    default_workgroup = NDIteration.get(workgroupsize(loop))
+    workgroup_candidates = UT.valid_workgroup_candidates(worksize_tuple, default_workgroup, limits...,
+                                                         config.candidates_2d, config.candidates_1d)
+
+    mutable_arrays = CuArray[]
+    collect_mutable_cuda_arrays!(mutable_arrays, Base.IdSet{Any}(), Set{Tuple{UInt, Int}}(), kernel_arguments)
+    required_bytes = isempty(mutable_arrays) ? 0 : sum(sizeof, mutable_arrays)
+    free_bytes, _ = CUDA.memory_info()
+    if required_bytes > 0 && required_bytes >= div(free_bytes, 2)
+        @warn string("Skipping launch autotuning for ", kernel!,
+                     " because snapshotting mutable GPU arguments requires ",
+                     required_bytes, " bytes (available: ", free_bytes, " bytes).")
+        return nothing
+    end
+    snapshots = CuArray[copy(array) for array in mutable_arrays]
+
+    start_event = CUDA.CuEvent()
+    stop_event = CUDA.CuEvent()
+    best_workgroup = first(workgroup_candidates)
+    best_maxregs = 0
+    best_min_blocks = 0
+    best_microseconds = typemax(Float64)
+    default_microseconds = typemax(Float64)
+    best_threads = 0
+    best_registers = 0
+    candidates_tested = 0
+    found_candidate = false
+
+    try
+        for (index, workgroup) in enumerate(workgroup_candidates)
+            result = time_cuda_candidate!(loop, workgroup, 0, 0, kernel_arguments, limits,
+                                          start_event, stop_event, mutable_arrays, snapshots)
+            result === nothing && continue
+            median_microseconds, threads, registers = result
+            candidates_tested += 1
+            if index == 1
+                default_microseconds = median_microseconds
+            end
+            if median_microseconds < best_microseconds
+                best_microseconds = median_microseconds
+                best_workgroup = workgroup
+                best_threads = threads
+                best_registers = registers
+                found_candidate = true
+            end
+        end
+
+        uncapped_registers = best_registers
+        if found_candidate && uncapped_registers > config.maxregs_register_threshold
+            register_candidates = Tuple{Int, Int}[]
+            for maxregs in config.maxregs_candidates
+                if 0 < maxregs < uncapped_registers
+                    push!(register_candidates, (maxregs, 0))
+                end
+            end
+            for min_blocks in config.min_blocks_candidates
+                if min_blocks > 0 && best_threads * min_blocks <= maximum_threads_per_multiprocessor
+                    push!(register_candidates, (0, min_blocks))
+                end
+            end
+            for (maxregs, min_blocks) in register_candidates
+                result = time_cuda_candidate!(loop, best_workgroup, maxregs, min_blocks, kernel_arguments,
+                                              limits, start_event, stop_event, mutable_arrays, snapshots)
+                result === nothing && continue
+                median_microseconds, _, registers = result
+                candidates_tested += 1
+                if median_microseconds < best_microseconds
+                    best_microseconds = median_microseconds
+                    best_maxregs = maxregs
+                    best_min_blocks = min_blocks
+                    best_registers = registers
+                end
+            end
+        end
+    finally
+        if !isempty(snapshots)
+            foreach(copyto!, mutable_arrays, snapshots)
+            CUDA.synchronize()
+            foreach(CUDA.unsafe_free!, snapshots)
+        end
+    end
+
+    found_candidate || return nothing
+    if default_microseconds == typemax(Float64)
+        default_microseconds = best_microseconds
+    end
+
+    is_one_dimensional = length(worksize_tuple) == 1
+    default_pair = is_one_dimensional ? (default_workgroup[1], 0) : (default_workgroup[1], default_workgroup[2])
+    tuned_config = UT.TunedLaunchConfig(best_workgroup[1], is_one_dimensional ? 0 : best_workgroup[2],
+                                        best_maxregs, best_min_blocks)
+    measurement = (; default_workgroup = default_pair, default_microseconds,
+                   tuned_microseconds = best_microseconds, registers = best_registers, candidates_tested)
+    return tuned_config, measurement
+end
+
+function lookup_cuda_config(replay_key::Tuple{UInt, UInt, UInt, Int, Int})
+    return Base.@lock UT.AUTOTUNE_LOCK begin
+        if CUDA_CONFIG_EPOCH[] != UT.AUTOTUNE_CACHE_EPOCH[]
+            empty!(CUDA_CONFIG_CACHE)
+            CUDA_CONFIG_EPOCH[] = UT.AUTOTUNE_CACHE_EPOCH[]
+        end
+        get(CUDA_CONFIG_CACHE, replay_key, nothing)
+    end
+end
+
+@noinline function resolve_cuda_autotune_config!(@nospecialize(grid), @nospecialize(kernel!),
+                                                 @nospecialize(loop::Kernel{CUDABackend}),
+                                                 @nospecialize(worksize),
+                                                 @nospecialize(kernel_arguments::Tuple),
+                                                 replay_key::Tuple{UInt, UInt, UInt, Int, Int})
+    device = CUDA.device()
+    capability = CUDA.capability(device)
+    limits = (Int(CUDA.attribute(device, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)),
+              Int(CUDA.attribute(device, CUDA.DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X)),
+              Int(CUDA.attribute(device, CUDA.DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y)))
+    device_backend = backend(loop)
+    worksize_tuple = UT.autotune_worksize_tuple(worksize)
+    kernel_key = UT.kernel_autotune_key(kernel!, grid, kernel_arguments;
+                                        always_inline = device_backend.always_inline,
+                                        fastmath = backend_fastmath(device_backend))
+    cache_key = (String(CUDA.name(device)), string(capability.major, '.', capability.minor),
+                 kernel_key, Int[worksize_tuple...])
+
+    cached = Base.@lock UT.AUTOTUNE_LOCK get(UT.AUTOTUNE_CACHE, cache_key, nothing)
+    if cached !== nothing
+        workgroup = cached.workgroup_y == 0 ? (cached.workgroup_x,) : (cached.workgroup_x, cached.workgroup_y)
+        compiled = compile_cuda_candidate(loop, workgroup, cached.maxregs, cached.min_blocks,
+                                          kernel_arguments, limits...)
+        if compiled !== nothing
+            Base.@lock UT.AUTOTUNE_LOCK (CUDA_CONFIG_CACHE[replay_key] = cached)
+            return cached
+        end
+    end
+
+    if cached !== nothing || UT.autotune_mode() === :replay
+        Base.@lock UT.AUTOTUNE_LOCK (CUDA_CONFIG_CACHE[replay_key] = CUDA_REPLAY_MISS)
+        return nothing
+    end
+
+    maximum_threads_per_multiprocessor = Int(CUDA.attribute(device, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR))
+    swept = sweep_cuda_candidates!(kernel!, loop, worksize_tuple, kernel_arguments, limits,
+                                   maximum_threads_per_multiprocessor)
+    if swept === nothing
+        Base.@lock UT.AUTOTUNE_LOCK (CUDA_CONFIG_CACHE[replay_key] = CUDA_REPLAY_MISS)
+        return nothing
+    end
+    tuned_config, measurement = swept
+    Base.@lock UT.AUTOTUNE_LOCK begin
+        UT.AUTOTUNE_CACHE[cache_key] = tuned_config
+        UT.AUTOTUNE_MEASUREMENTS[cache_key] = measurement
+        CUDA_CONFIG_CACHE[replay_key] = tuned_config
+    end
+    return tuned_config
+end
+
+@noinline function UT.autotune_or_replay_launch!(arch::CUDAGPU, grid, kernel!::F,
+                                                 loop::L, worksize,
+                                                 kernel_arguments::A) where {F, L <: Kernel{CUDABackend}, A <: Tuple}
+    device_backend = backend(loop)
+    map_length = loop isa MappedKernel ? length(loop.index_map) : 0
+    backend_flags = Int(device_backend.always_inline) + 2 * Int(backend_fastmath(device_backend))
+    signature_id = hash(objectid(eltype(grid)), argument_signature_id(kernel_arguments))
+    replay_key = (objectid(L), signature_id, objectid(CUDA.device()), map_length, backend_flags)
+
+    config = lookup_cuda_config(replay_key)
+    if config === nothing
+        config = resolve_cuda_autotune_config!(grid, kernel!, loop, worksize, kernel_arguments, replay_key)
+    end
+    if config !== nothing && config !== CUDA_REPLAY_MISS
+        dispatch_tuned_workgroup!(Val(length(NDIteration.get(workgroupsize(loop)))), loop, config, kernel_arguments)
+        return nothing
+    end
+
+    loop(AC.convert_to_device(arch, kernel_arguments)...)
+    return nothing
+end
 
 end # module OceananigansCUDAExt
