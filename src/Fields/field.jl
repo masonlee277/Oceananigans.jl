@@ -1,6 +1,7 @@
 using Oceananigans: prognostic_state, restore_prognostic_state!
 using Oceananigans.Architectures: CPU, convert_to_device, on_architecture
-using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, BoundaryCondition, LeftBoundary, MCBC,
+using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, BoundaryCondition,
+                                       FieldBoundaryConditions, LeftBoundary, MCBC,
                                        NFBC, RightBoundary, Zipper, construct_boundary_conditions_kernels,
                                        halo_fill_args, validate_boundary_condition_architecture,
                                        validate_boundary_condition_topology
@@ -1032,6 +1033,29 @@ function BoundaryConditions.fill_halo_regions!(field::Field, positional_args...;
     GC.@preserve args begin
         converted_args = convert_to_device(arch, args)
         fill_halo_regions!(converted_args...; kwargs...)
+    end
+
+    return nothing
+end
+
+@inline bottom_and_top_halo_fill_args(bcs, args) = ()
+
+@inline function bottom_and_top_halo_fill_args(bcs::FieldBoundaryConditions, args)
+    return halo_fill_args((bcs.bottom, bcs.top), args)
+end
+
+function BoundaryConditions.fill_bottom_and_top_halo!(field::Field, positional_args...; kwargs...)
+    arch = architecture(field.grid)
+    args = (field.data,
+            field.boundary_conditions,
+            field.indices,
+            instantiated_location(field),
+            field.grid,
+            bottom_and_top_halo_fill_args(field.boundary_conditions, positional_args)...)
+
+    GC.@preserve args begin
+        converted_args = convert_to_device(arch, args)
+        fill_bottom_and_top_halo!(converted_args...; kwargs...)
     end
 
     return nothing
