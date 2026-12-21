@@ -1,0 +1,418 @@
+include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
+
+using Adapt: Adapt
+using CUDA: CUDA
+using KernelAbstractions: KernelAbstractions
+using OffsetArrays: OffsetArrays
+using Test: @test, @test_throws, @testset
+
+using Oceananigans: Oceananigans, CPU, Center, CenterField, Periodic, RectilinearGrid,
+                    fill_halo_regions!, interior, set!
+using Oceananigans.Grids: Grids
+using Oceananigans.Utils: Utils
+
+const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
+
+@testset "Scoped field layout and VMM configuration" begin
+    @test Grids.current_field_layout() === nothing
+
+    result = Grids.with_field_layout(:aligned_pitched; compressed = true) do
+        outer = Grids.current_field_layout()
+        inner = Grids.with_field_layout(:column_blocked; compressed = false) do
+            Grids.current_field_layout()
+        end
+        (outer, inner, Grids.current_field_layout())
+    end
+
+    @test result[1] == (layout = :aligned_pitched, compressed = true)
+    @test result[2] == (layout = :column_blocked, compressed = false)
+    @test result[3] == (layout = :aligned_pitched, compressed = true)
+    @test Grids.current_field_layout() === nothing
+
+    @test_throws ErrorException Grids.with_field_layout(:column_blocked) do
+        error("unwind test")
+    end
+    @test Grids.current_field_layout() === nothing
+    @test_throws ArgumentError Grids.with_field_layout(() -> nothing, :invalid_layout)
+
+    old_layout = Grids.gpu_layout_mode()
+    old_vmm = Grids.vmm_compress_mode()
+    try
+        @test Grids.set_gpu_layout_mode!(:aligned_pitched) === :aligned_pitched
+        @test Grids.gpu_layout_mode() === :aligned_pitched
+        @test Grids.set_gpu_layout_mode!(:column_blocked) === :column_blocked
+        @test Grids.set_gpu_layout_mode!(:legacy) === :legacy
+        @test_throws ArgumentError Grids.set_gpu_layout_mode!(:bogus)
+
+        @test Grids.set_vmm_compress_mode!(:sel48) === :sel48
+        @test Grids.vmm_compress_mode() === :sel48
+        @test Grids.set_vmm_compress_mode!(:sel72) === :sel72
+        @test Grids.set_vmm_compress_mode!(:all) === :all
+        @test Grids.set_vmm_compress_mode!(:off) === :off
+        @test_throws ArgumentError Grids.set_vmm_compress_mode!(:bogus)
+    finally
+        Grids.set_gpu_layout_mode!(old_layout)
+        Grids.set_vmm_compress_mode!(old_vmm)
+    end
+
+    grid = RectilinearGrid(CPU(); size = (8, 6, 4), extent = (1, 1, 1), halo = (2, 2, 2))
+    cb_cpu = Grids.allocate_column_blocked_data(grid, (Center(), Center(), Center()))
+    vmm_cpu = Grids.allocate_vmm_field_data(grid, (Center(), Center(), Center()))
+    @test size(cb_cpu) == (12, 10, 8)
+    @test size(vmm_cpu) == (12, 10, 8)
+    @test OffsetArrays.offsets(cb_cpu) == (-2, -2, -2)
+end
+
+@testset "AlignedPitchedOffsetArray 3D parent and (0,0,0) pre-offset contracts" begin
+    for (FT, dims, offs) in ((Float32, (26, 14, 10), (-5, -5, -5)),
+                             (Float32, (32, 8, 6), (0, 0, 0)),
+                             (Float64, (20, 10, 8), (-3, -3, -3)))
+        p = CUDAExt.aligned_pitch_params(FT, dims, offs)
+        @test p.SX % p.align_elems == 0
+        @test (p.PadHead - offs[1]) % p.align_elems == 0
+
+        origin_111 = CUDAExt.aligned_origin_111_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
+        @test origin_111 % p.align_elems == 0
+
+        a = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        pa = parent(a)
+        @test pa isa AbstractArray{FT, 3}
+        @test size(a) == dims
+        @test size(pa) == dims
+        @test axes(pa) == Base.OneTo.(dims)
+        @test OffsetArrays.offsets(a) == offs
+
+        ref = Array{FT, 3}(undef, dims...)
+        origin_000 = CUDAExt.aligned_origin_000_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
+        for k in axes(a, 3), j in axes(a, 2), i in axes(a, 1)
+            val = convert(FT, i * 100 + j * 10 + k)
+            a[i, j, k] = val
+            ref[i - offs[1], j - offs[2], k - offs[3]] = val
+            expected_zero_based = CUDAExt.aligned_storage_index(a, i, j, k) - 1
+            preoffset_zero_based = origin_000 + (i + p.SX * (j + dims[2] * k))
+            @test preoffset_zero_based == expected_zero_based
+        end
+
+        @test Array(pa) == ref
+        for kp in 1:dims[3], jp in 1:dims[2], ip in 1:dims[1]
+            @test pa[ip, jp, kp] == ref[ip, jp, kp]
+            @test pa[ip, jp, kp] == a[ip + offs[1], jp + offs[2], kp + offs[3]]
+        end
+
+        # similar, fill!, copy, zero, same-layout & cross-layout copyto!, broadcasting
+        psim = similar(pa)
+        @test typeof(psim) == typeof(pa)
+        @test size(psim) == dims
+        fill!(psim, convert(FT, 7))
+        @test all(==(convert(FT, 7)), Array(psim))
+
+        pdiff = similar(pa, Int, (4, 5))
+        @test pdiff isa Array{Int, 2}
+        @test size(pdiff) == (4, 5)
+
+        copyto!(psim, pa)
+        @test Array(psim) == ref
+
+        other = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        copyto!(parent(other), ref)
+        @test Array(parent(other)) == ref
+
+        bc_dst = similar(pa)
+        bc_dst .= convert(FT, 2) .* pa .+ convert(FT, 1)
+        @test Array(bc_dst) == convert(FT, 2) .* ref .+ convert(FT, 1)
+
+        acopy = copy(a)
+        @test Array(parent(acopy)) == ref
+        azero = zero(a)
+        @test all(iszero, Array(parent(azero)))
+
+        # Synthetic device pointer and exact alias_extent bounds (including negative origin_000)
+        es = Base.aligned_sizeof(FT)
+        base_addr = UInt(0x0000_7f00_0040_0000)
+        ptr_000 = Core.LLVMPtr{FT, CUDA.AS.Global}(base_addr + reinterpret(UInt, origin_000 * es))
+        dev = CUDAExt.AlignedPitchedDeviceArray{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}(ptr_000)
+        pdev = parent(dev)
+        @test pdev isa CUDAExt.AlignedPitchedParent3DDev{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}
+        @test UInt(pointer(pdev)) == base_addr
+        @test size(pdev) == dims
+
+        if CUDAExt.HAS_CUDA_ALIAS_HOOKS
+            @test CUDA.CUDACore.alias_pointer_offset(typeof(dev)) == 0
+            @test CUDA.CUDACore.alias_pointer_offset(typeof(pdev)) == 0
+            lo, hi = CUDA.CUDACore.alias_extent(dev)
+            @test lo == base_addr
+            @test hi == base_addr + UInt(p.total_len * es)
+            plo, phi = CUDA.CUDACore.alias_extent(pdev)
+            @test (plo, phi) == (lo, hi)
+        end
+
+        if CUDAExt.HAS_CUDA_STREAMING_ALIGNED
+            @test CUDA.CUDACore.alias_streaming_aligned(dev)
+            @test CUDA.CUDACore.alias_streaming_aligned(pdev)
+        end
+
+        @test CUDAExt.coarsened_byte_alignment(FT, Val(p.SX), Val(p.O[1]), Val(p.PadHead), Val(4)) === Val(4 * es)
+    end
+end
+
+@testset "ColumnBlockedOffsetArray 3D parent and cross-layout contracts" begin
+    for (FT, dims, offs) in ((Float32, (26, 14, 10), (-5, -5, -5)),
+                             (Float32, (32, 8, 6), (0, 0, 0)))
+        p = CUDAExt.column_blocked_params(dims, offs; W = 32)
+        @test ((1 + p.OX) & 31) == 0
+        if offs == (0, 0, 0) && dims[1] % 32 == 0
+            @test p.total_len == prod(dims)
+        end
+
+        cb = CUDAExt.ColumnBlockedOffsetArray(Vector{FT}, FT, dims, offs; W = 32)
+        pcb = parent(cb)
+        @test pcb isa AbstractArray{FT, 3}
+        @test size(cb) == dims
+        @test size(pcb) == dims
+        @test axes(pcb) == Base.OneTo.(dims)
+        @test OffsetArrays.offsets(cb) == offs
+
+        ref = Array{FT, 3}(undef, dims...)
+        for k in axes(cb, 3), j in axes(cb, 2), i in axes(cb, 1)
+            val = convert(FT, i * 37 + j * 13 + k)
+            cb[i, j, k] = val
+            ref[i - offs[1], j - offs[2], k - offs[3]] = val
+        end
+
+        @test Array(pcb) == ref
+        for kp in 1:dims[3], jp in 1:dims[2], ip in 1:dims[1]
+            @test pcb[ip, jp, kp] == ref[ip, jp, kp]
+            @test pcb[ip, jp, kp] == cb[ip + offs[1], jp + offs[2], kp + offs[3]]
+        end
+
+        # Cross-layout copyto! between AlignedPitchedParent3D and ColumnBlockedParent3D
+        ap = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        copyto!(parent(ap), pcb)
+        @test Array(parent(ap)) == ref
+
+        cb2 = similar(pcb)
+        @test typeof(cb2) == typeof(pcb)
+        copyto!(cb2, parent(ap))
+        @test Array(cb2) == ref
+
+        bc_cb = similar(pcb)
+        bc_cb .= convert(FT, 3) .* pcb .- convert(FT, 2)
+        @test Array(bc_cb) == convert(FT, 3) .* ref .- convert(FT, 2)
+
+        # Synthetic device pointer & alias_extent checks
+        es = Base.aligned_sizeof(FT)
+        base_addr = UInt(0x0000_7f00_0080_0000)
+        ptr = Core.LLVMPtr{FT, CUDA.AS.Global}(base_addr)
+        dev = CUDAExt.ColumnBlockedDeviceArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(ptr)
+        pdev = parent(dev)
+        @test pdev isa CUDAExt.ColumnBlockedParent3DDev{FT, p.W, p.S, p.TZ, p.NBX, p.OX + p.O[1], p.OY + p.O[2], p.OZ + p.O[3], CUDA.AS.Global}
+        @test UInt(pointer(pdev)) == base_addr
+
+        if CUDAExt.HAS_CUDA_ALIAS_HOOKS
+            @test CUDA.CUDACore.alias_pointer_offset(typeof(dev)) == 0
+            @test CUDA.CUDACore.alias_pointer_offset(typeof(pdev)) == 0
+            lo, hi = CUDA.CUDACore.alias_extent(dev)
+            @test (lo, hi) == (base_addr, base_addr + UInt(p.total_len * es))
+            @test CUDA.CUDACore.alias_extent(pdev) == (lo, hi)
+        end
+
+        if CUDAExt.HAS_CUDA_STREAMING_ALIGNED
+            @test CUDA.CUDACore.alias_streaming_aligned(dev)
+            @test CUDA.CUDACore.alias_streaming_aligned(pdev)
+        end
+    end
+
+    # Oceananigans Field integration: interior, set!, and periodic halo fill via 3D parent()
+    grid = RectilinearGrid(CPU(), Float32; size = (10, 8, 6), extent = (1, 1, 1), halo = (3, 3, 3),
+                           topology = (Periodic, Periodic, Periodic))
+    Tsz = Grids.total_size((Center(), Center(), Center()), Grids.topology(grid), size(grid), Grids.halo_size(grid))
+    offs = (-3, -3, -3)
+
+    for data in (CUDAExt.AlignedPitchedOffsetArray(Vector{Float32}, Float32, Tsz, offs),
+                 CUDAExt.ColumnBlockedOffsetArray(Vector{Float32}, Float32, Tsz, offs))
+        f = CenterField(grid; data)
+        set!(f, (x, y, z) -> sin(Float32(2π) * x) + cos(Float32(2π) * y) + z)
+        fill_halo_regions!(f)
+        @test size(interior(f)) == size(grid)
+        @test f[0, 1, 1] == f[10, 1, 1]
+        @test f[11, 1, 1] == f[1, 1, 1]
+        @test f[1, 0, 1] == f[1, 8, 1]
+        @test f[1, 1, 0] == f[1, 1, 6]
+    end
+end
+
+@testset "AoSoA32z, AoS2ColumnBlocked, and ConstZMetricTable" begin
+    dims = (16, 6, 8)
+    offs = (-2, -2, -2)
+
+    aosoa = CUDAExt.AoSoA32zTupleArray{Float32, 4}(Vector{Float32}, dims, offs; W = 32)
+    s2 = CUDAExt.field_view(aosoa, Val(2))
+    s4 = CUDAExt.field_view(aosoa, Val(4))
+    aosoa[1, 1, 1] = (1f0, 2f0, 3f0, 4f0)
+    @test aosoa[1, 1, 1] == (1f0, 2f0, 3f0, 4f0)
+    @test s2[1, 1, 1] == 2f0
+    @test s4[1, 1, 1] == 4f0
+    s2[3, 2, 1] = 9f0
+    @test aosoa[3, 2, 1] == (0f0, 9f0, 0f0, 0f0)
+
+    if CUDAExt.HAS_CUDA_ALIAS_HOOKS
+        base_addr = UInt(0x0000_7f00_0100_0000)
+        p = CUDAExt.aosoa32z_params(dims, offs, 4; W = 32)
+        tdev = CUDAExt.AoSoA32zDeviceTupleArray{Float32, 4, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(
+            Core.LLVMPtr{Float32, CUDA.AS.Global}(base_addr))
+        sdev = CUDAExt.field_view(tdev, Val(3))
+        @test CUDA.CUDACore.alias_extent(tdev) == (base_addr, base_addr + UInt(p.total_len * sizeof(Float32)))
+        @test CUDA.CUDACore.alias_extent(sdev) == CUDA.CUDACore.alias_extent(tdev)
+    end
+
+    aos2 = CUDAExt.AoS2ColumnBlockedOffsetArray(Vector, Float32, dims, offs; W = 32)
+    aos2[2, 1, 3] = (11f0, 22f0)
+    @test aos2[2, 1, 3] == (11f0, 22f0)
+
+    m1 = Float32[10, 20, 30, 40, 50, 60]
+    m2 = Float32[1, 2, 3, 4, 5, 6]
+    tbl = CUDAExt.ConstZMetricTable((m1, m2), 2; sym = :test_zmetrics_const)
+    @test tbl[1, 1] == 30f0
+    @test tbl[2, 0] == 2f0
+    v2 = CUDAExt.metric_view(tbl, Val(2))
+    @test v2[1] == 3f0
+    @test v2[-1] == 1f0
+    dtbl = Adapt.adapt(CUDA.KernelAdaptor(), tbl)
+    dvec = Adapt.adapt(CUDA.KernelAdaptor(), v2)
+    @test sizeof(dtbl) == 0
+    @test sizeof(dvec) == 0
+    @test CUDAExt.metric_view(dtbl, Val(2)) === dvec
+end
+
+@testset "CoWPointerSwapArray lifecycle, parity, and snapshot/restore" begin
+    a = Float32[1, 2, 3, 4]
+    b = Float32[10, 20, 30, 40]
+    u, u0 = Utils.cow_pair(a, b)
+
+    @test length(u.pool.slots) == 2
+    @test u.pool === u0.pool
+    @test u.active !== u0.active
+    @test u.active.refcount == 1
+    @test u0.active.refcount == 1
+    @test Utils.cow_parity(u) == false
+    initial_u_slot = Utils.slot_id(u)
+
+    # Step 1 start: O(1) zero-byte alias copy_parent!(u0, u)
+    Utils.cow_copy_parent!(u0, u)
+    @test u0.active === u.active
+    @test u.active.refcount == 2
+    @test count(s -> s.refcount == 0, u.pool.slots) == 1
+
+    # Stage 1 write: zero-byte detach onto spare slot, flips parity
+    Utils.prepare_write!(u; overwrite_mode = :full_interior)
+    @test u.active !== u0.active
+    @test u.active.refcount == 1
+    @test u0.active.refcount == 1
+    @test u.halo_dirty == true
+    @test Utils.cow_parity(u) == true
+    stage1_slot = Utils.slot_id(u)
+    @test stage1_slot != initial_u_slot
+    u .= Float32[5, 6, 7, 8]
+    @test collect(u) == Float32[5, 6, 7, 8]
+    @test collect(u0) == Float32[1, 2, 3, 4]
+
+    # Stage 2 & Stage 3 writes: no-op when sole owner
+    Utils.prepare_write!(u; overwrite_mode = :full_interior)
+    @test Utils.slot_id(u) == stage1_slot
+    Utils.prepare_write!(u; overwrite_mode = :full_interior)
+    @test Utils.slot_id(u) == stage1_slot
+
+    # Snapshot before simulated graph capture step, mutate, then restore exact state
+    snap = Utils.snapshot_cow_slots((; u), (; u0))
+    Utils.cow_copy_parent!(u0, u)
+    Utils.prepare_write!(u; overwrite_mode = :full_interior)
+    @test Utils.cow_parity(u) == false
+    @test Utils.slot_id(u) == initial_u_slot
+
+    Utils.restore_cow_slots!(snap)
+    @test Utils.cow_parity(u) == true
+    @test Utils.slot_id(u) == stage1_slot
+    @test u.active.refcount == 1
+    @test u0.active.refcount == 1
+
+    # Partial / copy_on_write detach preserves existing data bitwise
+    Utils.cow_copy_parent!(u0, u)
+    Utils.prepare_write!(u; overwrite_mode = :copy_on_write)
+    @test u.active !== u0.active
+    @test u.halo_dirty == false
+    @test collect(u) == collect(u0)
+    u[1] = 99f0
+    @test u[1] == 99f0
+    @test u0[1] == 5f0
+
+    @test_throws ArgumentError Utils.prepare_write!(u; overwrite_mode = :invalid)
+end
+
+@testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin
+    # SparseWarpMask CPU roundtrip
+    mask = Utils.allocate_sparse_warp_mask(CPU(), (64, 4, 2); block_size = 256)
+    @test Utils.mask_bytes(mask) >= sizeof(UInt32)
+    @test !Utils.warp_is_active(mask, 0)
+    @test !Utils.warp_is_active(mask, 15)
+    Utils.mark_active_warp!(mask, 0, true)
+    Utils.mark_active_warp!(mask, 15, true)
+    Utils.mark_active_warp!(mask, 7, false)
+    @test Utils.warp_is_active(mask, 0)
+    @test Utils.warp_is_active(mask, 15)
+    @test !Utils.warp_is_active(mask, 7)
+    Utils.zero_sparse_warp_mask!(mask)
+    @test !Utils.warp_is_active(mask, 0)
+    @test !Utils.warp_is_active(mask, 15)
+
+    # PairedFieldView & Float32x2 0-ULP arithmetic
+    x = Utils.Float32x2(2f0, -3f0)
+    y = Utils.Float32x2(4f0, 5f0)
+    z = Utils.Float32x2(1f0, 2f0)
+    @test Utils.lane1(x + y) === 6f0 && Utils.lane2(x + y) === 2f0
+    @test Utils.lane1(x - y) === -2f0 && Utils.lane2(x - y) === -8f0
+    @test Utils.lane1(x * y) === 8f0 && Utils.lane2(x * y) === -15f0
+    @test Utils.lane1(fma(x, y, z)) === fma(2f0, 4f0, 1f0)
+    @test Utils.lane2(fma(x, y, z)) === fma(-3f0, 5f0, 2f0)
+    @test Utils.lane1(abs(x)) === 2f0 && Utils.lane2(abs(x)) === 3f0
+    @test Utils.lane1(max(x, y)) === 4f0 && Utils.lane2(min(x, y)) === -3f0
+    @test ifelse(true, x, y) === x
+    @test ifelse(false, x, y) === y
+
+    r0, r1, r2 = Utils.batch_rcp6_v2f32(Utils.Float32x2(2f0, 4f0), Utils.Float32x2(5f0, 8f0), Utils.Float32x2(10f0, 16f0))
+    @test isapprox(Utils.lane1(r0), 0.5f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(r2), 1f0 / 16f0; rtol = 1f-6)
+
+    f1 = fill(1f0, 4, 3, 2)
+    f2 = fill(2f0, 4, 3, 2)
+    pv = Utils.paired_field_view(f1, f2)
+    @test size(pv) == (4, 3, 2)
+    @test pv[2, 2, 1] === Utils.Float32x2(1f0, 2f0)
+    pv[2, 2, 1] = Utils.Float32x2(7f0, 9f0)
+    @test f1[2, 2, 1] === 7f0 && f2[2, 2, 1] === 9f0
+
+    # GreenCtx CPU fallbacks
+    @test Utils.green_ctx_create(CPU()) === nothing
+    @test Utils.green_ctx_active_split(CPU(), nothing) === nothing
+    @test Utils.green_ctx_retune!(CPU(), nothing, 1, 1) == false
+    @test Utils.green_ctx_calibrate!(CPU(), nothing, () -> 1, () -> 2) == false
+    @test Utils.green_ctx_fork_join!(CPU(), nothing, () -> 11, () -> 22) == (11, 22)
+
+    # with_kernel_hints codegen and clustersize validation & CUDA backend handling
+    @test Utils.with_kernel_hints(KernelAbstractions.CPU(); codegen = :llvmgpu, clustersize = (2, 1, 1)) === KernelAbstractions.CPU()
+    @test_throws ArgumentError Utils.with_kernel_hints(KernelAbstractions.CPU(); codegen = :invalid)
+    @test_throws ArgumentError Utils.with_kernel_hints(KernelAbstractions.CPU(); clustersize = 0)
+    @test_throws ArgumentError Utils.with_kernel_hints(KernelAbstractions.CPU(); clustersize = (1, 0, 1))
+
+    cb = CUDA.CUDABackend()
+    hinted = Utils.with_kernel_hints(cb; maxregs = 64, codegen = :llvmgpu, clustersize = (2, 1, 1))
+    @test hinted isa Union{CUDA.CUDABackend, CUDAExt.CUDACompileHintBackend}
+    if hinted isa CUDAExt.CUDACompileHintBackend
+        @test hinted.maxregs == 64
+        @test hinted.codegen === :llvmgpu
+        @test hinted.clustersize == (2, 1, 1)
+        rehinted = Utils.with_kernel_hints(hinted; maxregs = 96)
+        @test rehinted.maxregs == 96
+        @test rehinted.codegen === :llvmgpu
+        @test rehinted.clustersize == (2, 1, 1)
+    end
+end
