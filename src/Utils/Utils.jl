@@ -1,7 +1,7 @@
 module Utils
 
 export configure_kernel, launch!, KernelParameters, kernel_time_step
-export GraphCache, execute_captured!, supports_graphs
+export GraphCache, execute_captured!, supports_graphs, invalidate_graph_caches!, without_graph_capture
 export autotune_mode, set_autotune_mode!, load_autotune_cache!, save_autotune_cache, clear_autotune_cache!
 export autotune_cache, autotune_measurements, autotuner_config
 export prettytime, pretty_filesize

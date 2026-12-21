@@ -4,7 +4,8 @@ using KernelAbstractions: KernelAbstractions, @kernel, @index
 using Oceananigans.Architectures: convert_to_device
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
                           StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
-                          GraphCache, execute_captured!, supports_graphs, sync_device!,
+                          GraphCache, execute_captured!, supports_graphs, invalidate_graph_caches!,
+                          without_graph_capture, sync_device!,
                           MultiRegionObject, isregional, apply_regionally!,
                           TunedLaunchConfig, autotune_mode, set_autotune_mode!,
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
@@ -1278,6 +1279,90 @@ end
         if supports_graphs(arch)
             @test_throws ErrorException("user boom") execute_captured!(throw_on_capture, error_cache, arch, :err_key)
         end
+
+        # CUDA capture errors (CaptureError on CUDA 6.6+, ERROR_CAPTURED_EVENT on CUDA 6+)
+        # fall back to eager execution and mark the key uncapturable rather than rethrowing.
+        if supports_graphs(arch)
+            capture_errors = Any[]
+            isdefined(CUDA, :CaptureError) && push!(capture_errors, CUDA.CaptureError("simulated capture error"))
+            isdefined(CUDA, :ERROR_CAPTURED_EVENT) && push!(capture_errors, CUDA.CuError(CUDA.ERROR_CAPTURED_EVENT))
+            for (error_index, capture_error) in enumerate(capture_errors)
+                capture_error_cache = GraphCache(2)
+                capture_error_calls = Ref(0)
+                function throw_capture_error_during_record()
+                    capture_error_calls[] += 1
+                    Oceananigans.Utils.is_capturing_graph(arch) && throw(capture_error)
+                    launch!(arch, grid, :xyz, _graph_axpy!, y_sync, x, Δτ₁)
+                    return nothing
+                end
+                for _ in 1:3
+                    execute_captured!(throw_capture_error_during_record, capture_error_cache, arch, (:capture_error_key, error_index))
+                end
+                @test length(capture_error_cache) == 0
+                @test capture_error_calls[] == 4
+                @test length(capture_error_cache.uncapturable) == 1
+            end
+        end
+
+        # without_graph_capture suspends both capture and replay, nests cleanly, and restores on throw
+        suspended_cache = GraphCache(2)
+        y_suspended = CenterField(grid)
+        y_suspended_eager = CenterField(grid)
+        without_graph_capture() do
+            without_graph_capture() do
+                for _ in 1:3
+                    run_graph_step!(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2)
+                    for _ in 1:2
+                        launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
+                    end
+                end
+            end
+        end
+        sync_device!(arch)
+        @test length(suspended_cache) == 0
+        @test all(Array(interior(y_suspended)) .=== Array(interior(y_suspended_eager)))
+
+        @test_throws ErrorException("suspended boom") without_graph_capture() do
+            error("suspended boom")
+        end
+
+        # Capture resumes cleanly after without_graph_capture exits, and without_graph_capture bypasses cached entries
+        for _ in 1:2
+            run_graph_step!(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2)
+            for _ in 1:2
+                launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
+            end
+        end
+        @test length(suspended_cache) == (supports_graphs(arch) ? 1 : 0)
+
+        eager_calls = Ref(0)
+        without_graph_capture() do
+            execute_captured!(suspended_cache, arch, (y_suspended, x, Δτ₁, 2)) do
+                eager_calls[] += 1
+            end
+        end
+        @test eager_calls[] == 1
+
+        # invalidate_graph_caches! returns nothing, flushes stale entries on next execute_captured!, and re-captures cleanly
+        @test invalidate_graph_caches!() === nothing
+        run_graph_step!(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2)
+        for _ in 1:2
+            launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
+        end
+        @test length(suspended_cache) == 0
+        run_graph_step!(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2)
+        for _ in 1:2
+            launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
+        end
+        @test length(suspended_cache) == (supports_graphs(arch) ? 1 : 0)
+        if supports_graphs(arch)
+            @test graph_replay_allocations(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2) == 0
+            for _ in 1:2
+                launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
+            end
+        end
+        sync_device!(arch)
+        @test all(Array(interior(y_suspended)) .=== Array(interior(y_suspended_eager)))
 
         empty!(cache)
         @test length(cache) == 0

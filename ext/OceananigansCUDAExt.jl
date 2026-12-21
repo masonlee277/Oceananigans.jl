@@ -436,23 +436,39 @@ UT.supports_graphs(::CUDAGPU) = true
 UT.is_capturing_graph(::CUDAGPU) = CUDA.is_capturing()
 UT.graph_handle_type(::CUDAGPU) = CUDA.CuGraphExec
 
+const CUDA_CAPTURE_ERROR_TYPE = isdefined(CUDA, :CaptureError) ? CUDA.CaptureError : Union{}
+const CUDA_CAPTURE_ERROR_CODES = isdefined(CUDA, :ERROR_CAPTURED_EVENT) ?
+    (CUDA.ERROR_STREAM_CAPTURE_UNSUPPORTED,
+     CUDA.ERROR_STREAM_CAPTURE_INVALIDATED,
+     CUDA.ERROR_STREAM_CAPTURE_IMPLICIT,
+     CUDA.ERROR_CAPTURED_EVENT) :
+    (CUDA.ERROR_STREAM_CAPTURE_UNSUPPORTED,
+     CUDA.ERROR_STREAM_CAPTURE_INVALIDATED,
+     CUDA.ERROR_STREAM_CAPTURE_IMPLICIT)
+
 function is_cuda_capture_error(err)
-    return err isa CUDA.CuError && err.code in (CUDA.ERROR_STREAM_CAPTURE_UNSUPPORTED,
-                                                CUDA.ERROR_STREAM_CAPTURE_INVALIDATED,
-                                                CUDA.ERROR_STREAM_CAPTURE_IMPLICIT)
+    return err isa CUDA_CAPTURE_ERROR_TYPE ||
+           (err isa CUDA.CuError && err.code in CUDA_CAPTURE_ERROR_CODES)
 end
+
+const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 
 function record_cuda_graph(f)
     user_error = Ref{Any}(nothing)
+    body = () -> begin
+        try
+            f()
+        catch err
+            is_cuda_capture_error(err) || (user_error[] = err)
+            rethrow()
+        end
+        return nothing
+    end
     graph = try
-        CUDA.capture(; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false) do
-            try
-                f()
-            catch err
-                is_cuda_capture_error(err) || (user_error[] = err)
-                rethrow()
-            end
-            return nothing
+        if CUDA_CAPTURE_HAS_MODE
+            CUDA.capture(body; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
+        else
+            CUDA.capture(body; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
         end
     catch err
         isnothing(user_error[]) && is_cuda_capture_error(err) && return nothing
