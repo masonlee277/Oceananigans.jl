@@ -1,7 +1,7 @@
 module Utils
 
 export configure_kernel, launch!, KernelParameters, kernel_time_step
-export GraphCache, execute_captured!, supports_graphs
+export GraphCache, execute_captured!, supports_graphs, invalidate_graph_caches!, without_graph_capture
 export prettytime, pretty_filesize
 export tupleit, parenttuple, datatuple, datatuples, named_tuple
 export ordered_dict_show

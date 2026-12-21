@@ -26,6 +26,62 @@ capture_graph(arch, f) = nothing
 update_graph(arch, handle, f) = capture_graph(arch, f)
 function launch_graph end
 
+const GRAPH_CACHE_EPOCH = Threads.Atomic{Int}(0)
+const GRAPH_CAPTURE_SUSPENSION_DEPTH = Threads.Atomic{Int}(0)
+
+"""
+$(TYPEDSIGNATURES)
+
+Increment the global graph cache invalidation epoch so every [`GraphCache`](@ref)
+discards previously recorded graphs on its next call to [`execute_captured!`](@ref).
+
+```jldoctest
+using Oceananigans.Utils: GraphCache, invalidate_graph_caches!
+
+cache = GraphCache(4)
+epoch_before = cache.epoch
+invalidate_graph_caches!()
+empty!(cache)
+cache.epoch - epoch_before
+
+# output
+1
+```
+"""
+function invalidate_graph_caches!()
+    Threads.atomic_add!(GRAPH_CACHE_EPOCH, 1)
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Execute `f()` with device graph capture and replay suspended, running every
+[`execute_captured!`](@ref) call eagerly without mutating cache state.
+
+```jldoctest
+using Oceananigans.Utils: without_graph_capture
+
+without_graph_capture() do
+    42
+end
+
+# output
+42
+```
+"""
+function without_graph_capture(f::F) where F
+    Threads.atomic_add!(GRAPH_CAPTURE_SUSPENSION_DEPTH, 1)
+    try
+        return f()
+    finally
+        Threads.atomic_sub!(GRAPH_CAPTURE_SUSPENSION_DEPTH, 1)
+    end
+end
+
+@inline graph_capture_suspended() = GRAPH_CAPTURE_SUSPENSION_DEPTH[] > 0
+@inline graph_cache_epoch() = GRAPH_CACHE_EPOCH[]
+
 struct CachedGraph{F, K, H}
     key :: K
     handle :: H
@@ -51,21 +107,30 @@ cache = GraphCache(4)
 GraphCache(0/4)
 ```
 """
-struct GraphCache
+mutable struct GraphCache
     entries :: Vector{Any}
     seen :: Vector{Any}
     uncapturable :: Vector{Any}
     capacity :: Int
+    epoch :: Int
 
     function GraphCache(capacity::Int = 8)
         capacity > 0 || throw(ArgumentError("GraphCache capacity must be positive, got $capacity"))
-        return new(Any[], Any[], Any[], capacity)
+        return new(Any[], Any[], Any[], capacity, graph_cache_epoch())
     end
 end
 
 Adapt.adapt_structure(to, ::GraphCache) = nothing
 Base.length(cache::GraphCache) = length(cache.entries)
-Base.empty!(cache::GraphCache) = (empty!(cache.entries); empty!(cache.seen); empty!(cache.uncapturable); cache)
+
+function Base.empty!(cache::GraphCache)
+    empty!(cache.entries)
+    empty!(cache.seen)
+    empty!(cache.uncapturable)
+    cache.epoch = graph_cache_epoch()
+    return cache
+end
+
 Base.summary(cache::GraphCache) = "GraphCache($(length(cache))/$(cache.capacity))"
 Base.show(io::IO, cache::GraphCache) = print(io, summary(cache))
 
@@ -130,7 +195,9 @@ counter[]
 ```
 """
 function execute_captured!(f::F, cache::GraphCache, arch, key::K = f) where {F, K}
-    (supports_graphs(arch) && !is_capturing_graph(arch)) || return (f(); nothing)
+    (supports_graphs(arch) && !is_capturing_graph(arch) && !graph_capture_suspended()) || return (f(); nothing)
+
+    cache.epoch != graph_cache_epoch() && empty!(cache)
 
     entries = cache.entries
     H = graph_handle_type(arch)
