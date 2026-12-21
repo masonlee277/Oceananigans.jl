@@ -134,7 +134,8 @@ Solve the batched tridiagonal system of linear equations with right hand side
 TriDiagonal Matrix Algorithm (TDMA).
 
 The result is stored in `ϕ` which must have size `(grid.Nx, grid.Ny, grid.Nz)`.
-`ϕ` and `rhs` may also be tuples of arrays of the same length, in which case all right-hand
+`ϕ` and `rhs` may also be tuples of the same length, with arrays in `ϕ` and arrays or
+custom `get_coefficient` right-hand-side objects in `rhs`, in which case all right-hand
 sides are solved in one pass sharing a single factorization and scratch array `solver.t`.
 
 The `ZDirection` sweep masks products with a zero off-diagonal, so that `0 * NaN` gives `0`
