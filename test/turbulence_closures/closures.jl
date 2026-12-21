@@ -1083,6 +1083,39 @@ end
         @test required_halo_size_x(on_architecture(CPU(), closure)) == 1
     end
 
+    @testset "Single-velocity shear_production matches repeated-velocity form" begin
+        for arch in archs, FT in float_types
+            z = [FT(k) / 7 + FT(0.05) * sin(FT(k)) for k in 0:7]
+            rectilinear_grid = RectilinearGrid(arch, FT; size=(4, 5, 7), x=(0, 1), y=(0, 1), z)
+            xflat_grid = RectilinearGrid(arch, FT; size=(5, 7), y=(0, 1), z, topology=(Flat, Periodic, Bounded))
+            immersed_grid = ImmersedBoundaryGrid(rectilinear_grid, GridFittedBottom((x, y) -> FT(0.25) * x))
+
+            νₑ_func(x, y, z) = FT(0.1) + FT(0.05) * sin(FT(2π) * x) + FT(0.03) * cos(FT(2π) * y) + FT(0.2) * z
+            νₑ_func(y, z)    = νₑ_func(zero(y), y, z)
+            u_func(x, y, z)  = sin(FT(2π) * x) * (1 + z) + FT(0.3) * cos(FT(2π) * y) * z^2
+            u_func(y, z)     = u_func(zero(y), y, z)
+            v_func(x, y, z)  = cos(FT(2π) * x) * z - FT(0.4) * sin(FT(2π) * y) * (1 + z^2)
+            v_func(y, z)     = v_func(zero(y), y, z)
+
+            for grid in (rectilinear_grid, xflat_grid, immersed_grid)
+                νₑ = ZFaceField(grid)
+                u = XFaceField(grid)
+                v = YFaceField(grid)
+                set!(νₑ, νₑ_func)
+                set!(u, u_func)
+                set!(v, v_func)
+                fill_halo_regions!((νₑ, u, v))
+
+                P_single = Field(KernelFunctionOperation{Center, Center, Center}(Oceananigans.TurbulenceClosures.shear_production, grid, νₑ, u, v))
+                P_pair   = Field(KernelFunctionOperation{Center, Center, Center}(Oceananigans.TurbulenceClosures.shear_production, grid, νₑ, u, u, v, v))
+                compute!(P_single)
+                compute!(P_pair)
+
+                @test Array(interior(P_single)) == Array(interior(P_pair))
+            end
+        end
+    end
+
     @testset "Diagnostics" begin
         for arch in archs
             @testset "$closurename [$(typeof(arch))]" for closurename in closures

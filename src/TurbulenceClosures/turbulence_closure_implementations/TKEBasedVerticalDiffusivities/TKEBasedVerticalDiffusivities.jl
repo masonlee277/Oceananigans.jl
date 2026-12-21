@@ -107,6 +107,19 @@ end
     return (Δz_Pyⁿ + Δz_Py⁺) / 2 * Δz⁻¹ᶜᶠᶜ(i, j, k, grid)
 end
 
+@inline function Δz_νₑ_az²ᶠᶜᶠ(i, j, k, grid, νₑ, a)
+    ∂za = ∂zᶠᶜᶠ(i, j, k, grid, a)
+    return ℑxᶠᵃᵃ(i, j, k, grid, νₑ) * ∂za * Δzᶠᶜᶠ(i, j, k, grid) * ∂za
+end
+
+@inline function Δz_νₑ_az²ᶜᶠᶠ(i, j, k, grid, νₑ, a)
+    ∂za = ∂zᶜᶠᶠ(i, j, k, grid, a)
+    return ℑyᵃᶠᵃ(i, j, k, grid, νₑ) * ∂za * Δzᶜᶠᶠ(i, j, k, grid) * ∂za
+end
+
+@inline shear_production_xᶠᶜᶜ(i, j, k, grid, νₑ, u) = ℑbzᵃᵃᶜ(i, j, k, grid, Δz_νₑ_az²ᶠᶜᶠ, νₑ, u) * Δz⁻¹ᶠᶜᶜ(i, j, k, grid)
+@inline shear_production_yᶜᶠᶜ(i, j, k, grid, νₑ, v) = ℑbzᵃᵃᶜ(i, j, k, grid, Δz_νₑ_az²ᶜᶠᶠ, νₑ, v) * Δz⁻¹ᶜᶠᶜ(i, j, k, grid)
+
 @inline function TurbulenceClosures.shear_production(i, j, k, grid, νₑ, uⁿ, u⁺, vⁿ, v⁺)
     # Reconstruct the shear production term in an "approximately conservative" manner
     # (ie respecting the spatial discretization and using a stencil commensurate with the
@@ -116,6 +129,11 @@ end
 
     return ℑxᶜᵃᵃ(i, j, k, grid, shear_production_xᶠᶜᶜ, νₑ, uⁿ, u⁺) +
            ℑyᵃᶜᵃ(i, j, k, grid, shear_production_yᶜᶠᶜ, νₑ, vⁿ, v⁺)
+end
+
+@inline function TurbulenceClosures.shear_production(i, j, k, grid, νₑ, u, v)
+    return ℑxᶜᵃᵃ(i, j, k, grid, shear_production_xᶠᶜᶜ, νₑ, u) +
+           ℑyᵃᶜᵃ(i, j, k, grid, shear_production_yᶜᶠᶜ, νₑ, v)
 end
 
 @inline function turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
