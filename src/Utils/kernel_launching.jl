@@ -214,14 +214,45 @@ backend-specific compile hints.
     return nothing
 end
 
+@inline function validate_codegen(codegen)
+    if codegen !== nothing
+        codegen in (:nvptx, :nvvm, :llvmgpu) ||
+            throw(ArgumentError("`codegen` must be `nothing`, `:nvptx`, `:nvvm`, or `:llvmgpu`; got $(repr(codegen))"))
+    end
+    return nothing
+end
+
+@inline function normalize_clustersize(clustersize)
+    clustersize === nothing && return nothing
+    if clustersize isa Integer && !(clustersize isa Bool)
+        clustersize > 0 || throw(ArgumentError("`clustersize` entries must be positive integers, got $(repr(clustersize))"))
+        c = Int(clustersize)
+        return c == 1 ? nothing : (c, 1, 1)
+    elseif clustersize isa Tuple && 1 <= length(clustersize) <= 3
+        for dim in clustersize
+            (dim isa Integer && !(dim isa Bool) && dim > 0) ||
+                throw(ArgumentError("`clustersize` entries must be positive integers, got $(repr(clustersize))"))
+        end
+        cx = Int(clustersize[1])
+        cy = length(clustersize) >= 2 ? Int(clustersize[2]) : 1
+        cz = length(clustersize) == 3 ? Int(clustersize[3]) : 1
+        return (cx == 1 && cy == 1 && cz == 1) ? nothing : (cx, cy, cz)
+    end
+    throw(ArgumentError("`clustersize` must be `nothing`, a positive integer, or a 1-to-3 tuple of positive integers; got $(repr(clustersize))"))
+end
+
 """
 $(SIGNATURES)
 
 Return a copy of backend `dev` with per-kernel compile hints (`always_inline`, `fastmath`,
-`maxregs`) applied. Backends that do not support a hint return `dev` unchanged.
+`maxregs`, `codegen`, `clustersize`) applied. Backends that do not support a hint return
+`dev` unchanged.
 """
-@inline function with_kernel_hints(dev; always_inline=nothing, fastmath=nothing, maxregs=nothing)
+@inline function with_kernel_hints(dev; always_inline=nothing, fastmath=nothing, maxregs=nothing,
+                                   codegen=nothing, clustersize=nothing)
     validate_maxregs(maxregs)
+    validate_codegen(codegen)
+    normalize_clustersize(clustersize)
     return dev
 end
 
@@ -402,7 +433,9 @@ end
         if AUTOTUNE_MODE[] !== :off
             autotune_or_replay_launch!(arch, grid, kernel!, loop!, worksize, kernel_args)
         else
-            loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+            GC.@preserve kernel_args begin
+                loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+            end
         end
     end
 

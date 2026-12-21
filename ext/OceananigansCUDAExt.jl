@@ -21,7 +21,7 @@ using Base.Libc.Libdl: dllist, dlopen, dlsym
 using KernelAbstractions: KernelAbstractions, Kernel, backend, workgroupsize
 using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using KernelInterface: KernelInterface
-using OffsetArrays: AbstractOffsetArray
+using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
 using SparseArrays: SparseMatrixCSC
 using Statistics: median
 
@@ -136,9 +136,15 @@ Base.@propagate_inbounds function Base.setindex!(a::StaticDeviceArray{T}, v, i::
     return static_arrayset(a, convert(T, v)::T, i)
 end
 
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S}) where {T, N, S}
+function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
     p = Adapt.adapt(to, parent(a))
-    p = (p isa CuDeviceArray{T, N} && isbitstype(T)) ? StaticDeviceArray{T, N, S}(p.ptr) : p
+    if p isa CuDeviceArray{T, N} && isbitstype(T)
+        return UT.rewrap(a, StaticDeviceArray{T, N, S}(p.ptr))
+    elseif N == 3 && p isa AlignedPitchedParent3DDev{T, S, <:Any, O}
+        return adapt_parent_dev_to_offset(p)
+    elseif N == 3 && p isa ColumnBlockedParent3DDev{T, <:Any, S}
+        return adapt_colblk_parent_dev_to_offset(p, Val(O))
+    end
     return UT.rewrap(a, p)
 end
 
@@ -216,127 +222,218 @@ end
 
 AD._advection_workgroup(::CUDAGPU) = Val((32, 4))
 
-const HAS_CUDA_MAXREGS  = hasfield(CUDABackend, :maxregs)
-const HAS_CUDA_FASTMATH = hasfield(CUDABackend, :fastmath)
-const HAS_CUDA_RDC      = hasfield(CUDABackend, :rdc)
+const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
+const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
+const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
+const HAS_CUDA_CODEGEN     = hasfield(CUDABackend, :codegen)
+const HAS_CUDA_CLUSTERSIZE = hasfield(CUDABackend, :clustersize)
+const HAS_KA_LAUNCH_CONV   = isdefined(KernelAbstractions, :supports_launch_converted)
+const HAS_KA_SKIP_BOUNDS   = isdefined(KernelAbstractions, :skip_bounds_check)
+const HAS_KA_KERNEL_FN_AS  = isdefined(KernelAbstractions, :kernel_function_as)
+const HAS_KA_EXPECTED_WG   = isdefined(KernelAbstractions, :expected_workgroupsize)
+const HAS_KA_COARSENED_IDX = isdefined(KernelAbstractions, :CoarsenedIndex)
+const HAS_CUDA_POLICY_HOOK = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :KERNEL_POLICY_HOOK)
 
-if HAS_CUDA_MAXREGS
-    @inline function UT.with_kernel_hints(dev::CUDABackend;
-                                          always_inline = nothing,
-                                          fastmath = nothing,
-                                          maxregs = nothing)
-        UT.validate_maxregs(maxregs)
-        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
-        inline = something(always_inline, dev.always_inline)
-        resolved_fastmath = something(fastmath, dev.fastmath)
-        resolved_maxregs = maxregs === nothing ? dev.maxregs : Int(maxregs)
-        @static if HAS_CUDA_RDC
-            return CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline,
-                                 fastmath = resolved_fastmath, rdc = dev.rdc, maxregs = resolved_maxregs)
-        else
-            return CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline,
-                                 fastmath = resolved_fastmath, maxregs = resolved_maxregs)
-        end
+struct CUDACompileHintBackend{M <: Union{Nothing, Int}, G <: Union{Nothing, Symbol}, C <: Union{Nothing, Dims{3}}} <: KernelInterface.Backend
+    backend :: CUDABackend
+    fastmath :: Bool
+    maxregs :: M
+    codegen :: G
+    clustersize :: C
+end
+
+@inline function rebuild_cuda_backend(dev::CUDABackend, inline::Bool, resolved_fastmath::Bool,
+                                      resolved_maxregs, resolved_codegen, resolved_clustersize)
+    kw = (; prefer_blocks = dev.prefer_blocks, always_inline = inline)
+    @static if HAS_CUDA_FASTMATH
+        kw = merge(kw, (; fastmath = resolved_fastmath))
     end
-else
-    struct CUDACompileHintBackend{M <: Union{Nothing, Int}} <: KernelInterface.Backend
-        backend :: CUDABackend
-        fastmath :: Bool
-        maxregs :: M
+    @static if HAS_CUDA_RDC
+        kw = merge(kw, (; rdc = dev.rdc))
+    end
+    @static if HAS_CUDA_MAXREGS
+        kw = merge(kw, (; maxregs = resolved_maxregs))
+    end
+    @static if HAS_CUDA_CODEGEN
+        kw = merge(kw, (; codegen = resolved_codegen))
+    end
+    @static if HAS_CUDA_CLUSTERSIZE
+        kw = merge(kw, (; clustersize = resolved_clustersize))
+    end
+    return CUDABackend(; kw...)
+end
+
+@inline function compile_hint_kwargs(dev::CUDACompileHintBackend)
+    kw = (;)
+    @static if !HAS_CUDA_FASTMATH
+        kw = merge(kw, (; fastmath = dev.fastmath))
+    end
+    @static if !HAS_CUDA_MAXREGS
+        dev.maxregs === nothing || (kw = merge(kw, (; maxregs = dev.maxregs)))
+    end
+    @static if !HAS_CUDA_CODEGEN
+        dev.codegen === nothing || (kw = merge(kw, (; codegen = dev.codegen)))
+    end
+    @static if !HAS_CUDA_CLUSTERSIZE
+        dev.clustersize === nothing || (kw = merge(kw, (; clustersize = dev.clustersize)))
+    end
+    return kw
+end
+
+@inline UT.sync_device!(dev::CUDACompileHintBackend) = UT.sync_device!(dev.backend)
+@inline Adapt.adapt_storage(dev::CUDACompileHintBackend, a::AbstractArray) = Adapt.adapt_storage(dev.backend, a)
+@inline KernelInterface.allocate(dev::CUDACompileHintBackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = KernelInterface.allocate(dev.backend, T, dims; unified)
+@inline KernelInterface.synchronize(dev::CUDACompileHintBackend) = KernelInterface.synchronize(dev.backend)
+@inline KernelInterface.functional(dev::CUDACompileHintBackend) = KernelInterface.functional(dev.backend)
+@inline KernelInterface.ndevices(dev::CUDACompileHintBackend) = KernelInterface.ndevices(dev.backend)
+@inline KernelInterface.device(dev::CUDACompileHintBackend) = KernelInterface.device(dev.backend)
+@inline KernelInterface.device(dev::CUDACompileHintBackend, a::AbstractArray) = KernelInterface.device(dev.backend, a)
+@inline KernelInterface.device!(dev::CUDACompileHintBackend, id::Int) = KernelInterface.device!(dev.backend, id)
+@inline KernelInterface.copyto!(dev::CUDACompileHintBackend, dst, src) = KernelInterface.copyto!(dev.backend, dst, src)
+@inline KernelInterface.pagelock!(dev::CUDACompileHintBackend, a) = KernelInterface.pagelock!(dev.backend, a)
+@inline KernelInterface.argconvert(dev::CUDACompileHintBackend, arg) = KernelInterface.argconvert(dev.backend, arg)
+@inline KernelInterface.record_event(dev::CUDACompileHintBackend) = KernelInterface.record_event(dev.backend)
+@inline KernelInterface.wait_event(dev::CUDACompileHintBackend, ev) = KernelInterface.wait_event(dev.backend, ev)
+@inline KernelInterface.priority!(dev::CUDACompileHintBackend, prio::Symbol) = KernelInterface.priority!(dev.backend, prio)
+@inline KernelInterface.max_work_group_size(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_size(dev.backend)
+@inline KernelInterface.max_work_group_dims(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_dims(dev.backend)
+@inline KernelInterface.max_num_groups(dev::CUDACompileHintBackend) = KernelInterface.max_num_groups(dev.backend)
+@inline KernelInterface.sub_group_size(dev::CUDACompileHintBackend) = KernelInterface.sub_group_size(dev.backend)
+@inline KernelInterface.multiprocessor_count(dev::CUDACompileHintBackend) = KernelInterface.multiprocessor_count(dev.backend)
+@inline KernelInterface.supports_unified(dev::CUDACompileHintBackend) = KernelInterface.supports_unified(dev.backend)
+@inline KernelInterface.supports_float64(dev::CUDACompileHintBackend) = KernelInterface.supports_float64(dev.backend)
+@inline KernelInterface.supports_atomics(dev::CUDACompileHintBackend) = KernelInterface.supports_atomics(dev.backend)
+@inline KernelInterface.supports_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_subgroups(dev.backend)
+@inline KernelInterface.supports_linear_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_linear_subgroups(dev.backend)
+@inline KernelInterface.supports_independent_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_independent_subgroups(dev.backend)
+@inline KernelInterface.supports_partitionable_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_partitionable_subgroups(dev.backend)
+@inline KernelInterface.supports_shuffle(dev::CUDACompileHintBackend, ::Type{T}) where T = KernelInterface.supports_shuffle(dev.backend, T)
+
+@inline KernelInterface.max_work_group_size(kernel::KernelInterface.Kernel{<:CUDACompileHintBackend}) = KernelInterface.max_work_group_size(kernel.kern)
+@inline KernelInterface.launch_configuration(kernel::KernelInterface.Kernel{<:CUDACompileHintBackend}; kwargs...) =
+    KernelInterface.launch_configuration(kernel.kern; kwargs...)
+
+function KernelInterface.launch(kernel::KernelInterface.Kernel{<:CUDACompileHintBackend}, groups::Dims{3}, items::Dims{3},
+                                args::Tuple; kwargs...)
+    cs = kernel.backend.clustersize
+    if cs === nothing || haskey(kwargs, :clustersize)
+        return KernelInterface.launch(kernel.kern, groups, items, args; kwargs...)
+    end
+    return KernelInterface.launch(kernel.kern, groups, items, args; clustersize = cs, kwargs...)
+end
+
+function KernelAbstractions.compiler_options(obj::KernelAbstractions.Kernel{<:CUDACompileHintBackend})
+    if KernelAbstractions.workgroupsize(obj) <: NDIteration.StaticSize
+        return (; maxthreads = prod(NDIteration.get(KernelAbstractions.workgroupsize(obj))))
+    else
+        return (;)
+    end
+end
+
+function KernelInterface.kernel_function(dev::CUDACompileHintBackend, f::F, tt::TT = Tuple{}; name = nothing, kwargs...) where {F, TT}
+    merged = merge(compile_hint_kwargs(dev), values(kwargs))
+    inner = KernelInterface.kernel_function(dev.backend, f, tt; name, merged...)
+    return (!HAS_CUDA_CLUSTERSIZE && dev.clustersize !== nothing) ? KernelInterface.Kernel(dev, inner) : inner
+end
+
+@static if HAS_KA_SKIP_BOUNDS
+    @inline KernelAbstractions.skip_bounds_check(dev::CUDACompileHintBackend) = KernelAbstractions.skip_bounds_check(dev.backend)
+end
+
+@static if HAS_KA_EXPECTED_WG
+    @inline KernelAbstractions.expected_workgroupsize(dev::CUDACompileHintBackend, nitems) = KernelAbstractions.expected_workgroupsize(dev.backend, nitems)
+end
+
+@static if HAS_KA_KERNEL_FN_AS
+    Base.@nospecializeinfer function KernelAbstractions.kernel_function_as(dev::CUDACompileHintBackend, f::F,
+                                                                           @nospecialize(compiled_tt::Type), tt::TT;
+                                                                           name = nothing, kwargs...) where {F, TT}
+        merged = merge(compile_hint_kwargs(dev), values(kwargs))
+        inner = KernelAbstractions.kernel_function_as(dev.backend, f, compiled_tt, tt; name, merged...)
+        return (!HAS_CUDA_CLUSTERSIZE && dev.clustersize !== nothing) ? KernelInterface.Kernel(dev, inner) : inner
+    end
+end
+
+@static if HAS_KA_LAUNCH_CONV
+    @inline KernelAbstractions.supports_launch_converted(dev::CUDACompileHintBackend) = KernelAbstractions.supports_launch_converted(dev.backend)
+    @inline KernelAbstractions.convert_arguments_once(dev::CUDACompileHintBackend, args::Tuple) = KernelAbstractions.convert_arguments_once(dev.backend, args)
+    @inline KernelAbstractions.convert_arg_with_state(dev::CUDACompileHintBackend, arg, state) = KernelAbstractions.convert_arg_with_state(dev.backend, arg, state)
+    @inline KernelAbstractions.release_converted_state(dev::CUDACompileHintBackend, state) = KernelAbstractions.release_converted_state(dev.backend, state)
+
+    Base.@nospecializeinfer function KernelAbstractions.kernel_function_converted(dev::CUDACompileHintBackend, f::F,
+                                                                                  @nospecialize(compiled_tt::Type), tt::TT,
+                                                                                  converted_ctx, constified_args::Tuple;
+                                                                                  name = nothing, kwargs...) where {F, TT}
+        merged = merge(compile_hint_kwargs(dev), values(kwargs))
+        return KernelAbstractions.kernel_function_converted(dev.backend, f, compiled_tt, tt, converted_ctx, constified_args; name, merged...)
     end
 
-    @inline UT.sync_device!(dev::CUDACompileHintBackend) = UT.sync_device!(dev.backend)
-    @inline Adapt.adapt_storage(dev::CUDACompileHintBackend, a::AbstractArray) = Adapt.adapt_storage(dev.backend, a)
-    @inline KernelInterface.allocate(dev::CUDACompileHintBackend, ::Type{T}, dims::Tuple; unified::Bool = false) where T = KernelInterface.allocate(dev.backend, T, dims; unified)
-    @inline KernelInterface.synchronize(dev::CUDACompileHintBackend) = KernelInterface.synchronize(dev.backend)
-    @inline KernelInterface.functional(dev::CUDACompileHintBackend) = KernelInterface.functional(dev.backend)
-    @inline KernelInterface.ndevices(dev::CUDACompileHintBackend) = KernelInterface.ndevices(dev.backend)
-    @inline KernelInterface.device(dev::CUDACompileHintBackend) = KernelInterface.device(dev.backend)
-    @inline KernelInterface.device(dev::CUDACompileHintBackend, a::AbstractArray) = KernelInterface.device(dev.backend, a)
-    @inline KernelInterface.device!(dev::CUDACompileHintBackend, id::Int) = KernelInterface.device!(dev.backend, id)
-    @inline KernelInterface.copyto!(dev::CUDACompileHintBackend, dst, src) = KernelInterface.copyto!(dev.backend, dst, src)
-    @inline KernelInterface.pagelock!(dev::CUDACompileHintBackend, a) = KernelInterface.pagelock!(dev.backend, a)
-    @inline KernelInterface.argconvert(dev::CUDACompileHintBackend, arg) = KernelInterface.argconvert(dev.backend, arg)
-    @inline KernelInterface.record_event(dev::CUDACompileHintBackend) = KernelInterface.record_event(dev.backend)
-    @inline KernelInterface.wait_event(dev::CUDACompileHintBackend, ev) = KernelInterface.wait_event(dev.backend, ev)
-    @inline KernelInterface.priority!(dev::CUDACompileHintBackend, prio::Symbol) = KernelInterface.priority!(dev.backend, prio)
-    @inline KernelInterface.max_work_group_size(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_size(dev.backend)
-    @inline KernelInterface.max_work_group_dims(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_dims(dev.backend)
-    @inline KernelInterface.max_num_groups(dev::CUDACompileHintBackend) = KernelInterface.max_num_groups(dev.backend)
-    @inline KernelInterface.sub_group_size(dev::CUDACompileHintBackend) = KernelInterface.sub_group_size(dev.backend)
-    @inline KernelInterface.multiprocessor_count(dev::CUDACompileHintBackend) = KernelInterface.multiprocessor_count(dev.backend)
-    @inline KernelInterface.supports_unified(dev::CUDACompileHintBackend) = KernelInterface.supports_unified(dev.backend)
-    @inline KernelInterface.supports_float64(dev::CUDACompileHintBackend) = KernelInterface.supports_float64(dev.backend)
-    @inline KernelInterface.supports_atomics(dev::CUDACompileHintBackend) = KernelInterface.supports_atomics(dev.backend)
-    @inline KernelInterface.supports_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_subgroups(dev.backend)
-    @inline KernelInterface.supports_linear_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_linear_subgroups(dev.backend)
-    @inline KernelInterface.supports_independent_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_independent_subgroups(dev.backend)
-    @inline KernelInterface.supports_partitionable_subgroups(dev::CUDACompileHintBackend) = KernelInterface.supports_partitionable_subgroups(dev.backend)
-    @inline KernelInterface.supports_shuffle(dev::CUDACompileHintBackend, ::Type{T}) where T = KernelInterface.supports_shuffle(dev.backend, T)
-
-    function KernelAbstractions.compiler_options(obj::KernelAbstractions.Kernel{<:CUDACompileHintBackend})
-        if KernelAbstractions.workgroupsize(obj) <: NDIteration.StaticSize
-            return (; maxthreads = prod(NDIteration.get(KernelAbstractions.workgroupsize(obj))))
-        else
-            return (;)
-        end
-    end
-
-    function KernelInterface.kernel_function(dev::CUDACompileHintBackend, f::F, tt::TT = Tuple{}; name = nothing, kwargs...) where {F, TT}
-        if dev.maxregs === nothing
-            return @static if HAS_CUDA_FASTMATH
-                KernelInterface.kernel_function(dev.backend, f, tt; name, kwargs...)
-            else
-                KernelInterface.kernel_function(dev.backend, f, tt; name, fastmath = dev.fastmath, kwargs...)
+    @inline function KernelAbstractions.launch_converted_kernel(dev::CUDACompileHintBackend, obj::KernelInterface.Kernel,
+                                                                groups::Dims{3}, items::Dims{3},
+                                                                converted_all::Tuple, orig_args::Tuple, state)
+        if !HAS_CUDA_CLUSTERSIZE && dev.clustersize !== nothing && isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :managed_kernel_launch)
+            _, managed = state
+            f = obj.kern.f
+            k = obj.kern.kernel
+            GC.@preserve f orig_args begin
+                CUDA.CUDACore.managed_kernel_launch(CUDA.CUDACore.LLVMBackend(), k, converted_all, managed;
+                                                    threads = items, blocks = groups, clustersize = dev.clustersize)
             end
-        else
-            return @static if HAS_CUDA_FASTMATH
-                KernelInterface.kernel_function(dev.backend, f, tt; name, maxregs = dev.maxregs, kwargs...)
-            else
-                KernelInterface.kernel_function(dev.backend, f, tt; name, fastmath = dev.fastmath, maxregs = dev.maxregs, kwargs...)
-            end
+            return nothing
         end
+        return KernelAbstractions.launch_converted_kernel(dev.backend, obj, groups, items, converted_all, orig_args, state)
     end
+end
 
-    @inline function UT.with_kernel_hints(dev::CUDABackend;
-                                          always_inline = nothing,
-                                          fastmath = nothing,
-                                          maxregs = nothing)
-        UT.validate_maxregs(maxregs)
-        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
-        inline = something(always_inline, dev.always_inline)
-        default_fastmath = @static HAS_CUDA_FASTMATH ? dev.fastmath : (Base.JLOptions().fast_math == 1)
-        resolved_fastmath = something(fastmath, default_fastmath)
-        base = @static if HAS_CUDA_RDC
-            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline, fastmath = resolved_fastmath, rdc = dev.rdc)
-        elseif HAS_CUDA_FASTMATH
-            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline, fastmath = resolved_fastmath)
-        else
-            CUDABackend(; prefer_blocks = dev.prefer_blocks, always_inline = inline)
-        end
-        if maxregs === nothing
-            return (fastmath === nothing || HAS_CUDA_FASTMATH) ? base : CUDACompileHintBackend(base, resolved_fastmath, nothing)
-        else
-            return CUDACompileHintBackend(base, resolved_fastmath, Int(maxregs))
-        end
-    end
+@inline function UT.with_kernel_hints(dev::CUDABackend;
+                                      always_inline = nothing,
+                                      fastmath = nothing,
+                                      maxregs = nothing,
+                                      codegen = nothing,
+                                      clustersize = nothing)
+    UT.validate_maxregs(maxregs)
+    UT.validate_codegen(codegen)
+    norm_clustersize = UT.normalize_clustersize(clustersize)
+    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && return dev
+    inline = something(always_inline, dev.always_inline)
+    default_fastmath = @static HAS_CUDA_FASTMATH ? dev.fastmath : (Base.JLOptions().fast_math == 1)
+    resolved_fastmath = something(fastmath, default_fastmath)
+    default_maxregs = @static HAS_CUDA_MAXREGS ? dev.maxregs : nothing
+    resolved_maxregs = maxregs === nothing ? default_maxregs : Int(maxregs)
+    default_codegen = @static HAS_CUDA_CODEGEN ? dev.codegen : nothing
+    resolved_codegen = codegen === nothing ? default_codegen : codegen
+    default_clustersize = @static HAS_CUDA_CLUSTERSIZE ? dev.clustersize : nothing
+    resolved_clustersize = clustersize === nothing ? default_clustersize : norm_clustersize
 
-    @inline function UT.with_kernel_hints(dev::CUDACompileHintBackend;
-                                          always_inline = nothing,
-                                          fastmath = nothing,
-                                          maxregs = nothing)
-        UT.validate_maxregs(maxregs)
-        always_inline === nothing && fastmath === nothing && maxregs === nothing && return dev
-        resolved_always_inline = something(always_inline, dev.backend.always_inline)
-        resolved_fastmath = something(fastmath, dev.fastmath)
-        if maxregs === nothing
-            return UT.with_kernel_hints(dev.backend; always_inline = resolved_always_inline,
-                                        fastmath = resolved_fastmath, maxregs = dev.maxregs)
-        else
-            return UT.with_kernel_hints(dev.backend; always_inline = resolved_always_inline,
-                                        fastmath = resolved_fastmath, maxregs = Int(maxregs))
-        end
-    end
+    base = rebuild_cuda_backend(dev, inline, resolved_fastmath, resolved_maxregs, resolved_codegen, resolved_clustersize)
+    needs_wrapper = (!HAS_CUDA_FASTMATH && fastmath !== nothing) ||
+                    (!HAS_CUDA_MAXREGS && resolved_maxregs !== nothing) ||
+                    (!HAS_CUDA_CODEGEN && resolved_codegen !== nothing) ||
+                    (!HAS_CUDA_CLUSTERSIZE && resolved_clustersize !== nothing)
+    return needs_wrapper ? CUDACompileHintBackend(base, resolved_fastmath, resolved_maxregs, resolved_codegen, resolved_clustersize) : base
+end
+
+@inline function UT.with_kernel_hints(dev::CUDACompileHintBackend;
+                                      always_inline = nothing,
+                                      fastmath = nothing,
+                                      maxregs = nothing,
+                                      codegen = nothing,
+                                      clustersize = nothing)
+    UT.validate_maxregs(maxregs)
+    UT.validate_codegen(codegen)
+    norm_clustersize = UT.normalize_clustersize(clustersize)
+    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && return dev
+    resolved_always_inline = something(always_inline, dev.backend.always_inline)
+    resolved_fastmath = something(fastmath, dev.fastmath)
+    resolved_maxregs = maxregs === nothing ? dev.maxregs : Int(maxregs)
+    resolved_codegen = codegen === nothing ? dev.codegen : codegen
+    resolved_clustersize = clustersize === nothing ? dev.clustersize : norm_clustersize
+    return UT.with_kernel_hints(dev.backend;
+                                always_inline = resolved_always_inline,
+                                fastmath = resolved_fastmath,
+                                maxregs = resolved_maxregs,
+                                codegen = resolved_codegen,
+                                clustersize = resolved_clustersize)
 end
 
 # MPI needs the event's context bound to the thread that posts (for CUDA IPC)
@@ -389,6 +486,9 @@ end
 
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
+
+include("gpu_layouts.jl")
+include("cow_sparse_greenctx.jl")
 
 const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
 const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
@@ -524,18 +624,11 @@ end
     @static if HAS_CUDA_MAXREGS
         resolved_maxregs = maxregs > 0 ? maxregs : nothing
         device_backend.maxregs === resolved_maxregs && return device_backend
-        @static if HAS_CUDA_RDC
-            return CUDABackend(; prefer_blocks = device_backend.prefer_blocks,
-                                 always_inline = device_backend.always_inline,
-                                 fastmath = device_backend.fastmath,
-                                 rdc = device_backend.rdc,
-                                 maxregs = resolved_maxregs)
-        else
-            return CUDABackend(; prefer_blocks = device_backend.prefer_blocks,
-                                 always_inline = device_backend.always_inline,
-                                 fastmath = device_backend.fastmath,
-                                 maxregs = resolved_maxregs)
-        end
+        resolved_fastmath = @static HAS_CUDA_FASTMATH ? device_backend.fastmath : (Base.JLOptions().fast_math == 1)
+        resolved_codegen = @static HAS_CUDA_CODEGEN ? device_backend.codegen : nothing
+        resolved_clustersize = @static HAS_CUDA_CLUSTERSIZE ? device_backend.clustersize : nothing
+        return rebuild_cuda_backend(device_backend, device_backend.always_inline, resolved_fastmath,
+                                    resolved_maxregs, resolved_codegen, resolved_clustersize)
     else
         return device_backend
     end
@@ -699,6 +792,11 @@ function collect_mutable_cuda_arrays!(arrays::Vector{CuArray}, seen_objects::Bas
     end
     value in seen_objects && return nothing
     push!(seen_objects, value)
+
+    if value isa UT.CoWPointerSwapArray
+        collect_mutable_cuda_arrays!(arrays, seen_objects, seen_storage, value.active.data)
+        return nothing
+    end
 
     if value isa CuArray
         storage_key = (UInt(pointer(value)), sizeof(value))
@@ -927,11 +1025,18 @@ end
                                                  loop::L, worksize,
                                                  kernel_arguments::A) where {F, L <: Kernel{CUDABackend}, A <: Tuple}
     device_backend = backend(loop)
+    skip_autotune = false
     @static if HAS_CUDA_MAXREGS
-        if device_backend.maxregs !== nothing
+        skip_autotune |= (device_backend.maxregs !== nothing)
+    end
+    @static if HAS_CUDA_POLICY_HOOK
+        skip_autotune |= (CUDA.CUDACore.KERNEL_POLICY_HOOK[] !== nothing)
+    end
+    if skip_autotune
+        GC.@preserve kernel_arguments begin
             loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(worksize))
-            return nothing
         end
+        return nothing
     end
 
     map_length = worksize isa UT.IndexMap ? length(worksize) : 0
@@ -957,6 +1062,9 @@ end
 #####
 
 @inline l2_persistence_span(data::CUDA.DenseCuArray) = (reinterpret(CuPtr{Cvoid}, pointer(data)), sizeof(data))
+@inline l2_persistence_span(data::AlignedPitchedParent3D{<:Any, <:Any, <:Any, <:Any, <:Any, <:CUDA.DenseCuArray}) = l2_persistence_span(data.storage)
+@inline l2_persistence_span(data::ColumnBlockedParent3D{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:CUDA.DenseCuArray}) = l2_persistence_span(data.storage)
+@inline l2_persistence_span(data::UT.CoWPointerSwapArray) = l2_persistence_span(data.active.data)
 @inline l2_persistence_span(data::AbstractOffsetArray) = l2_persistence_span(parent(data))
 @inline l2_persistence_span(data::UT.TabulatedFunction) = l2_persistence_span(data.table)
 @inline l2_persistence_span(::Any) = (CuPtr{Cvoid}(0), 0)
@@ -1227,8 +1335,8 @@ for pending in (0, 1)
     end
 end
 
-@inline function load_chunk_scalar_async!(tile, parent_array, tile_column, destination_index,
-                                          parent_column, parent_row, parent_columns, plane_stride_offset,
+@inline function load_chunk_scalar_async!(tile, source_base_pointer, tile_column, destination_index,
+                                          parent_column, parent_row, parent_columns, row_stride, plane_stride_offset,
                                           row_in_bounds, ::Val{tile_width}, ::Val{vector_length}) where {tile_width, vector_length}
     FT = eltype(tile)
     element_bytes = Val(sizeof(FT))
@@ -1237,8 +1345,9 @@ end
         if column ≤ tile_width
             source_column = parent_column + offset
             if row_in_bounds & (1 ≤ source_column) & (source_column ≤ parent_columns)
-                source_index = source_column + (parent_row - 1) * parent_columns + plane_stride_offset
-                cp_async_ca_shared_global(pointer(tile, destination_index + offset), pointer(parent_array, source_index), element_bytes)
+                source_index = source_column + (parent_row - 1) * row_stride + plane_stride_offset
+                source_pointer = source_base_pointer + (source_index - 1) * aligned_sizeof(FT)
+                cp_async_ca_shared_global(pointer(tile, destination_index + offset), source_pointer, element_bytes)
             else
                 tile[destination_index + offset] = zero(FT)
             end
@@ -1247,16 +1356,13 @@ end
     return nothing
 end
 
-@inline function load_tile_async!(tile, field_data::UT.StaticStridesOffsetArray{FT, 3, S, O},
-                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
-                                  ::Val{thread_count}, ::Val{tile_width}, ::Val{tile_height}, ::Val{tile_stride},
-                                  ::Val{halo_x}, ::Val{halo_y}) where {FT, S, O, thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y}
-    parent_columns, parent_rows, _ = S
-    column_offset, row_offset, plane_offset = O
-    parent_array = parent(field_data)
-    parent_plane = vertical_index - plane_offset
-    plane_stride_offset = (parent_plane - 1) * parent_columns * parent_rows
-
+@inline function load_tile_async_pitched!(tile, source_base_pointer,
+                                          parent_columns, parent_rows, row_stride,
+                                          column_offset, row_offset, plane_stride_offset,
+                                          origin_column, origin_row, thread_linear_index, buffer_offset,
+                                          ::Val{thread_count}, ::Val{tile_width}, ::Val{tile_height}, ::Val{tile_stride},
+                                          ::Val{halo_x}, ::Val{halo_y}) where {thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y}
+    FT = eltype(tile)
     vector_length = 16 ÷ sizeof(FT)
     chunks_per_row = cld(tile_width, vector_length)
     total_chunks = chunks_per_row * tile_height
@@ -1277,9 +1383,9 @@ end
 
         used_vector = false
         if vector_in_bounds
-            source_index = parent_column + (parent_row - 1) * parent_columns + plane_stride_offset
+            source_index = parent_column + (parent_row - 1) * row_stride + plane_stride_offset
             destination_pointer = pointer(tile, destination_index)
-            source_pointer = pointer(parent_array, source_index)
+            source_pointer = source_base_pointer + (source_index - 1) * aligned_sizeof(FT)
             sixteen_byte_aligned = ((reinterpret(UInt64, destination_pointer) | reinterpret(UInt64, source_pointer)) & UInt64(15)) == UInt64(0)
             if sixteen_byte_aligned
                 cp_async_ca_shared_global(destination_pointer, source_pointer, Val(16))
@@ -1288,8 +1394,8 @@ end
         end
 
         if !used_vector
-            load_chunk_scalar_async!(tile, parent_array, tile_column, destination_index,
-                                     parent_column, parent_row, parent_columns, plane_stride_offset,
+            load_chunk_scalar_async!(tile, source_base_pointer, tile_column, destination_index,
+                                     parent_column, parent_row, parent_columns, row_stride, plane_stride_offset,
                                      row_in_bounds, Val(tile_width), Val(vector_length))
         end
 
@@ -1298,6 +1404,39 @@ end
 
     return nothing
 end
+
+@inline function load_tile_async!(tile, field_data::UT.StaticStridesOffsetArray{FT, 3, S, O},
+                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
+                                  thread_count::Val, tile_width::Val, tile_height::Val, tile_stride::Val,
+                                  halo_x::Val, halo_y::Val) where {FT, S, O}
+    parent_columns, parent_rows, _ = S
+    column_offset, row_offset, plane_offset = O
+    parent_plane = vertical_index - plane_offset
+    plane_stride_offset = (parent_plane - 1) * parent_columns * parent_rows
+    return load_tile_async_pitched!(tile, pointer(parent(field_data)),
+                                    parent_columns, parent_rows, parent_columns,
+                                    column_offset, row_offset, plane_stride_offset,
+                                    origin_column, origin_row, thread_linear_index, buffer_offset,
+                                    thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
+end
+
+@inline function load_tile_async!(tile, field_data::AlignedPitchedDeviceArray{FT, S, SX, O, PadHead},
+                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
+                                  thread_count::Val, tile_width::Val, tile_height::Val, tile_stride::Val,
+                                  halo_x::Val, halo_y::Val) where {FT, S, SX, O, PadHead}
+    parent_columns, parent_rows, _ = S
+    column_offset, row_offset, plane_offset = O
+    parent_plane = vertical_index - plane_offset
+    plane_stride_offset = PadHead + (parent_plane - 1) * SX * parent_rows
+    base_pointer = field_data.ptr - aligned_origin_000_elem(Val(S), Val(SX), Val(O), Val(PadHead)) * aligned_sizeof(FT)
+    return load_tile_async_pitched!(tile, base_pointer,
+                                    parent_columns, parent_rows, SX,
+                                    column_offset, row_offset, plane_stride_offset,
+                                    origin_column, origin_row, thread_linear_index, buffer_offset,
+                                    thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
+end
+
+const AsyncOffsetFieldData{FT} = Union{UT.StaticStridesOffsetArray{FT, 3}, AlignedPitchedDeviceArray{FT}}
 
 @inline tile_direction_stencil(tile, cx, cy, ::Val{1}, buffer...) = @inbounds (tile[cx - 3, cy, buffer...], tile[cx - 2, cy, buffer...], tile[cx - 1, cy, buffer...], tile[cx, cy, buffer...], tile[cx + 1, cy, buffer...], tile[cx + 2, cy, buffer...], tile[cx + 3, cy, buffer...])
 @inline tile_direction_stencil(tile, cx, cy, ::Val{2}, buffer...) = @inbounds (tile[cx, cy - 3, buffer...], tile[cx, cy - 2, buffer...], tile[cx, cy - 1, buffer...], tile[cx, cy, buffer...], tile[cx, cy + 1, buffer...], tile[cx, cy + 2, buffer...], tile[cx, cy + 3, buffer...])
@@ -1345,7 +1484,7 @@ end
     return horizontal_face_flux_difference(i, j, k, grid, scheme, dir, ψ⁻, ψ⁺, c₃, c₄, c₅, u⁻, u⁺, A⁻, A⁺)
 end
 
-function _cuda_async_horizontal_weno5_flux_divergence!(divergence, grid, scheme, u, v, c::UT.StaticStridesOffsetArray{FT, 3},
+function _cuda_async_horizontal_weno5_flux_divergence!(divergence, grid, scheme, u, v, c::AsyncOffsetFieldData{FT},
                                                        ::Val{accumulate}) where {FT, accumulate}
     tile = CUDA.CuStaticSharedArray(FT, (ASYNC_TILE_STRIDE, ASYNC_TILE_HEIGHT))
 
@@ -1386,7 +1525,8 @@ function async_field_supported(grid, field)
     field isa FD.Field || return false
     field.indices === (Colon(), Colon(), Colon()) || return false
     (field.grid === grid || (GD.halo_size(field.grid) == GD.halo_size(grid) && field.grid == grid)) || return false
-    return field.data isa UT.StaticStridesOffsetArray{<:Union{Float32, Float64}, 3, <:Any, <:Any, <:CuArray}
+    return field.data isa UT.StaticStridesOffsetArray{<:Union{Float32, Float64}, 3, <:Any, <:Any, <:CuArray} ||
+           field.data isa AlignedPitchedOffsetArray{<:Union{Float32, Float64}, <:Any, <:Any, <:Any, <:Any, <:CuArray}
 end
 
 function async_horizontal_tile_supported(grid, scheme, c)
@@ -1601,7 +1741,7 @@ end
 end
 
 function _cuda_async_momentum_weno5_flux_divergence!(divergence, grid, scheme, direction, U, V, W, vertical_velocity,
-                                                     ϕ::UT.StaticStridesOffsetArray{FT, 3},
+                                                     ϕ::AsyncOffsetFieldData{FT},
                                                      offsets::NTuple{3, Int},
                                                      ::Val{include_vertical}, ::Val{accumulate}) where {FT, include_vertical, accumulate}
     secondary = momentum_secondary_transport(U, V, direction)

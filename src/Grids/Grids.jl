@@ -192,4 +192,9 @@ include("orthogonal_spherical_shell_grid.jl")
 include("latitude_longitude_grid.jl")
 include("coordinate_transformations.jl")
 
+function __init__()
+    init_field_layout_modes!()
+    return nothing
+end
+
 end # module

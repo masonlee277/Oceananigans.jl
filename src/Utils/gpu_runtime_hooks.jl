@@ -1,0 +1,504 @@
+#####
+##### Device runtime hooks: Green contexts, sparse warp masks, CoW pointer swap, and paired views
+#####
+
+using KernelInterface: KernelInterface
+
+#####
+##### Green context fork-join hooks (extended by GPU extensions)
+#####
+
+green_ctx_create(arch; kwargs...) = nothing
+green_ctx_active_split(arch, green_context) = nothing
+green_ctx_retune!(arch, green_context, compute_time_ms::Real, memory_time_ms::Real) = false
+green_ctx_calibrate!(arch, green_context, branch_a, branch_b; warmup::Int = 1, reps::Int = 3) = false
+green_ctx_fork_join!(arch, green_context, branch_a::FA, branch_b::FB) where {FA, FB} = (branch_a(), branch_b())
+
+#####
+##### Sparse warp activity mask (`1 bit / 32-thread warp`)
+#####
+
+struct SparseWarpMask{A <: AbstractVector{UInt32}}
+    bits :: A
+    nwarps :: Int
+    block_size :: Int
+    ndrange :: NTuple{3, Int}
+end
+
+struct SparseWarpMaskDev{P}
+    ptr :: P
+    nwarps :: Int32
+    warps_per_block :: Int32
+end
+
+function allocate_sparse_warp_mask(arch, ndrange::NTuple{3, Int}; block_size::Int = 256)
+    block_size > 0 || throw(ArgumentError("`block_size` must be positive, got $block_size"))
+    nwarps = cld(prod(ndrange), 32)
+    nwords = max(1, cld(nwarps, 32))
+    bits = KernelInterface.zeros(Architectures.device(arch), UInt32, nwords)
+    return SparseWarpMask(bits, nwarps, block_size, ndrange)
+end
+
+mask_bytes(mask::SparseWarpMask) = sizeof(mask.bits)
+zero_sparse_warp_mask!(mask::SparseWarpMask) = (fill!(mask.bits, zero(UInt32)); mask)
+zero_sparse_warp_mask!(::Nothing) = nothing
+
+Adapt.adapt_structure(to, mask::SparseWarpMask) =
+    SparseWarpMask(Adapt.adapt(to, mask.bits), mask.nwarps, mask.block_size, mask.ndrange)
+
+@inline mark_active_warp!(::Nothing, warp_index::Integer, active::Bool) = nothing
+
+@inline function mark_active_warp!(mask::SparseWarpMask, warp_index::Integer, active::Bool)
+    if active
+        wid = Int(warp_index)
+        word_index = (wid >> 5) + 1
+        bit_mask = one(UInt32) << (wid & 31)
+        @inbounds mask.bits[word_index] |= bit_mask
+    end
+    return nothing
+end
+
+@inline warp_is_active(::Nothing, warp_index::Integer) = true
+
+@inline function warp_is_active(mask::SparseWarpMask, warp_index::Integer)
+    wid = Int(warp_index)
+    word_index = (wid >> 5) + 1
+    bit_index = wid & 31
+    return ((@inbounds mask.bits[word_index] >> bit_index) & one(UInt32)) != zero(UInt32)
+end
+
+#####
+##### Copy-on-Write pointer-swap container (`CoWPointerSwapArray`)
+#####
+
+mutable struct BufferSlot{T, N, A <: AbstractArray{T, N}}
+    data :: A
+    refcount :: Int
+    id :: Int
+end
+
+const NEXT_COW_SLOT_ID = Threads.Atomic{Int}(0)
+
+function BufferSlot(data::A, refcount::Int = 1) where {T, N, A <: AbstractArray{T, N}}
+    slot_number = Threads.atomic_add!(NEXT_COW_SLOT_ID, 1) + 1
+    return BufferSlot{T, N, A}(data, refcount, slot_number)
+end
+
+mutable struct BufferPool{T, N, A <: AbstractArray{T, N}}
+    slots :: Vector{BufferSlot{T, N, A}}
+end
+
+function acquire_free_slot!(pool::BufferPool{T, N, A}, template::A) where {T, N, A}
+    for slot in pool.slots
+        slot.refcount == 0 && return slot
+    end
+    slot = BufferSlot(similar(template), 0)
+    push!(pool.slots, slot)
+    return slot
+end
+
+mutable struct CoWPointerSwapArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}
+    active :: BufferSlot{T, N, A}
+    pool :: BufferPool{T, N, A}
+    halo_dirty :: Bool
+end
+
+function CoWPointerSwapArray(data::A; pool::Union{Nothing, BufferPool{T, N, A}} = nothing,
+                             allocate_spare::Bool = true) where {T, N, A <: AbstractArray{T, N}}
+    slot = BufferSlot(data, 1)
+    if pool === nothing
+        slots = BufferSlot{T, N, A}[slot]
+        allocate_spare && push!(slots, BufferSlot(similar(data), 0))
+        resolved_pool = BufferPool{T, N, A}(slots)
+    else
+        push!(pool.slots, slot)
+        resolved_pool = pool
+    end
+    return CoWPointerSwapArray{T, N, A}(slot, resolved_pool, false)
+end
+
+function cow_pair(primary::A, snapshot::A) where {T, N, A <: AbstractArray{T, N}}
+    size(primary) == size(snapshot) ||
+        throw(ArgumentError("CoW pair arrays must share the same size, got $(size(primary)) and $(size(snapshot))"))
+    primary_slot = BufferSlot(primary, 1)
+    snapshot_slot = BufferSlot(snapshot, 1)
+    pool = BufferPool{T, N, A}(BufferSlot{T, N, A}[primary_slot, snapshot_slot])
+    return CoWPointerSwapArray{T, N, A}(primary_slot, pool, false),
+           CoWPointerSwapArray{T, N, A}(snapshot_slot, pool, false)
+end
+
+Base.size(x::CoWPointerSwapArray) = size(x.active.data)
+Base.axes(x::CoWPointerSwapArray) = axes(x.active.data)
+Base.IndexStyle(::Type{<:CoWPointerSwapArray{T, N, A}}) where {T, N, A} = IndexStyle(A)
+Base.parent(x::CoWPointerSwapArray) = x.active.data
+Base.BroadcastStyle(::Type{CoWPointerSwapArray{T, N, A}}) where {T, N, A} = Base.BroadcastStyle(A)
+Base.similar(x::CoWPointerSwapArray, ::Type{E}, dims::Dims) where E = similar(x.active.data, E, dims)
+OffsetArrays.offsets(x::CoWPointerSwapArray) = OffsetArrays.offsets(x.active.data)
+KernelInterface.get_backend(x::CoWPointerSwapArray) = KernelInterface.get_backend(x.active.data)
+Architectures.architecture(x::CoWPointerSwapArray) = Architectures.architecture(x.active.data)
+Architectures.on_architecture(arch::Architectures.AbstractSerialArchitecture, x::CoWPointerSwapArray) =
+    Architectures.on_architecture(arch, x.active.data)
+
+slot_id(x::CoWPointerSwapArray) = x.active.id
+
+@inline Base.getindex(x::CoWPointerSwapArray, I::Vararg{Int, N}) where N = @inbounds getindex(x.active.data, I...)
+
+@inline function Base.setindex!(x::CoWPointerSwapArray, v, I::Vararg{Int, N}) where N
+    prepare_write!(x; overwrite_mode = :partial)
+    @inbounds setindex!(x.active.data, v, I...)
+    return x
+end
+
+function Base.fill!(x::CoWPointerSwapArray, v)
+    prepare_write!(x; overwrite_mode = :full_interior)
+    fill!(x.active.data, v)
+    return x
+end
+
+function cow_copy_parent!(dst::CoWPointerSwapArray{T, N, A}, src::CoWPointerSwapArray{T, N, A}) where {T, N, A}
+    dst.active === src.active && return dst
+    dst.active.refcount -= 1
+    if dst.pool !== src.pool
+        for slot in dst.pool.slots
+            slot in src.pool.slots || push!(src.pool.slots, slot)
+        end
+        dst.pool = src.pool
+    end
+    dst.active = src.active
+    src.active.refcount += 1
+    dst.halo_dirty = src.halo_dirty
+    return dst
+end
+
+cow_copy_parent!(dst, src) = copyto!(dst, src)
+
+function Base.copyto!(dst::CoWPointerSwapArray, src::CoWPointerSwapArray)
+    if typeof(dst) === typeof(src)
+        return cow_copy_parent!(dst, src)
+    end
+    prepare_write!(dst; overwrite_mode = :full_interior)
+    copyto!(dst.active.data, src.active.data)
+    return dst
+end
+
+function Base.copyto!(dst::CoWPointerSwapArray, src::Array)
+    prepare_write!(dst; overwrite_mode = :full_interior)
+    copyto!(dst.active.data, src)
+    return dst
+end
+
+function Base.Broadcast.materialize!(dst::CoWPointerSwapArray, bc::Base.Broadcast.Broadcasted)
+    prepare_write!(dst; overwrite_mode = :full_interior)
+    return Base.Broadcast.materialize!(dst.active.data, bc)
+end
+
+prepare_write!(arr; overwrite_mode::Symbol = :full_interior) = arr
+
+function prepare_write!(arr::CoWPointerSwapArray; overwrite_mode::Symbol = :full_interior)
+    overwrite_mode in (:full_interior, :partial, :copy_on_write) ||
+        throw(ArgumentError("`overwrite_mode` must be :full_interior, :partial, or :copy_on_write; got $(repr(overwrite_mode))"))
+    arr.active.refcount <= 1 && return arr.active.data
+    old_slot = arr.active
+    new_slot = acquire_free_slot!(arr.pool, old_slot.data)
+    old_slot.refcount -= 1
+    new_slot.refcount = 1
+    arr.active = new_slot
+    if overwrite_mode === :full_interior
+        arr.halo_dirty = true
+    else
+        copyto!(new_slot.data, old_slot.data)
+        arr.halo_dirty = false
+    end
+    return arr.active.data
+end
+
+Adapt.adapt_structure(to, x::CoWPointerSwapArray) = Adapt.adapt(to, x.active.data)
+
+@inline cow_parity(::Any) = false
+@inline cow_parity(x::CoWPointerSwapArray) = x.active !== @inbounds x.pool.slots[1]
+@inline cow_parity(x::AbstractArray) = (p = parent(x); p === x ? false : cow_parity(p))
+@inline cow_parity(::Tuple{}) = false
+@inline cow_parity(xs::Tuple) = cow_parity(first(xs)) || cow_parity(Base.tail(xs))
+@inline cow_parity(xs::NamedTuple) = cow_parity(values(xs))
+
+struct CoWSlotSnapshot
+    arrays :: Vector{Tuple{CoWPointerSwapArray, BufferSlot, Bool}}
+    slots :: Vector{Tuple{BufferSlot, Int}}
+end
+
+function collect_cow_arrays!(seen_arrays::Base.IdSet{Any}, seen_slots::Base.IdSet{Any},
+                             array_records::Vector{Tuple{CoWPointerSwapArray, BufferSlot, Bool}},
+                             slot_records::Vector{Tuple{BufferSlot, Int}}, x)
+    if x isa CoWPointerSwapArray
+        x in seen_arrays && return nothing
+        push!(seen_arrays, x)
+        push!(array_records, (x, x.active, x.halo_dirty))
+        for slot in x.pool.slots
+            if !(slot in seen_slots)
+                push!(seen_slots, slot)
+                push!(slot_records, (slot, slot.refcount))
+            end
+        end
+        return nothing
+    elseif x isa AbstractArray
+        p = parent(x)
+        p === x || collect_cow_arrays!(seen_arrays, seen_slots, array_records, slot_records, p)
+        return nothing
+    elseif x isa NamedTuple
+        for value in values(x)
+            collect_cow_arrays!(seen_arrays, seen_slots, array_records, slot_records, value)
+        end
+        return nothing
+    elseif x isa Tuple
+        for value in x
+            collect_cow_arrays!(seen_arrays, seen_slots, array_records, slot_records, value)
+        end
+        return nothing
+    end
+    return nothing
+end
+
+function snapshot_cow_slots(targets...)
+    array_records = Tuple{CoWPointerSwapArray, BufferSlot, Bool}[]
+    slot_records = Tuple{BufferSlot, Int}[]
+    seen_arrays = Base.IdSet{Any}()
+    seen_slots = Base.IdSet{Any}()
+    for target in targets
+        collect_cow_arrays!(seen_arrays, seen_slots, array_records, slot_records, target)
+    end
+    return CoWSlotSnapshot(array_records, slot_records)
+end
+
+function restore_cow_slots!(snapshot::CoWSlotSnapshot)
+    for (slot, refcount) in snapshot.slots
+        slot.refcount = refcount
+    end
+    for (arr, active_slot, halo_dirty) in snapshot.arrays
+        arr.active = active_slot
+        arr.halo_dirty = halo_dirty
+    end
+    return nothing
+end
+
+restore_cow_slots!(::Any, snapshot::CoWSlotSnapshot) = restore_cow_slots!(snapshot)
+
+#####
+##### Paired dual-scalar view (`Float32x2` & `PairedFieldView`)
+#####
+
+struct Float32x2 <: Number
+    v :: NTuple{2, VecElement{Float32}}
+    @inline Float32x2(v::NTuple{2, VecElement{Float32}}) = new(v)
+end
+
+@inline Float32x2(a::Float32, b::Float32) = Float32x2((VecElement(a), VecElement(b)))
+@inline Float32x2(a::Real, b::Real) = Float32x2(Float32(a), Float32(b))
+@inline Float32x2(a::Float32) = Float32x2((VecElement(a), VecElement(a)))
+@inline Float32x2(a::Real) = Float32x2(Float32(a))
+@inline Float32x2(x::Float32x2) = x
+
+@inline lane1(x::Float32x2) = x.v[1].value
+@inline lane2(x::Float32x2) = x.v[2].value
+
+Base.zero(::Type{Float32x2}) = Float32x2(zero(Float32), zero(Float32))
+Base.one(::Type{Float32x2}) = Float32x2(one(Float32), one(Float32))
+Base.zero(::Float32x2) = zero(Float32x2)
+Base.one(::Float32x2) = one(Float32x2)
+Base.convert(::Type{Float32x2}, x::Real) = Float32x2(Float32(x))
+Base.convert(::Type{Float32x2}, x::Float32x2) = x
+Base.promote_rule(::Type{Float32x2}, ::Type{Float32}) = Float32x2
+Base.promote_rule(::Type{Float32x2}, ::Type{Float64}) = Float32x2
+Base.promote_rule(::Type{Float32x2}, ::Type{Int}) = Float32x2
+
+@inline function Base.:+(a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%r = fadd <2 x float> %0, %1\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v))
+end
+
+@inline function Base.:-(a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%r = fsub <2 x float> %0, %1\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v))
+end
+
+@inline function Base.:-(a::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%r = fneg <2 x float> %0\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}},
+        a.v))
+end
+
+@inline function Base.:*(a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%r = fmul <2 x float> %0, %1\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v))
+end
+
+@inline function Base.fma(a::Float32x2, b::Float32x2, c::Float32x2)
+    return Float32x2(Base.llvmcall(
+        ("""
+        declare <2 x float> @llvm.fma.v2f32(<2 x float>, <2 x float>, <2 x float>)
+        define <2 x float> @entry(<2 x float> %0, <2 x float> %1, <2 x float> %2) alwaysinline {
+            %r = call <2 x float> @llvm.fma.v2f32(<2 x float> %0, <2 x float> %1, <2 x float> %2)
+            ret <2 x float> %r
+        }
+        """, "entry"),
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v, c.v))
+end
+
+@inline function Base.muladd(a::Float32x2, b::Float32x2, c::Float32x2)
+    return Float32x2(Base.llvmcall(
+        ("""
+        declare <2 x float> @llvm.fmuladd.v2f32(<2 x float>, <2 x float>, <2 x float>)
+        define <2 x float> @entry(<2 x float> %0, <2 x float> %1, <2 x float> %2) alwaysinline {
+            %r = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %0, <2 x float> %1, <2 x float> %2)
+            ret <2 x float> %r
+        }
+        """, "entry"),
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v, c.v))
+end
+
+@inline function Base.abs(a::Float32x2)
+    return Float32x2(Base.llvmcall(
+        ("""
+        declare <2 x float> @llvm.fabs.v2f32(<2 x float>)
+        define <2 x float> @entry(<2 x float> %0) alwaysinline {
+            %r = call <2 x float> @llvm.fabs.v2f32(<2 x float> %0)
+            ret <2 x float> %r
+        }
+        """, "entry"),
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}},
+        a.v))
+end
+
+@inline function Base.max(a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%c = fcmp ogt <2 x float> %0, %1\n%r = select <2 x i1> %c, <2 x float> %0, <2 x float> %1\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v))
+end
+
+@inline function Base.min(a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%c = fcmp olt <2 x float> %0, %1\n%r = select <2 x i1> %c, <2 x float> %0, <2 x float> %1\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        a.v, b.v))
+end
+
+@inline function Base.ifelse(cond::Bool, a::Float32x2, b::Float32x2)
+    return Float32x2(Base.llvmcall(
+        "%c = trunc i8 %0 to i1\n%r = select i1 %c, <2 x float> %1, <2 x float> %2\nret <2 x float> %r",
+        NTuple{2, VecElement{Float32}},
+        Tuple{Bool, NTuple{2, VecElement{Float32}}, NTuple{2, VecElement{Float32}}},
+        cond, a.v, b.v))
+end
+
+@inline fast_rcp_f32(x::Float32) = one(Float32) / x
+@inline fast_rcp_f32(x::Float32x2) = Float32x2(fast_rcp_f32(lane1(x)), fast_rcp_f32(lane2(x)))
+
+@inline function split_mantissa_inv_exponent(x::Float32x2)
+    mantissa = Base.llvmcall(
+        """
+        %xb = bitcast <2 x float> %0 to <2 x i32>
+        %mb = and <2 x i32> %xb, <i32 8388607, i32 8388607>
+        %mo = or <2 x i32> %mb, <i32 1065353216, i32 1065353216>
+        %mf = bitcast <2 x i32> %mo to <2 x float>
+        ret <2 x float> %mf
+        """,
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}}, x.v)
+    inv_exp = Base.llvmcall(
+        """
+        %xb = bitcast <2 x float> %0 to <2 x i32>
+        %eb = and <2 x i32> %xb, <i32 2139095040, i32 2139095040>
+        %ieb = sub <2 x i32> <i32 2130706432, i32 2130706432>, %eb
+        %ief = bitcast <2 x i32> %ieb to <2 x float>
+        ret <2 x float> %ief
+        """,
+        NTuple{2, VecElement{Float32}},
+        Tuple{NTuple{2, VecElement{Float32}}}, x.v)
+    return Float32x2(mantissa), Float32x2(inv_exp)
+end
+
+@inline function batch_rcp3_v2f32(x0::Float32x2, x1::Float32x2, x2::Float32x2)
+    m0, ie0 = split_mantissa_inv_exponent(x0)
+    m1, ie1 = split_mantissa_inv_exponent(x1)
+    m2, ie2 = split_mantissa_inv_exponent(x2)
+    m01 = m0 * m1
+    m012 = m01 * m2
+    inv012 = fast_rcp_f32(m012)
+    r2 = (m01 * inv012) * ie2
+    inv01 = inv012 * m2
+    r1 = (m0 * inv01) * ie1
+    r0 = (inv01 * m1) * ie0
+    return r0, r1, r2
+end
+
+@inline function batch_rcp6_v2f32(x0::Float32x2, x1::Float32x2, x2::Float32x2)
+    m0, ie0 = split_mantissa_inv_exponent(x0)
+    m1, ie1 = split_mantissa_inv_exponent(x1)
+    m2, ie2 = split_mantissa_inv_exponent(x2)
+    m01 = m0 * m1
+    m012 = m01 * m2
+    a = lane1(m012)
+    b = lane2(m012)
+    inv_ab = fast_rcp_f32(a * b)
+    inv012 = Float32x2(b * inv_ab, a * inv_ab)
+    r2 = (m01 * inv012) * ie2
+    inv01 = inv012 * m2
+    r1 = (m0 * inv01) * ie1
+    r0 = (inv01 * m1) * ie0
+    return r0, r1, r2
+end
+
+struct PairedFieldView{N, A1, A2} <: AbstractArray{Float32x2, N}
+    a1 :: A1
+    a2 :: A2
+end
+
+function paired_field_view(a1::AbstractArray{Float32, N}, a2::AbstractArray{Float32, N}) where N
+    axes(a1) == axes(a2) || throw(ArgumentError("Paired arrays must share identical axes, got $(axes(a1)) and $(axes(a2))"))
+    return PairedFieldView{N, typeof(a1), typeof(a2)}(a1, a2)
+end
+
+PairedFieldView(a1::AbstractArray{Float32, N}, a2::AbstractArray{Float32, N}) where N = paired_field_view(a1, a2)
+
+Base.size(v::PairedFieldView) = size(v.a1)
+Base.axes(v::PairedFieldView) = axes(v.a1)
+Base.IndexStyle(::Type{<:PairedFieldView}) = IndexCartesian()
+OffsetArrays.offsets(v::PairedFieldView) = OffsetArrays.offsets(v.a1)
+
+@inline function Base.getindex(v::PairedFieldView{N}, I::Vararg{Int, N}) where N
+    @boundscheck checkbounds(v.a1, I...)
+    return @inbounds Float32x2(v.a1[I...], v.a2[I...])
+end
+
+@inline function Base.setindex!(v::PairedFieldView{N}, x::Float32x2, I::Vararg{Int, N}) where N
+    @boundscheck checkbounds(v.a1, I...)
+    @inbounds begin
+        v.a1[I...] = lane1(x)
+        v.a2[I...] = lane2(x)
+    end
+    return v
+end
+
+function Adapt.adapt_structure(to, v::PairedFieldView{N}) where N
+    d1 = Adapt.adapt(to, v.a1)
+    d2 = Adapt.adapt(to, v.a2)
+    return PairedFieldView{N, typeof(d1), typeof(d2)}(d1, d2)
+end

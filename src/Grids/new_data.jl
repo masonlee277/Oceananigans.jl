@@ -55,17 +55,125 @@ appropriate for the `data` of a field on a `grid` of `size(grid)` and located at
 offset_data(underlying_data::AbstractArray, grid::AbstractGrid, loc, indices=default_indices(length(loc))) =
     offset_data(underlying_data, loc, topology(grid), size(grid), halo_size(grid), indices)
 
+const FIELD_LAYOUT_KEY = :oceananigans_field_layout
+const GPU_LAYOUT_MODE = Ref{Symbol}(:legacy)
+const VMM_COMPRESS_MODE = Ref{Symbol}(:off)
+
+gpu_layout_mode() = GPU_LAYOUT_MODE[]
+vmm_compress_mode() = VMM_COMPRESS_MODE[]
+
+function set_gpu_layout_mode!(mode::Symbol)
+    mode in (:legacy, :aligned_pitched, :column_blocked) ||
+        throw(ArgumentError("GPU layout mode must be :legacy, :aligned_pitched, or :column_blocked; got $(repr(mode))"))
+    GPU_LAYOUT_MODE[] = mode
+    return mode
+end
+
+function set_vmm_compress_mode!(mode::Symbol)
+    mode in (:off, :sel48, :sel72, :all) ||
+        throw(ArgumentError("VMM compression mode must be :off, :sel48, :sel72, or :all; got $(repr(mode))"))
+    VMM_COMPRESS_MODE[] = mode
+    return mode
+end
+
+function init_field_layout_modes!()
+    layout_env = lowercase(strip(get(ENV, "OCEANANIGANS_GPU_LAYOUT", "legacy")))
+    GPU_LAYOUT_MODE[] = if layout_env in ("aligned_pitched", "aligned", "l1_aligned")
+        :aligned_pitched
+    elseif layout_env in ("column_blocked", "colblk32z")
+        :column_blocked
+    else
+        :legacy
+    end
+
+    vmm_env = lowercase(strip(get(ENV, "OCEANANIGANS_VMM_COMPRESS", "off")))
+    VMM_COMPRESS_MODE[] = if vmm_env == "sel48"
+        :sel48
+    elseif vmm_env == "sel72"
+        :sel72
+    elseif vmm_env in ("all", "on", "true", "1")
+        :all
+    else
+        :off
+    end
+    return nothing
+end
+
+@inline current_field_layout() = get(task_local_storage(), FIELD_LAYOUT_KEY, nothing)
+
 """
 $(TYPEDSIGNATURES)
 
-Return a `StaticStridesOffsetArray` of zeros of float type `FT` on `arch`itecture,
+Execute `f()` with a scoped field storage layout (`:default`, `:legacy`, `:aligned_pitched`,
+or `:column_blocked`) and optional VMM hardware compression hint for fields allocated inside `f`.
+"""
+function with_field_layout(f::F, layout::Symbol; compressed::Bool = false) where F
+    layout in (:default, :legacy, :aligned_pitched, :column_blocked) ||
+        throw(ArgumentError("Field layout must be :default, :legacy, :aligned_pitched, or :column_blocked; got $(repr(layout))"))
+    tls = task_local_storage()
+    had_previous = haskey(tls, FIELD_LAYOUT_KEY)
+    previous = had_previous ? tls[FIELD_LAYOUT_KEY] : nothing
+    tls[FIELD_LAYOUT_KEY] = (; layout, compressed)
+    try
+        return f()
+    finally
+        if had_previous
+            tls[FIELD_LAYOUT_KEY] = previous
+        else
+            delete!(tls, FIELD_LAYOUT_KEY)
+        end
+    end
+end
+
+@inline function field_data_offsets(loc, topo, N, H, indices)
+    return ntuple(Val(length(N))) do i
+        Base.@_inline_meta
+        @inbounds first(offset_indices(instantiate(loc[i]), instantiate(topo[i]), N[i], H[i], indices[i])) - 1
+    end
+end
+
+allocate_field_data(arch, ::Type{FT}, Tsz, offsets) where FT =
+    StaticStridesOffsetArray(zeros(arch, FT, Tsz...), offsets...)
+
+allocate_column_blocked_data(arch, ::Type{FT}, Tsz, offsets; compressed::Bool = false) where FT =
+    StaticStridesOffsetArray(zeros(arch, FT, Tsz...), offsets...)
+
+allocate_vmm_field_data(arch, ::Type{FT}, Tsz, offsets; layout::Symbol = :default) where FT =
+    StaticStridesOffsetArray(zeros(arch, FT, Tsz...), offsets...)
+
+function allocate_column_blocked_data(grid::AbstractGrid, loc, indices = default_indices(length(loc));
+                                      compressed::Bool = false)
+    topo = topology(grid)
+    sz = size(grid)
+    halo_sz = halo_size(grid)
+    validated = validate_indices(indices, loc, topo, sz, halo_sz)
+    Tsz = total_size(loc, topo, sz, halo_sz, validated)
+    offsets = field_data_offsets(loc, topo, sz, halo_sz, validated)
+    return allocate_column_blocked_data(architecture(grid), eltype(grid), Tsz, offsets; compressed)
+end
+
+function allocate_vmm_field_data(grid::AbstractGrid, loc, indices = default_indices(length(loc));
+                                 layout::Symbol = :default)
+    topo = topology(grid)
+    sz = size(grid)
+    halo_sz = halo_size(grid)
+    validated = validate_indices(indices, loc, topo, sz, halo_sz)
+    Tsz = total_size(loc, topo, sz, halo_sz, validated)
+    offsets = field_data_offsets(loc, topo, sz, halo_sz, validated)
+    return allocate_vmm_field_data(architecture(grid), eltype(grid), Tsz, offsets; layout)
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Return an offset array of zeros of float type `FT` on `arch`itecture,
 with indices corresponding to a field on a `grid` of `size(grid)` and located at `loc`.
 """
 function new_data(::Type{FT}, arch, loc, topo, sz, halo_sz, indices=default_indices(length(loc))) where FT
-    Tsz = total_size(loc, topo, sz, halo_sz, indices)
-    underlying_data = zeros(arch, FT, Tsz...)
     indices = validate_indices(indices, loc, topo, sz, halo_sz)
-    return offset_data(underlying_data, loc, topo, sz, halo_sz, indices)
+    Tsz = total_size(loc, topo, sz, halo_sz, indices)
+    offsets = field_data_offsets(loc, topo, sz, halo_sz, indices)
+    return allocate_field_data(arch, FT, Tsz, offsets)
 end
 
 new_data(::Type{FT}, grid::AbstractGrid, loc, indices=default_indices(length(loc))) where FT =
