@@ -32,8 +32,9 @@ using Oceananigans.DistributedComputations: DistributedComputations as DC, Distr
 using Oceananigans.Fields: Fields as FD
 using Oceananigans.Grids: Grids as GD
 using Oceananigans.MultiRegion: MultiRegion as MR
-using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
+using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑyᵃᶠᵃ
 using Oceananigans.Solvers: Solvers as SO
+using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: Utils as UT, apply_regionally!, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
@@ -1184,6 +1185,16 @@ const ASYNC_TILE_HEIGHT  = ASYNC_BLOCK_HEIGHT + 2 * WENO5_HALO_WIDTH
 # 16-byte aligned row stride (160 B Float32 / 320 B Float64); warps read unit-stride along x so bank conflicts stay zero
 const ASYNC_TILE_STRIDE  = 40
 
+const MOMENTUM_ASYNC_BLOCK_WIDTH     = 32
+const MOMENTUM_ASYNC_BLOCK_HEIGHT    = 4
+const MOMENTUM_ASYNC_THREADS         = MOMENTUM_ASYNC_BLOCK_WIDTH * MOMENTUM_ASYNC_BLOCK_HEIGHT
+const MOMENTUM_FIELD_TILE_WIDTH      = MOMENTUM_ASYNC_BLOCK_WIDTH + 2 * WENO5_HALO_WIDTH
+const MOMENTUM_FIELD_TILE_HEIGHT     = MOMENTUM_ASYNC_BLOCK_HEIGHT + 2 * WENO5_HALO_WIDTH
+const MOMENTUM_FIELD_TILE_STRIDE     = ASYNC_TILE_STRIDE
+const MOMENTUM_TRANSPORT_TILE_HEIGHT = MOMENTUM_ASYNC_BLOCK_HEIGHT + 1
+# 16-byte aligned stride (144 B Float32 / 288 B Float64); double-buffered primary + transport tiles total 4.53 KiB/CTA in Float32
+const MOMENTUM_TRANSPORT_TILE_STRIDE = 36
+
 for bytes in (4, 8, 16)
     ir = """
     call void asm sideeffect "cp.async.ca.shared.global [\$0], [\$1], $bytes;", "l,l,~{memory}"(i64 %0, i64 %1)
@@ -1205,38 +1216,41 @@ end
     return nothing
 end
 
-@inline function cp_async_wait_group()
-    Base.llvmcall(
-        """
-        call void asm sideeffect "cp.async.wait_group 0;", "~{memory}"()
-        ret void
-        """,
-        Cvoid, Tuple{})
-    return nothing
+for pending in (0, 1)
+    ir = """
+    call void asm sideeffect "cp.async.wait_group $pending;", "~{memory}"()
+    ret void
+    """
+    @eval @inline function cp_async_wait_group(::Val{$pending})
+        Base.llvmcall($ir, Cvoid, Tuple{})
+        return nothing
+    end
 end
 
-@inline function load_chunk_scalar_async!(tile, parent_array, tile_column, tile_row, destination_index,
+@inline function load_chunk_scalar_async!(tile, parent_array, tile_column, destination_index,
                                           parent_column, parent_row, parent_columns, plane_stride_offset,
-                                          row_in_bounds, ::Val{vector_length}) where vector_length
+                                          row_in_bounds, ::Val{tile_width}, ::Val{vector_length}) where {tile_width, vector_length}
     FT = eltype(tile)
     element_bytes = Val(sizeof(FT))
     @inbounds for offset in 0:(vector_length - 1)
         column = tile_column + offset
-        if column ≤ ASYNC_TILE_WIDTH
+        if column ≤ tile_width
             source_column = parent_column + offset
             if row_in_bounds & (1 ≤ source_column) & (source_column ≤ parent_columns)
                 source_index = source_column + (parent_row - 1) * parent_columns + plane_stride_offset
                 cp_async_ca_shared_global(pointer(tile, destination_index + offset), pointer(parent_array, source_index), element_bytes)
             else
-                tile[column, tile_row] = zero(FT)
+                tile[destination_index + offset] = zero(FT)
             end
         end
     end
     return nothing
 end
 
-@inline function load_horizontal_tile_async!(tile, field_data::UT.StaticStridesOffsetArray{FT, 3, S, O},
-                                             origin_column, origin_row, vertical_index, thread_linear_index) where {FT, S, O}
+@inline function load_tile_async!(tile, field_data::UT.StaticStridesOffsetArray{FT, 3, S, O},
+                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
+                                  ::Val{thread_count}, ::Val{tile_width}, ::Val{tile_height}, ::Val{tile_stride},
+                                  ::Val{halo_x}, ::Val{halo_y}) where {FT, S, O, thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y}
     parent_columns, parent_rows, _ = S
     column_offset, row_offset, plane_offset = O
     parent_array = parent(field_data)
@@ -1244,22 +1258,21 @@ end
     plane_stride_offset = (parent_plane - 1) * parent_columns * parent_rows
 
     vector_length = 16 ÷ sizeof(FT)
-    chunks_per_row = cld(ASYNC_TILE_WIDTH, vector_length)
-    total_chunks = chunks_per_row * ASYNC_TILE_HEIGHT
-    thread_count = ASYNC_BLOCK_WIDTH * ASYNC_BLOCK_HEIGHT
+    chunks_per_row = cld(tile_width, vector_length)
+    total_chunks = chunks_per_row * tile_height
 
     chunk_index = thread_linear_index
     while chunk_index < total_chunks
         tile_row = chunk_index ÷ chunks_per_row + 1
         chunk_column = chunk_index % chunks_per_row
         tile_column = chunk_column * vector_length + 1
-        global_column = origin_column + tile_column - WENO5_HALO_WIDTH
-        global_row = origin_row + tile_row - WENO5_HALO_WIDTH
+        global_column = origin_column + tile_column - halo_x
+        global_row = origin_row + tile_row - halo_y
         parent_column = global_column - column_offset
         parent_row = global_row - row_offset
-        destination_index = tile_column + (tile_row - 1) * ASYNC_TILE_STRIDE
+        destination_index = buffer_offset + tile_column + (tile_row - 1) * tile_stride
         row_in_bounds = (1 ≤ parent_row) & (parent_row ≤ parent_rows)
-        vector_in_bounds = row_in_bounds & (tile_column + vector_length - 1 ≤ ASYNC_TILE_WIDTH) &
+        vector_in_bounds = row_in_bounds & (tile_column + vector_length - 1 ≤ tile_width) &
                            (1 ≤ parent_column) & (parent_column + vector_length - 1 ≤ parent_columns)
 
         used_vector = false
@@ -1275,9 +1288,9 @@ end
         end
 
         if !used_vector
-            load_chunk_scalar_async!(tile, parent_array, tile_column, tile_row, destination_index,
+            load_chunk_scalar_async!(tile, parent_array, tile_column, destination_index,
                                      parent_column, parent_row, parent_columns, plane_stride_offset,
-                                     row_in_bounds, Val(vector_length))
+                                     row_in_bounds, Val(tile_width), Val(vector_length))
         end
 
         chunk_index += thread_count
@@ -1286,8 +1299,8 @@ end
     return nothing
 end
 
-@inline tile_direction_stencil(tile, cx, cy, ::Val{1}) = @inbounds (tile[cx - 3, cy], tile[cx - 2, cy], tile[cx - 1, cy], tile[cx, cy], tile[cx + 1, cy], tile[cx + 2, cy], tile[cx + 3, cy])
-@inline tile_direction_stencil(tile, cx, cy, ::Val{2}) = @inbounds (tile[cx, cy - 3], tile[cx, cy - 2], tile[cx, cy - 1], tile[cx, cy], tile[cx, cy + 1], tile[cx, cy + 2], tile[cx, cy + 3])
+@inline tile_direction_stencil(tile, cx, cy, ::Val{1}, buffer...) = @inbounds (tile[cx - 3, cy, buffer...], tile[cx - 2, cy, buffer...], tile[cx - 1, cy, buffer...], tile[cx, cy, buffer...], tile[cx + 1, cy, buffer...], tile[cx + 2, cy, buffer...], tile[cx + 3, cy, buffer...])
+@inline tile_direction_stencil(tile, cx, cy, ::Val{2}, buffer...) = @inbounds (tile[cx, cy - 3, buffer...], tile[cx, cy - 2, buffer...], tile[cx, cy - 1, buffer...], tile[cx, cy, buffer...], tile[cx, cy + 1, buffer...], tile[cx, cy + 2, buffer...], tile[cx, cy + 3, buffer...])
 
 @inline horizontal_face_area(i, j, k, grid, ::Val{1}) = Axᶠᶜᶜ(i, j, k, grid)
 @inline horizontal_face_area(i, j, k, grid, ::Val{2}) = Ayᶜᶠᶜ(i, j, k, grid)
@@ -1342,11 +1355,13 @@ function _cuda_async_horizontal_weno5_flux_divergence!(divergence, grid, scheme,
     j₀ = (Int(CUDA.blockIdx().y) - 1) * ASYNC_BLOCK_HEIGHT
     k  = Int(CUDA.blockIdx().z)
 
-    load_horizontal_tile_async!(tile, c, i₀, j₀, k, (ty - 1) * ASYNC_BLOCK_WIDTH + (tx - 1))
+    load_tile_async!(tile, c, i₀, j₀, k, (ty - 1) * ASYNC_BLOCK_WIDTH + (tx - 1), 0,
+                     Val(ASYNC_BLOCK_WIDTH * ASYNC_BLOCK_HEIGHT), Val(ASYNC_TILE_WIDTH), Val(ASYNC_TILE_HEIGHT),
+                     Val(ASYNC_TILE_STRIDE), Val(WENO5_HALO_WIDTH), Val(WENO5_HALO_WIDTH))
 
     # All threads in the CTA execute commit, wait, and barrier unconditionally
     cp_async_commit_group()
-    cp_async_wait_group()
+    cp_async_wait_group(Val(0))
     CUDA.sync_threads()
 
     i = i₀ + tx
@@ -1367,15 +1382,21 @@ function _cuda_async_horizontal_weno5_flux_divergence!(divergence, grid, scheme,
     return nothing
 end
 
+function async_field_supported(grid, field)
+    field isa FD.Field || return false
+    field.indices === (Colon(), Colon(), Colon()) || return false
+    (field.grid === grid || (GD.halo_size(field.grid) == GD.halo_size(grid) && field.grid == grid)) || return false
+    return field.data isa UT.StaticStridesOffsetArray{<:Union{Float32, Float64}, 3, <:Any, <:Any, <:CuArray}
+end
+
 function async_horizontal_tile_supported(grid, scheme, c)
     grid isa GD.AbstractUnderlyingGrid || return false
     (grid isa AD.XFG || grid isa AD.YFG) && return false
+    UT.worksize(grid) == size(grid) || return false
     c isa FD.Field{GD.Center, GD.Center, GD.Center} || return false
-    c.indices === (Colon(), Colon(), Colon()) || return false
-    (c.grid === grid || (GD.halo_size(c.grid) == GD.halo_size(grid) && c.grid == grid)) || return false
     Hx, Hy, _ = GD.halo_size(grid)
     Hx ≥ GD.required_halo_size_x(scheme) && Hy ≥ GD.required_halo_size_y(scheme) || return false
-    return c.data isa UT.StaticStridesOffsetArray{<:Union{Float32, Float64}, 3, <:Any, <:Any, <:CuArray}
+    return async_field_supported(grid, c)
 end
 
 function AD.launch_horizontal_weno_flux_divergence!(arch::CUDAGPU, grid, scheme::AD.WENO{3}, divergence, u, v, c,
@@ -1390,6 +1411,359 @@ function AD.launch_horizontal_weno_flux_divergence!(arch::CUDAGPU, grid, scheme:
     end
 
     launch!(arch, grid, :xyz, AD._horizontal_weno_flux_divergence!, divergence, grid, scheme, u, v, c, accumulate)
+    return nothing
+end
+
+#####
+##### sm_80+ cp.async double-buffered shared-memory momentum WENO5 (+ AIVA) tile kernel
+#####
+
+@inline momentum_secondary_transport(U, V, ::Val{1}) = V
+@inline momentum_secondary_transport(U, V, ::Val{2}) = U
+@inline momentum_secondary_transport(U, V, ::Val{3}) = V
+
+@inline momentum_secondary_tile_spec(::Val{1}) = (Val(MOMENTUM_ASYNC_BLOCK_WIDTH + 1), Val(1), Val(0))
+@inline momentum_secondary_tile_spec(::Val{2}) = (Val(MOMENTUM_ASYNC_BLOCK_WIDTH + 1), Val(0), Val(1))
+@inline momentum_secondary_tile_spec(::Val{3}) = (Val(MOMENTUM_ASYNC_BLOCK_WIDTH),     Val(0), Val(0))
+
+@inline allocate_momentum_transport_tile(::Type{FT}, ::FD.ZeroField) where FT = nothing
+@inline allocate_momentum_transport_tile(::Type{FT}, secondary) where FT = CUDA.CuStaticSharedArray(FT, (MOMENTUM_TRANSPORT_TILE_STRIDE, MOMENTUM_TRANSPORT_TILE_HEIGHT, 2))
+
+@inline load_momentum_secondary_tile_async!(::Nothing, ::FD.ZeroField, args...) = nothing
+
+@inline function load_momentum_secondary_tile_async!(transport_tile, secondary, i₀, j₀, k, thread_linear_index, buffer, direction)
+    tile_width, halo_x, halo_y = momentum_secondary_tile_spec(direction)
+    buffer_offset = (buffer - 1) * MOMENTUM_TRANSPORT_TILE_STRIDE * MOMENTUM_TRANSPORT_TILE_HEIGHT
+    load_tile_async!(transport_tile, secondary, i₀, j₀, k, thread_linear_index, buffer_offset,
+                     Val(MOMENTUM_ASYNC_THREADS), tile_width, Val(MOMENTUM_TRANSPORT_TILE_HEIGHT),
+                     Val(MOMENTUM_TRANSPORT_TILE_STRIDE), halo_x, halo_y)
+    return nothing
+end
+
+@inline function load_momentum_tiles_async!(field_tile, transport_tile, ϕ, secondary, i₀, j₀, k, thread_linear_index, buffer, direction)
+    field_offset = (buffer - 1) * MOMENTUM_FIELD_TILE_STRIDE * MOMENTUM_FIELD_TILE_HEIGHT
+    load_tile_async!(field_tile, ϕ, i₀, j₀, k, thread_linear_index, field_offset,
+                     Val(MOMENTUM_ASYNC_THREADS), Val(MOMENTUM_FIELD_TILE_WIDTH), Val(MOMENTUM_FIELD_TILE_HEIGHT),
+                     Val(MOMENTUM_FIELD_TILE_STRIDE), Val(WENO5_HALO_WIDTH), Val(WENO5_HALO_WIDTH))
+    load_momentum_secondary_tile_async!(transport_tile, secondary, i₀, j₀, k, thread_linear_index, buffer, direction)
+    return nothing
+end
+
+@inline function momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, direction, flux_direction, ϕ, T⁻, T⁺)
+    cx = tx + WENO5_HALO_WIDTH
+    cy = ty + WENO5_HALO_WIDTH
+    ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇ = tile_direction_stencil(field_tile, cx, cy, flux_direction, buffer)
+
+    i⁺, j⁺, k⁺ = AD.shifted_indices(i, j, k, flux_direction, 1)
+    ℓ = AD.momentum_location(direction)
+    ψ⁻ = AD.extrapolate_stencil((ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆), i,  j,  k,  grid, scheme, flux_direction, ℓ, ϕ)
+    ψ⁺ = AD.extrapolate_stencil((ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇), i⁺, j⁺, k⁺, grid, scheme, flux_direction, ℓ, ϕ)
+
+    F⁻ = T⁻ * AD.weno_reconstruct_stencil(ψ⁻, grid, scheme, AD.bias(T⁻))
+    F⁺ = T⁺ * AD.weno_reconstruct_stencil(ψ⁺, grid, scheme, AD.bias(T⁺))
+    return F⁺ - F⁻
+end
+
+@inline initial_momentum_horizontal_carry(i, j, start_z, Nx, tx, in_bounds, grid, U, V, ::Union{Val{1}, Val{2}}, ::Type{FT}) where FT = nothing
+
+@inline function initial_momentum_horizontal_carry(i, j, start_z, Nx, tx, in_bounds, grid, U, V, ::Val{3}, ::Type{FT}) where FT
+    previous_k = start_z - 1
+    if U isa FD.ZeroField
+        previous_west_transport, previous_east_transport = zero(FT), zero(FT)
+    else
+        q₀ = in_bounds ? Ax_qᶠᶜᶜ(i, j, previous_k, grid, U) : zero(FT)
+        shuffled = CUDA.shfl_down_sync(0xffffffff, q₀, 1)
+        previous_west_transport = q₀
+        previous_east_transport = in_bounds ? ((tx == MOMENTUM_ASYNC_BLOCK_WIDTH || i == Nx) ? Ax_qᶠᶜᶜ(i + 1, j, previous_k, grid, U) : shuffled) : zero(FT)
+    end
+
+    if V isa FD.ZeroField
+        previous_south_transport, previous_north_transport = zero(FT), zero(FT)
+    else
+        previous_south_transport = in_bounds ? Ay_qᶜᶠᶜ(i, j,     previous_k, grid, V) : zero(FT)
+        previous_north_transport = in_bounds ? Ay_qᶜᶠᶜ(i, j + 1, previous_k, grid, V) : zero(FT)
+    end
+
+    return (previous_west_transport, previous_east_transport, previous_south_transport, previous_north_transport)
+end
+
+@inline function momentum_async_horizontal_sum(field_tile, transport_tile, buffer, tx, ty, i, j, k, start_x, Nx, in_bounds,
+                                               grid, scheme, ::Val{1}, U, V, ϕ, carry, ::Type{FT}) where FT
+    half = convert(FT, 1//2)
+    Fx = zero(FT)
+    if !(U isa FD.ZeroField)
+        q₀ = in_bounds ? Ax_qᶠᶜᶜ(i, j, k, grid, U) : zero(FT)
+        shuffled_left  = CUDA.shfl_up_sync(0xffffffff, q₀, 1)
+        shuffled_right = CUDA.shfl_down_sync(0xffffffff, q₀, 1)
+        if in_bounds
+            q⁻ = (tx == 1 || i == start_x) ? Ax_qᶠᶜᶜ(i - 1, j, k, grid, U) : shuffled_left
+            q⁺ = (tx == MOMENTUM_ASYNC_BLOCK_WIDTH || i == Nx) ? Ax_qᶠᶜᶜ(i + 1, j, k, grid, U) : shuffled_right
+            T⁻ = half * (q⁻ + q₀)
+            T⁺ = half * (q₀ + q⁺)
+            Fx = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(1), Val(1), ϕ, T⁻, T⁺)
+        end
+    end
+
+    Fy = zero(FT)
+    if !(V isa FD.ZeroField) && in_bounds
+        T⁻ = half * (Ayᶜᶠᶜ(i - 1, j,     k, grid) * @inbounds(transport_tile[tx, ty,     buffer]) +
+                     Ayᶜᶠᶜ(i,     j,     k, grid) * @inbounds(transport_tile[tx + 1, ty,     buffer]))
+        T⁺ = half * (Ayᶜᶠᶜ(i - 1, j + 1, k, grid) * @inbounds(transport_tile[tx, ty + 1, buffer]) +
+                     Ayᶜᶠᶜ(i,     j + 1, k, grid) * @inbounds(transport_tile[tx + 1, ty + 1, buffer]))
+        Fy = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(1), Val(2), ϕ, T⁻, T⁺)
+    end
+
+    return Fx + Fy, carry
+end
+
+@inline function momentum_async_horizontal_sum(field_tile, transport_tile, buffer, tx, ty, i, j, k, start_x, Nx, in_bounds,
+                                               grid, scheme, ::Val{2}, U, V, ϕ, carry, ::Type{FT}) where FT
+    half = convert(FT, 1//2)
+    Fx = zero(FT)
+    if !(U isa FD.ZeroField) && in_bounds
+        T⁻ = half * (Axᶠᶜᶜ(i,     j - 1, k, grid) * @inbounds(transport_tile[tx,     ty,     buffer]) +
+                     Axᶠᶜᶜ(i,     j,     k, grid) * @inbounds(transport_tile[tx,     ty + 1, buffer]))
+        T⁺ = half * (Axᶠᶜᶜ(i + 1, j - 1, k, grid) * @inbounds(transport_tile[tx + 1, ty,     buffer]) +
+                     Axᶠᶜᶜ(i + 1, j,     k, grid) * @inbounds(transport_tile[tx + 1, ty + 1, buffer]))
+        Fx = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(2), Val(1), ϕ, T⁻, T⁺)
+    end
+
+    Fy = zero(FT)
+    if !(V isa FD.ZeroField) && in_bounds
+        q⁻ = Ay_qᶜᶠᶜ(i, j - 1, k, grid, V)
+        q₀ = Ay_qᶜᶠᶜ(i, j,     k, grid, V)
+        q⁺ = Ay_qᶜᶠᶜ(i, j + 1, k, grid, V)
+        T⁻ = half * (q⁻ + q₀)
+        T⁺ = half * (q₀ + q⁺)
+        Fy = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(2), Val(2), ϕ, T⁻, T⁺)
+    end
+
+    return Fx + Fy, carry
+end
+
+@inline function momentum_async_horizontal_sum(field_tile, transport_tile, buffer, tx, ty, i, j, k, start_x, Nx, in_bounds,
+                                               grid, scheme, ::Val{3}, U, V, ϕ, carry, ::Type{FT}) where FT
+    previous_west_transport, previous_east_transport, previous_south_transport, previous_north_transport = carry
+    half = convert(FT, 1//2)
+
+    Fx = zero(FT)
+    if !(U isa FD.ZeroField)
+        current_west_transport = in_bounds ? Ax_qᶠᶜᶜ(i, j, k, grid, U) : zero(FT)
+        shuffled_right = CUDA.shfl_down_sync(0xffffffff, current_west_transport, 1)
+        if in_bounds
+            current_east_transport = (tx == MOMENTUM_ASYNC_BLOCK_WIDTH || i == Nx) ? Ax_qᶠᶜᶜ(i + 1, j, k, grid, U) : shuffled_right
+            T⁻ = half * (previous_west_transport + current_west_transport)
+            T⁺ = half * (previous_east_transport + current_east_transport)
+            Fx = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(3), Val(1), ϕ, T⁻, T⁺)
+            previous_west_transport, previous_east_transport = current_west_transport, current_east_transport
+        end
+    end
+
+    Fy = zero(FT)
+    if !(V isa FD.ZeroField) && in_bounds
+        current_south_transport = Ayᶜᶠᶜ(i, j,     k, grid) * @inbounds(transport_tile[tx, ty,     buffer])
+        current_north_transport = Ayᶜᶠᶜ(i, j + 1, k, grid) * @inbounds(transport_tile[tx, ty + 1, buffer])
+        T⁻ = half * (previous_south_transport + current_south_transport)
+        T⁺ = half * (previous_north_transport + current_north_transport)
+        Fy = momentum_async_flux_difference(field_tile, buffer, tx, ty, i, j, k, grid, scheme, Val(3), Val(2), ϕ, T⁻, T⁺)
+        previous_south_transport, previous_north_transport = current_south_transport, current_north_transport
+    end
+
+    return Fx + Fy, (previous_west_transport, previous_east_transport, previous_south_transport, previous_north_transport)
+end
+
+@inline momentum_async_vertical_transport(i, j, k, start_x, grid, ::FD.ZeroField, direction, previous, tx, in_bounds, ::Type{FT}) where FT = zero(FT), previous
+
+@inline function momentum_async_vertical_transport(i, j, k, start_x, grid, W, ::Val{1}, previous, tx, in_bounds, ::Type{FT}) where FT
+    q₀ = in_bounds ? Az_qᶜᶜᶠ(i, j, k, grid, W) : zero(FT)
+    shuffled_left = CUDA.shfl_up_sync(0xffffffff, q₀, 1)
+    if in_bounds
+        q⁻ = (tx == 1 || i == start_x) ? Az_qᶜᶜᶠ(i - 1, j, k, grid, W) : shuffled_left
+        return convert(FT, 1//2) * (q⁻ + q₀), nothing
+    end
+    return zero(FT), nothing
+end
+
+@inline momentum_async_vertical_transport(i, j, k, start_x, grid, W, ::Val{2}, previous, tx, in_bounds, ::Type{FT}) where FT = (in_bounds ? ℑyᵃᶠᵃ(i, j, k, grid, Az_qᶜᶜᶠ, W) : zero(FT)), nothing
+
+@inline function momentum_async_vertical_transport(i, j, k, start_x, grid, W, ::Val{3}, previous, tx, in_bounds, ::Type{FT}) where FT
+    if in_bounds
+        next = Az_qᶜᶜᶠ(i, j, k, grid, W)
+        return convert(FT, 1//2) * (previous + next), next
+    end
+    return zero(FT), previous
+end
+
+@inline function momentum_async_vertical_face_flux(i, j, k, start_x, grid, scheme, direction, W, vertical_velocity, ϕ, ψ, previous, tx, in_bounds, ::Type{FT}) where FT
+    w̃, next_transport = momentum_async_vertical_transport(i, j, k, start_x, grid, W, direction, previous, tx, in_bounds, FT)
+    in_bounds || return zero(FT), next_transport
+    return AD.momentum_vertical_face_flux(i, j, k, grid, scheme, direction, w̃, vertical_velocity, ϕ, ψ), next_transport
+end
+
+function _cuda_async_momentum_weno5_flux_divergence!(divergence, grid, scheme, direction, U, V, W, vertical_velocity,
+                                                     ϕ::UT.StaticStridesOffsetArray{FT, 3},
+                                                     offsets::NTuple{3, Int},
+                                                     ::Val{include_vertical}, ::Val{accumulate}) where {FT, include_vertical, accumulate}
+    secondary = momentum_secondary_transport(U, V, direction)
+    field_tile = CUDA.CuStaticSharedArray(FT, (MOMENTUM_FIELD_TILE_STRIDE, MOMENTUM_FIELD_TILE_HEIGHT, 2))
+    transport_tile = allocate_momentum_transport_tile(FT, secondary)
+
+    tx = Int(CUDA.threadIdx().x)
+    ty = Int(CUDA.threadIdx().y)
+    thread_linear_index = (ty - 1) * MOMENTUM_ASYNC_BLOCK_WIDTH + (tx - 1)
+    i₀ = (Int(CUDA.blockIdx().x) - 1) * MOMENTUM_ASYNC_BLOCK_WIDTH
+    j₀ = (Int(CUDA.blockIdx().y) - 1) * MOMENTUM_ASYNC_BLOCK_HEIGHT
+    i  = i₀ + tx
+    j  = j₀ + ty
+    Nx, Ny, Nz = size(grid)
+    start_x = 1 + offsets[1]
+    start_y = 1 + offsets[2]
+    start_z = 1 + offsets[3]
+    in_bounds = (start_x ≤ i) & (i ≤ Nx) & (start_y ≤ j) & (j ≤ Ny)
+
+    # Prologue: prefetch k = start_z into buffer 1
+    load_momentum_tiles_async!(field_tile, transport_tile, ϕ, secondary, i₀, j₀, start_z, thread_linear_index, 1, direction)
+    cp_async_commit_group()
+
+    horizontal_carry = initial_momentum_horizontal_carry(i, j, start_z, Nx, tx, in_bounds, grid, U, V, direction, FT)
+
+    if include_vertical
+        ϕ₁ = in_bounds ? @inbounds(ϕ[i, j, start_z - 3]) : zero(FT)
+        ϕ₂ = in_bounds ? @inbounds(ϕ[i, j, start_z - 2]) : zero(FT)
+        ϕ₃ = in_bounds ? @inbounds(ϕ[i, j, start_z - 1]) : zero(FT)
+        ϕ₄ = in_bounds ? @inbounds(ϕ[i, j, start_z])     : zero(FT)
+        ϕ₅ = in_bounds ? @inbounds(ϕ[i, j, start_z + 1]) : zero(FT)
+        ϕ₆ = in_bounds ? @inbounds(ϕ[i, j, start_z + 2]) : zero(FT)
+        vertical_transport = in_bounds ? AD.initial_momentum_vertical_transport(i, j, start_z, grid, W, direction) :
+                             (direction === Val(3) ? zero(FT) : nothing)
+        F⁻, vertical_transport = momentum_async_vertical_face_flux(i, j, start_z, start_x, grid, scheme, direction, W, vertical_velocity, ϕ,
+                                                                   (ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆), vertical_transport, tx, in_bounds, FT)
+    end
+
+    current_buffer = 1
+    for k in start_z:Nz
+        next_buffer = 3 - current_buffer
+        if k < Nz
+            load_momentum_tiles_async!(field_tile, transport_tile, ϕ, secondary, i₀, j₀, k + 1, thread_linear_index, next_buffer, direction)
+            cp_async_commit_group()
+            cp_async_wait_group(Val(1))
+        else
+            cp_async_wait_group(Val(0))
+        end
+        CUDA.sync_threads()
+
+        δF, horizontal_carry = momentum_async_horizontal_sum(field_tile, transport_tile, current_buffer, tx, ty, i, j, k, start_x, Nx, in_bounds,
+                                                             grid, scheme, direction, U, V, ϕ, horizontal_carry, FT)
+
+        if include_vertical
+            ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅ = ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆
+            ϕ₆ = in_bounds ? @inbounds(ϕ[i, j, k + 3]) : zero(FT)
+            F⁺, vertical_transport = momentum_async_vertical_face_flux(i, j, k + 1, start_x, grid, scheme, direction, W, vertical_velocity, ϕ,
+                                                                       (ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆), vertical_transport, tx, in_bounds, FT)
+            δF = δF + (F⁺ - F⁻)
+            F⁻ = F⁺
+        end
+
+        if in_bounds
+            ∇F = AD.momentum_inverse_volume(i, j, k, grid, direction) * δF
+            if accumulate
+                @inbounds divergence[i, j, k] += ∇F
+            else
+                @inbounds divergence[i, j, k] = ∇F
+            end
+        end
+
+        if k < Nz
+            CUDA.sync_threads()
+        end
+        current_buffer = next_buffer
+    end
+
+    return nothing
+end
+
+momentum_field_location_matches(ϕ, ::Val{1}) = ϕ isa FD.Field{GD.Face,   GD.Center, GD.Center}
+momentum_field_location_matches(ϕ, ::Val{2}) = ϕ isa FD.Field{GD.Center, GD.Face,   GD.Center}
+momentum_field_location_matches(ϕ, ::Val{3}) = ϕ isa FD.Field{GD.Center, GD.Center, GD.Face}
+
+momentum_secondary_location_matches(secondary, ::Union{Val{1}, Val{3}}) = secondary isa FD.Field{GD.Center, GD.Face, GD.Center}
+momentum_secondary_location_matches(secondary, ::Val{2})                = secondary isa FD.Field{GD.Face, GD.Center, GD.Center}
+
+transport_eltype_matches(field, ::Type{FT}) where FT = field isa FD.ZeroField || eltype(field) == FT
+
+function async_momentum_tile_supported(grid, scheme, direction, U, V, W, vertical_velocity, ϕ; include_vertical::Bool = false)
+    grid isa GD.AbstractUnderlyingGrid || return false
+    (grid isa AD.XFG || grid isa AD.YFG || grid isa AD.ZFG) && return false
+    UT.worksize(grid) == size(grid) || return false
+    momentum_field_location_matches(ϕ, direction) || return false
+    Hx, Hy, Hz = GD.halo_size(grid)
+    required_vertical_halo = include_vertical ? GD.required_halo_size_z(scheme) : 1
+    Hx ≥ GD.required_halo_size_x(scheme) && Hy ≥ GD.required_halo_size_y(scheme) && Hz ≥ required_vertical_halo || return false
+    async_field_supported(grid, ϕ) || return false
+
+    FT = eltype(ϕ)
+    eltype(grid) == FT && eltype(scheme) == FT || return false
+    transport_eltype_matches(U, FT) && transport_eltype_matches(V, FT) || return false
+
+    secondary = momentum_secondary_transport(U, V, direction)
+    if !(secondary isa FD.ZeroField)
+        momentum_secondary_location_matches(secondary, direction) || return false
+        async_field_supported(grid, secondary) || return false
+    end
+
+    if include_vertical
+        transport_eltype_matches(W, FT) && transport_eltype_matches(vertical_velocity, FT) || return false
+        time_discretization = TimeSteppers.time_discretization(scheme)
+        if time_discretization isa UT.AdaptiveVerticallyImplicitDiscretization
+            typeof(time_discretization.cfl) == FT && eltype(time_discretization.Δt) == FT || return false
+        end
+    end
+
+    return true
+end
+
+function launch_cuda_async_momentum_weno5!(grid, scheme, direction, divergence, U, V, W, vertical_velocity, ϕ,
+                                           offsets::NTuple{3, Int}, include_vertical::Val, accumulate::Val)
+    Nx, Ny, _ = size(grid)
+    threads = (MOMENTUM_ASYNC_BLOCK_WIDTH, MOMENTUM_ASYNC_BLOCK_HEIGHT)
+    blocks = (cld(Nx, MOMENTUM_ASYNC_BLOCK_WIDTH), cld(Ny, MOMENTUM_ASYNC_BLOCK_HEIGHT))
+    CUDA.@cuda threads=threads blocks=blocks always_inline=true _cuda_async_momentum_weno5_flux_divergence!(
+        divergence, grid, scheme, direction, U, V, W, vertical_velocity, ϕ, offsets, include_vertical, accumulate)
+    return nothing
+end
+
+function AD.launch_horizontal_momentum_weno_flux_divergence!(arch::CUDAGPU, grid, scheme::AD.WENO{3}, direction,
+                                                              divergence, U, V, ϕ, accumulate::Val,
+                                                              use_async::Bool, exclude_periphery::Bool)
+    if use_async && CUDA.capability(CUDA.device()) ≥ v"8.0" &&
+       async_momentum_tile_supported(grid, scheme, direction, U, V, FD.ZeroField(), FD.ZeroField(), ϕ; include_vertical=false)
+        offsets = AD.momentum_periphery_offsets(grid, direction, exclude_periphery)
+        launch_cuda_async_momentum_weno5!(grid, scheme, direction, divergence, U, V, FD.ZeroField(), FD.ZeroField(), ϕ,
+                                          offsets, Val(false), accumulate)
+        return nothing
+    end
+
+    launch!(arch, grid, :xyz, AD._horizontal_momentum_weno_flux_divergence!, divergence, grid, scheme, direction, U, V, ϕ, accumulate;
+            exclude_periphery)
+    return nothing
+end
+
+function AD.launch_streaming_momentum_weno_flux_divergence!(arch::CUDAGPU, grid, scheme::AD.WENO{3}, direction,
+                                                             divergence, U, V, W, vertical_velocity, ϕ,
+                                                             accumulate::Val, use_async::Bool, exclude_periphery::Bool)
+    offsets = AD.momentum_periphery_offsets(grid, direction, exclude_periphery)
+
+    if use_async && CUDA.capability(CUDA.device()) ≥ v"8.0" &&
+       async_momentum_tile_supported(grid, scheme, direction, U, V, W, vertical_velocity, ϕ; include_vertical=true)
+        launch_cuda_async_momentum_weno5!(grid, scheme, direction, divergence, U, V, W, vertical_velocity, ϕ,
+                                          offsets, Val(true), accumulate)
+        return nothing
+    end
+
+    skip_inactive = !exclude_periphery && !isnothing(UT.get_active_cells_map(grid, Val(:xyz)))
+    launch!(arch, grid, :xy, AD._streaming_momentum_weno5_flux_divergence!,
+            divergence, grid, scheme, direction, U, V, W, vertical_velocity, ϕ,
+            1 + offsets[3], Val(true), accumulate, Val(skip_inactive); exclude_periphery)
     return nothing
 end
 
