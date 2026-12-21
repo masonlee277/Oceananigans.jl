@@ -20,15 +20,19 @@ const AVID = AdaptiveVerticallyImplicitDiscretization
 @inline explicit_velocity_scaleᶜᶠᶠ(i, j, k, grid, args...) = one(grid)
 @inline explicit_velocity_scaleᶜᶜᶜ(i, j, k, grid, args...) = one(grid)
 
+@inline explicit_velocity_scale_scalar(w, Δz⁻¹, td) = one(w)
+
+@inline function explicit_velocity_scale_scalar(w, Δz⁻¹, td::AVID)
+    Δt = _unwrap_for_gpu(td.Δt)
+    α  = abs(w) * Δt * Δz⁻¹
+    return ifelse(α > td.cfl, td.cfl / α, one(α))
+end
+
 # Scale factor: min(1, cfl * Δz / (|w| * Δt))
 # When |w| * Δt / Δz ≤ cfl: scale = 1 (fully explicit)
 # When |w| * Δt / Δz > cfl: scale = cfl * Δz / (|w| * Δt) < 1
 @inline function explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, td::AVID, W)
-    Δt = _unwrap_for_gpu(td.Δt)
-    Δz⁻¹ = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
-    w  = @inbounds W[i, j, k]
-    α  = abs(w) * Δt * Δz⁻¹
-    return ifelse(α > td.cfl, td.cfl / α, one(α))
+    return explicit_velocity_scale_scalar(@inbounds(W[i, j, k]), Δz⁻¹ᶜᶜᶠ(i, j, k, grid), td)
 end
 
 # Average transport instead of velocity like in the implicit part
@@ -135,15 +139,10 @@ end
     update_adaptive_timestep!(advection[name], model)
 
 @inline function update_bounds_preserving_limiters!(advection::NamedTuple, model)
-    foreach_name(model.tracers) do _, val_name
-        update_tracer_bounds_preserving_limiter!(advection, model, val_name)
-    end
-
-    return nothing
+    tracer_names = keys(model.tracers)
+    schemes = values(NamedTuple{tracer_names}(advection))
+    return update_bounds_preserving_limiters!(schemes, model.grid, values(model.tracers))
 end
-
-@inline update_tracer_bounds_preserving_limiter!(advection, model, ::Val{name}) where name =
-    update_bounds_preserving_limiter!(advection[name], model.grid, model.tracers[name])
 
 @inline function update_advection!(scheme, model, tracer)
     update_adaptive_timestep!(scheme, model)

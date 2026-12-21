@@ -1,5 +1,3 @@
-const BoundsPreservingWENO5 = WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation}
-
 use_streaming_vertical_weno() = get(ENV, "OCEANANIGANS_WENO5_Z_STREAMING", "0") == "1"
 use_async_horizontal_weno()   = get(ENV, "OCEANANIGANS_WENO5_CP_ASYNC", "0") == "1"
 

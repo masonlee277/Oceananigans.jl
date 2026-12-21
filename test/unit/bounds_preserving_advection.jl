@@ -1,12 +1,15 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Oceananigans.Advection: div_Uc, materialize_advection, update_advection!, bounds_preserving_limiter,
-                              update_bounds_preserving_limiter!, biased_interpolate_xᶠᶜᶜ, biased_interpolate_yᶜᶠᶜ,
+                              update_bounds_preserving_limiter!, update_bounds_preserving_limiters!,
+                              compute_bounds_preserving_limiters!, batched_tracer_flux_divergence!,
+                              biased_interpolate_xᶠᶜᶜ, biased_interpolate_yᶜᶠᶜ,
                               biased_interpolate_zᶜᶜᶠ, LeftBias, RightBias, paired_tracer_flux_divergence,
                               advection_workgroup
-using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries
+using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries, immersed_cell, mask_immersed_field!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization
-using Oceananigans.Operators: Vᶜᶜᶜ
+using Oceananigans.Operators: Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ
+using Oceananigans.Utils: SumOfArrays
 using KernelAbstractions: @kernel, @index
 using Random
 
@@ -241,6 +244,14 @@ end
     @inbounds G₂[i, j, k] = d₂
 end
 
+@kernel function _test_ref_rho_div!(G, g, sc, density, vel, c)
+    i, j, k = @index(Global, NTuple)
+    dx = Oceananigans.Advection.bounded_tracer_flux_divergence_x(i, j, k, g, sc, density, vel.u, c)
+    dy = Oceananigans.Advection.bounded_tracer_flux_divergence_y(i, j, k, g, sc, density, vel.v, c)
+    dz = Oceananigans.Advection.bounded_tracer_flux_divergence_z(i, j, k, g, sc, density, vel.w, c)
+    @inbounds G[i, j, k] = -(V⁻¹ᶜᶜᶜ(i, j, k, g) * (dx + dy + dz))
+end
+
 @testset "Paired limiter and paired tracer flux divergence parity" begin
     for arch in archs, FT in float_types
         z_faces = [0.0, 0.03, 0.07, 0.12, 0.18, 0.25, 0.33, 0.42, 0.52, 0.63, 0.75, 0.87, 1.0]
@@ -427,6 +438,285 @@ end
                     @test all(isfinite, Array(interior(G_top_bounded))[:, :, 2:7])
                     @test all(isfinite, Array(interior(G_top_paired_1))[:, :, 2:7])
                     @test all(isfinite, Array(interior(G_top_paired_2))[:, :, 2:7])
+
+                    # Batched flux divergence (both :xyz and :xy z-streaming) must remain NaN-free under immersed-top NaN poison
+                    G_top_batched = (CenterField(flat_top), CenterField(flat_top))
+                    batched_tracer_flux_divergence!(G_top_batched, flat_top, (wide_bounded_top, unbounded_top),
+                                                    U_top, (c_nan, c_nan); sign=Val(1))
+                    @test all(isfinite, Array(interior(G_top_batched[1]))[:, :, 2:7])
+                    @test all(isfinite, Array(interior(G_top_batched[2]))[:, :, 2:7])
+                    Oceananigans.Utils.launch!(arch, flat_top, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
+                                               G_top_batched, flat_top, (wide_bounded_top, unbounded_top),
+                                               1, U_top.u, U_top.v, U_top.w, nothing, (c_nan, c_nan), Val(1), Val(false))
+                    @test all(isfinite, Array(interior(G_top_batched[1]))[:, :, 2:7])
+                    @test all(isfinite, Array(interior(G_top_batched[2]))[:, :, 2:7])
+                end
+            end
+        end
+
+        @testset "Batched K-scalar divergence, limiters, and bottom/top halos [$(typeof(arch)), $FT]" begin
+            U = (u = XFaceField(grid), v = YFaceField(grid), w = ZFaceField(grid))
+            set!(U.u, (x, y, z) -> 0.8 * sin(2π * x) * cos(2π * y))
+            set!(U.v, (x, y, z) -> -0.6 * cos(2π * x) * sin(2π * y))
+            set!(U.w, (x, y, z) -> 1.5 * sin(π * z) * (sin(2π * x) + 0.3))
+            ρ = CenterField(grid)
+            set!(ρ, (x, y, z) -> 1.2 * exp(-z))
+            wˢ₁ = ZFaceField(grid; indices=(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1))
+            wˢ₂ = ZFaceField(grid; indices=(1:size(grid, 1), 1:size(grid, 2), 1:size(grid, 3) + 1))
+            set!(wˢ₁, (x, y, z) -> -0.7 * (1 + 0.3 * sin(2π * x)))
+            set!(wˢ₂, (x, y, z) -> -1.4 * (1 + 0.2 * cos(2π * y)))
+            foreach(fill_halo_regions!, (U.u, U.v, U.w, ρ))
+
+            cs = ntuple(4) do n
+                f = CenterField(grid)
+                set!(f, (x, y, z) -> (0.2 < x < 0.8) ? 0.2 * n * (0.5 + 0.4 * sin(2π * n * x) * cos(2π * y) * sin(π * z)) : 0.0)
+                fill_halo_regions!(f)
+                f
+            end
+
+            td_aiva = AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.5))
+            td_aiva.Δt[] = FT(0.05)
+            td_exp = ExplicitTimeDiscretization()
+
+            s_bp = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), grid), 4)
+            s_ref = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), grid), 4)
+
+            # Batched limiter update (with single batched bottom/top halo fill) matches single-scalar updates bitwise
+            foreach((s, c) -> update_bounds_preserving_limiter!(s, grid, c), s_ref, cs)
+            update_bounds_preserving_limiters!(s_bp, grid, cs)
+            for n in 1:4
+                @test Array(parent(s_bp[n].bounds.limiter)) == Array(parent(s_ref[n].bounds.limiter))
+            end
+
+            # K = 0 no-op and validation guards
+            @test batched_tracer_flux_divergence!((), grid, (), U, ()) === nothing
+            @test_throws ArgumentError batched_tracer_flux_divergence!((CenterField(grid),), grid, (s_bp[1],), U, (cs[1],); batch_size=Val(0))
+            @test_throws ArgumentError batched_tracer_flux_divergence!((CenterField(grid), CenterField(grid)), grid, s_bp[1:2], U, cs[1:2]; vertical_velocity_offset=(wˢ₁,))
+            @test_throws ArgumentError update_bounds_preserving_limiters!(s_bp, grid, cs; batch_size=Val(0))
+
+            # K = 5 chunking (batch_size=Val(4)), mixed bounded/unbounded/UpwindBiased, and sign=Val(1), accumulate=Val(true)
+            s_unbounded = materialize_advection(WENO(FT; order=5, time_discretization=td_aiva), grid)
+            s_upwind = materialize_advection(UpwindBiased(FT; order=3, time_discretization=td_aiva), grid)
+            s5 = (s_bp[1], s_unbounded, s_bp[3], s_bp[4], s_upwind)
+            c5 = (cs[1], cs[2], cs[3], cs[4], cs[1])
+            G5_ref = ntuple(_ -> CenterField(grid), 5)
+            G5_got = ntuple(_ -> CenterField(grid), 5)
+            for n in 1:5
+                set!(G5_got[n], FT(0.25 * n))
+                Oceananigans.Utils.launch!(arch, grid, :xyz, _test_single_div!, G5_ref[n], grid, s5[n], U, c5[n])
+            end
+            batched_tracer_flux_divergence!(G5_got, grid, s5, U, c5; sign=Val(1), accumulate=Val(true), batch_size=Val(4))
+            for n in 1:5
+                ref = FT(0.25 * n) .+ Array(interior(G5_ref[n]))
+                got = Array(interior(G5_got[n]))
+                scale = max(maximum(abs, ref), one(FT))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+            end
+
+            # K = 1..4 shared wˢ (ρ = 1 Boussinesq AND ρ field compressible) + sign & accumulate
+            for K in (1, 2, 3, 4), (dens, w_off) in ((1, nothing), (ρ, wˢ₁))
+                U_eff = isnothing(w_off) ? U : (u = U.u, v = U.v, w = SumOfArrays{2}(U.w, w_off))
+                Gs_ref = ntuple(_ -> CenterField(grid), K)
+                Gs_got = ntuple(_ -> CenterField(grid), K)
+                for n in 1:K
+                    Oceananigans.Utils.launch!(arch, grid, :xyz, _test_ref_rho_div!, Gs_ref[n], grid, s_bp[n], dens, U_eff, cs[n])
+                end
+                batched_tracer_flux_divergence!(Gs_got, grid, s_bp[1:K], U, cs[1:K];
+                                                density=dens, vertical_velocity_offset=w_off)
+                for n in 1:K
+                    ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
+                    scale = max(maximum(abs, ref), one(FT))
+                    @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+                end
+
+                # Accumulate = true with sign = Val(-1) doubles -div
+                batched_tracer_flux_divergence!(Gs_got, grid, s_bp[1:K], U, cs[1:K];
+                                                density=dens, vertical_velocity_offset=w_off,
+                                                sign=Val(-1), accumulate=Val(true))
+                for n in 1:K
+                    ref = 2 .* Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
+                    scale = max(maximum(abs, ref), one(FT))
+                    @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+                end
+            end
+
+            # Distinct per-scalar wˢ tuple + heterogeneous Explicit/AVID time discretizations
+            s_mix = (s_bp[1], materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_exp), grid), s_bp[3])
+            update_bounds_preserving_limiter!(s_mix[2], grid, cs[2])
+            ws_dist = (wˢ₁, wˢ₂, nothing)
+            Gs_ref = ntuple(_ -> CenterField(grid), 3)
+            Gs_got = ntuple(_ -> CenterField(grid), 3)
+            for n in 1:3
+                U_eff = isnothing(ws_dist[n]) ? U : (u = U.u, v = U.v, w = SumOfArrays{2}(U.w, ws_dist[n]))
+                Oceananigans.Utils.launch!(arch, grid, :xyz, _test_ref_rho_div!, Gs_ref[n], grid, s_mix[n], ρ, U_eff, cs[n])
+            end
+            batched_tracer_flux_divergence!(Gs_got, grid, s_mix, U, cs[1:3];
+                                            density=ρ, vertical_velocity_offset=ws_dist)
+            for n in 1:3
+                ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
+                scale = max(maximum(abs, ref), one(FT))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+            end
+
+            # Direct parity check of the 1-pass :xy z-streaming kernel (shared-w and distinct-w)
+            Oceananigans.Utils.launch!(arch, grid, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
+                                       Gs_got, grid, s_mix, ρ, U.u, U.v, U.w, ws_dist, cs[1:3], Val(-1), Val(false))
+            for n in 1:3
+                ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
+                scale = max(maximum(abs, ref), one(FT))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+            end
+            for n in 1:3
+                U_eff = (u = U.u, v = U.v, w = SumOfArrays{2}(U.w, wˢ₁))
+                Oceananigans.Utils.launch!(arch, grid, :xyz, _test_ref_rho_div!, Gs_ref[n], grid, s_bp[n], ρ, U_eff, cs[n])
+            end
+            Oceananigans.Utils.launch!(arch, grid, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
+                                       Gs_got, grid, s_bp[1:3], ρ, U.u, U.v, U.w, wˢ₁, cs[1:3], Val(-1), Val(false))
+            for n in 1:3
+                ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
+                scale = max(maximum(abs, ref), one(FT))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+            end
+
+            # Non-5th-order WENO7 + ZFlatGrid fallback (:xyz path)
+            s7 = ntuple(_ -> materialize_advection(WENO(FT; order=7, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), grid), 2)
+            update_bounds_preserving_limiters!(s7, grid, cs[1:2])
+            G7_ref = ntuple(_ -> CenterField(grid), 2)
+            G7_got = ntuple(_ -> CenterField(grid), 2)
+            for n in 1:2
+                Oceananigans.Utils.launch!(arch, grid, :xyz, _test_ref_rho_div!, G7_ref[n], grid, s7[n], ρ, U, cs[n])
+            end
+            batched_tracer_flux_divergence!(G7_got, grid, s7, U, cs[1:2]; density=ρ)
+            for n in 1:2
+                ref = Array(interior(G7_ref[n])); got = Array(interior(G7_got[n]))
+                scale = max(maximum(abs, ref), one(FT))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * scale)
+            end
+
+            zflat = RectilinearGrid(arch, FT; size=(16, 8), halo=(5, 5), x=(0, 1), y=(0, 1),
+                                    topology=(Periodic, Periodic, Flat))
+            U_zf = (u = XFaceField(zflat), v = YFaceField(zflat), w = ZFaceField(zflat))
+            set!(U_zf.u, (x, y) -> 0.5 * sin(2π * x)); set!(U_zf.v, (x, y) -> -0.4 * cos(2π * y))
+            foreach(fill_halo_regions!, U_zf)
+            cz = ntuple(n -> (f = CenterField(zflat); set!(f, (x, y) -> 0.5 + 0.3 * sin(2π * n * x)); fill_halo_regions!(f); f), 2)
+            sz = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT))), zflat), 2)
+            update_bounds_preserving_limiters!(sz, zflat, cz)
+            Gz_ref = ntuple(_ -> CenterField(zflat), 2); Gz_got = ntuple(_ -> CenterField(zflat), 2)
+            for n in 1:2
+                Oceananigans.Utils.launch!(arch, zflat, :xyz, _test_single_div!, Gz_ref[n], zflat, sz[n], U_zf, cz[n])
+            end
+            batched_tracer_flux_divergence!(Gz_got, zflat, sz, U_zf, cz; sign=Val(1))
+            for n in 1:2
+                @test isapprox(Array(interior(Gz_got[n])), Array(interior(Gz_ref[n])); rtol=32 * eps(FT), atol=32 * eps(FT))
+            end
+
+            # Stretched vertical grid parity
+            z_faces = FT.(collect(range(0, 1, length=13)).^1.4)
+            sgrid = RectilinearGrid(arch, FT; size=(16, 8, 12), halo=(5, 5, 5),
+                                    x=(0, 1), y=(0, 1), z=z_faces,
+                                    topology=(Periodic, Periodic, Bounded))
+            U_s = (u = XFaceField(sgrid), v = YFaceField(sgrid), w = ZFaceField(sgrid))
+            set!(U_s.u, (x, y, z) -> 0.5 * sin(2π * x)); set!(U_s.v, (x, y, z) -> -0.3 * cos(2π * y)); set!(U_s.w, (x, y, z) -> 0.8 * sin(π * z))
+            foreach(fill_halo_regions!, U_s)
+            cs_s = ntuple(n -> (f = CenterField(sgrid); set!(f, (x, y, z) -> 0.5 + 0.3 * sin(2π * x) * sin(π * n * z)); fill_halo_regions!(f); f), 2)
+            ss_s = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), sgrid), 2)
+            update_bounds_preserving_limiters!(ss_s, sgrid, cs_s)
+            Gs_s_ref = ntuple(_ -> CenterField(sgrid), 2); Gs_s_got = ntuple(_ -> CenterField(sgrid), 2)
+            for n in 1:2
+                Oceananigans.Utils.launch!(arch, sgrid, :xyz, _test_single_div!, Gs_s_ref[n], sgrid, ss_s[n], U_s, cs_s[n])
+            end
+            batched_tracer_flux_divergence!(Gs_s_got, sgrid, ss_s, U_s, cs_s; sign=Val(1))
+            for n in 1:2
+                ref = Array(interior(Gs_s_ref[n])); got = Array(interior(Gs_s_got[n]))
+                @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * max(maximum(abs, ref), one(FT)))
+            end
+
+            # ActiveInteriorIBG large dry-cell values (1e6) and sentinel preservation for BOTH limiters and divergence
+            active_ibg = ImmersedBoundaryGrid(
+                RectilinearGrid(arch, FT; size=(16, 8, 10), halo=(5, 5, 5),
+                                x=(0, 1), y=(0, 1), z=(0, 1),
+                                topology=(Periodic, Periodic, Bounded)),
+                GridFittedBottom((x, y) -> 0.35 + 0.1 * sin(2π * x));
+                active_cells_map=true)
+            U_ibg = (u = XFaceField(active_ibg), v = YFaceField(active_ibg), w = ZFaceField(active_ibg))
+            set!(U_ibg.u, (x, y, z) -> 0.5 * sin(2π * x))
+            set!(U_ibg.v, (x, y, z) -> -0.4 * cos(2π * y))
+            set!(U_ibg.w, (x, y, z) -> -0.3 * sin(π * z))
+            foreach(mask_immersed_field!, U_ibg)
+            foreach(fill_halo_regions!, U_ibg)
+
+            dry_sentinel = FT(777)
+            c_ibg = ntuple(2) do n
+                f = CenterField(active_ibg)
+                set!(f, (x, y, z) -> z < 0.35 + 0.1 * sin(2π * x) ? FT(1e6) : FT(0.2 * n) + FT(0.3) * sin(2π * x) * sin(π * z))
+                fill_halo_regions!(f)
+                f
+            end
+            for extrap in (MinmodExtrapolation(), BottomExtrapolation())
+                s_ibg_ref = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), boundary_extrapolation=extrap), active_ibg), 2)
+                s_ibg_got = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), boundary_extrapolation=extrap), active_ibg), 2)
+                for n in 1:2
+                    fill!(parent(s_ibg_ref[n].bounds.limiter), dry_sentinel)
+                    fill!(parent(s_ibg_got[n].bounds.limiter), dry_sentinel)
+                    update_bounds_preserving_limiter!(s_ibg_ref[n], active_ibg, c_ibg[n])
+                end
+                update_bounds_preserving_limiters!(s_ibg_got, active_ibg, c_ibg)
+                for n in 1:2
+                    ref_θ = Array(interior(s_ibg_ref[n].bounds.limiter))
+                    got_θ = Array(interior(s_ibg_got[n].bounds.limiter))
+                    @test got_θ == ref_θ
+                end
+
+                G_ibg_ref = ntuple(_ -> CenterField(active_ibg), 2)
+                G_ibg_got = ntuple(_ -> CenterField(active_ibg), 2)
+                for n in 1:2
+                    fill!(parent(G_ibg_ref[n]), dry_sentinel)
+                    fill!(parent(G_ibg_got[n]), dry_sentinel)
+                    Oceananigans.Utils.launch!(arch, active_ibg, :xyz, _test_single_div!, G_ibg_ref[n], active_ibg, s_ibg_ref[n], U_ibg, c_ibg[n])
+                end
+                batched_tracer_flux_divergence!(G_ibg_got, active_ibg, s_ibg_got, U_ibg, c_ibg; sign=Val(1))
+                cpu_ibg = Oceananigans.Architectures.on_architecture(CPU(), active_ibg)
+                for n in 1:2
+                    ref_G = Array(interior(G_ibg_ref[n]))
+                    got_G = Array(interior(G_ibg_got[n]))
+                    for k in 1:10, j in 1:8, i in 1:16
+                        if !immersed_cell(i, j, k, cpu_ibg)
+                            @test isfinite(got_G[i, j, k])
+                            @test isapprox(got_G[i, j, k], ref_G[i, j, k]; rtol=32 * eps(FT), atol=32 * eps(FT))
+                        else
+                            @test got_G[i, j, k] === dry_sentinel
+                        end
+                    end
+                end
+            end
+
+            # Periodic Z, XFlat, YFlat, and 1D (Flat, Flat, Bounded) parity
+            for (topo, sz_t, halo_t, coords) in (
+                ((Periodic, Periodic, Periodic), (8, 8, 8), (5, 5, 5), (; x=(0, 1), y=(0, 1), z=(0, 1))),
+                ((Flat, Periodic, Bounded),      (8, 8),    (5, 5),    (; y=(0, 1), z=(0, 1))),
+                ((Periodic, Flat, Bounded),      (8, 8),    (5, 5),    (; x=(0, 1), z=(0, 1))),
+                ((Flat, Flat, Bounded),          (8,),      (5,),      (; z=(0, 1))),
+            )
+                gt = RectilinearGrid(arch, FT; size=sz_t, halo=halo_t, topology=topo, coords...)
+                Ut = (u = XFaceField(gt), v = YFaceField(gt), w = ZFaceField(gt))
+                set!(Ut.u, FT(0.4)); set!(Ut.v, FT(-0.3)); set!(Ut.w, (args...) -> FT(0.5) * sin(FT(2π) * last(args)))
+                foreach(fill_halo_regions!, Ut)
+                ct = ntuple(n -> (f = CenterField(gt); set!(f, (args...) -> FT(0.5) + FT(0.3) * sin(FT(2π) * n * last(args))); fill_halo_regions!(f); f), 2)
+                st_ref = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), gt), 2)
+                st_got = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization=td_aiva), gt), 2)
+                foreach((s, c) -> update_bounds_preserving_limiter!(s, gt, c), st_ref, ct)
+                update_bounds_preserving_limiters!(st_got, gt, ct)
+                for n in 1:2
+                    @test Array(parent(st_got[n].bounds.limiter)) == Array(parent(st_ref[n].bounds.limiter))
+                end
+                Gt_ref = ntuple(_ -> CenterField(gt), 2); Gt_got = ntuple(_ -> CenterField(gt), 2)
+                for n in 1:2
+                    Oceananigans.Utils.launch!(arch, gt, :xyz, _test_single_div!, Gt_ref[n], gt, st_ref[n], Ut, ct[n])
+                end
+                batched_tracer_flux_divergence!(Gt_got, gt, st_got, Ut, ct; sign=Val(1))
+                for n in 1:2
+                    ref = Array(interior(Gt_ref[n])); got = Array(interior(Gt_got[n]))
+                    @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * max(maximum(abs, ref), one(FT)))
                 end
             end
         end

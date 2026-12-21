@@ -34,7 +34,8 @@ Architectures.on_architecture(to, bounds::BoundsPreservation) =
 const _ε₂ = 1e-20
 
 # Note: this can probably be generalized to include UpwindBiased
-const BoundsPreservingWENO = WENO{<:Any, <:Any, <:Any, <:Any, <:BoundsPreservation}
+const BoundsPreservingWENO  = WENO{<:Any, <:Any, <:Any, <:Any, <:BoundsPreservation}
+const BoundsPreservingWENO5 = WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation}
 
 # The limiter is also computed in the first horizontal halo layer, whose reconstructions reach one cell further
 @inline Grids.required_halo_size_x(::WENO{N, <:Any, <:Any, <:Any, <:BoundsPreservation}) where N = N + 1
