@@ -1,5 +1,5 @@
 using Oceananigans.Operators: ℑyᵃᶠᵃ, ℑxᶠᵃᵃ
-using Oceananigans.Utils: newton_div, ConvertingDivision
+using Oceananigans.Utils: Utils, newton_div, ConvertingDivision, BackendOptimizedDivision
 using BFloat16s: BFloat16
 
 # WENO reconstruction of order `M` entails reconstructions of order `N`
@@ -406,6 +406,74 @@ for buffer in advection_buffers[2:end]
         @inline        beta_loop(scheme::WENO{$buffer, FT}, δ)         where FT = @inbounds $(metaprogrammed_beta_loop(buffer))
         @inline zweno_alpha_loop(scheme::WENO{$buffer, FT, WCT}, β, τ) where {FT, WCT} = @inbounds $(metaprogrammed_zweno_alpha_loop(buffer))
     end
+end
+
+"""
+WENO weight-computation configuration using exponent-normalized common-denominator
+batch inversion (one reciprocal per WENO5 reconstruction).
+"""
+struct BatchedReciprocalDivision end
+
+@inline Utils.newton_div(::Type{BatchedReciprocalDivision}, a, b) = newton_div(BackendOptimizedDivision, a, b)
+
+@inline function weno_exponent_scale(maximum_denominator::Float32)
+    exponent_bits = min(reinterpret(UInt32, maximum_denominator) & UInt32(0x7f800000), UInt32(0x7e800000))
+    return reinterpret(Float32, UInt32(0x7f000000) - exponent_bits)
+end
+
+@inline function weno_exponent_scale(maximum_denominator::Float64)
+    exponent_bits = min(reinterpret(UInt64, maximum_denominator) & UInt64(0x7ff0000000000000), UInt64(0x7fd0000000000000))
+    return reinterpret(Float64, UInt64(0x7fe0000000000000) - exponent_bits)
+end
+
+@inline weno_ratio_floor(::Type{Float32}) = reinterpret(Float32, UInt32(0x23800000))
+@inline weno_ratio_floor(::Type{Float64}) = reinterpret(Float64, UInt64(0x39b0000000000000))
+
+@inline function split_mantissa_inverse_exponent(x::Float32)
+    bits = reinterpret(UInt32, x)
+    sign_bits = bits & UInt32(0x80000000)
+    exponent_bits = bits & UInt32(0x7f800000)
+    is_maximum_exponent = exponent_bits == UInt32(0x7f000000)
+    mantissa_exponent = ifelse(is_maximum_exponent, UInt32(0x40000000), UInt32(0x3f800000))
+    mantissa = reinterpret(Float32, (bits & UInt32(0x007fffff)) | mantissa_exponent)
+    inverse_exponent_bits = ifelse(is_maximum_exponent, UInt32(0x00800000), UInt32(0x7f000000) - exponent_bits)
+    inverse_exponent = reinterpret(Float32, sign_bits | inverse_exponent_bits)
+    return mantissa, inverse_exponent
+end
+
+@inline function split_mantissa_inverse_exponent(x::Float64)
+    bits = reinterpret(UInt64, x)
+    sign_bits = bits & UInt64(0x8000000000000000)
+    exponent_bits = bits & UInt64(0x7ff0000000000000)
+    is_maximum_exponent = exponent_bits == UInt64(0x7fe0000000000000)
+    mantissa_exponent = ifelse(is_maximum_exponent, UInt64(0x4000000000000000), UInt64(0x3ff0000000000000))
+    mantissa = reinterpret(Float64, (bits & UInt64(0x000fffffffffffff)) | mantissa_exponent)
+    inverse_exponent_bits = ifelse(is_maximum_exponent, UInt64(0x0010000000000000), UInt64(0x7fe0000000000000) - exponent_bits)
+    inverse_exponent = reinterpret(Float64, sign_bits | inverse_exponent_bits)
+    return mantissa, inverse_exponent
+end
+
+@inline function zweno_batched_ratios(scheme::WENO{3, FT, BatchedReciprocalDivision}, β, τ) where {FT <: Union{Float32, Float64}}
+    ϵ★ = zweno_regularization(scheme, τ)
+    d₁ = @inbounds(β[1]) + ϵ★
+    d₂ = @inbounds(β[2]) + ϵ★
+    d₃ = @inbounds(β[3]) + ϵ★
+    scale = weno_exponent_scale(max(d₁, max(d₂, d₃)))
+    floor = weno_ratio_floor(FT)
+    s₁ = max(d₁ * scale, floor)
+    s₂ = max(d₂ * scale, floor)
+    s₃ = max(d₃ * scale, floor)
+    t = τ * scale
+    u₁ = s₁ * s₁
+    u₂ = s₂ * s₂
+    u₃ = s₃ * s₃
+    t² = t * t
+    return ((u₁ + t²) * (u₂ * u₃), (u₂ + t²) * (u₁ * u₃), (u₃ + t²) * (u₁ * u₂))
+end
+
+@inline function zweno_alpha_loop(scheme::WENO{3, FT, BatchedReciprocalDivision}, β, τ) where {FT <: Union{Float32, Float64}}
+    r₁, r₂, r₃ = zweno_batched_ratios(scheme, β, τ)
+    return (C★(scheme, Val(0)) * r₁, C★(scheme, Val(1)) * r₂, C★(scheme, Val(2)) * r₃)
 end
 
 # Global smoothness indicator τ₂ᵣ₋₁ from "Accuracy of the weighted essentially non-oscillatory conservative finite difference schemes", Don & Borges, 2013
