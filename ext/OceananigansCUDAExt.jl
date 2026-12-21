@@ -1393,4 +1393,7 @@ function AD.launch_horizontal_weno_flux_divergence!(arch::CUDAGPU, grid, scheme:
     return nothing
 end
 
+UT.supports_warp_compaction(::CUDAGPU) = true
+CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
+
 end # module OceananigansCUDAExt

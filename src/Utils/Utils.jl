@@ -20,10 +20,11 @@ export f32_safe_cbrt
 export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
+export supports_warp_compaction, warp_ballot, atomic_increment!
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
-using KernelAbstractions: KernelAbstractions
+using KernelAbstractions: KernelAbstractions, @atomic
 using Oceananigans: Oceananigans
 using Oceananigans.Architectures: Architectures
 
@@ -118,5 +119,6 @@ include("static_strides_offset_array.jl")
 include("interpolation.jl")
 include("tabulated_function.jl")
 include("getvalue.jl")
+include("warp_compaction.jl")
 
 end # module
