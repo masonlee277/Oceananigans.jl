@@ -209,4 +209,7 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
+UT.supports_warp_compaction(::CUDAGPU) = true
+CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
+
 end # module OceananigansCUDAExt

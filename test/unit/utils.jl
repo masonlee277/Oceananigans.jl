@@ -1,6 +1,18 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays
+using Oceananigans.Utils: TabulatedFunction, foreach_name, SumOfArrays,
+                          supports_warp_compaction, warp_ballot, atomic_increment!
+
+@kernel function _test_warp_compact_kernel!(masks, count)
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, NTuple)[1]
+    predicate = j == 1 ? isodd(lane) : (j == 2 ? (lane > 16) : false)
+    mask = warp_ballot(predicate)
+    if lane == 1 && mask != UInt32(0)
+        slot = atomic_increment!(count)
+        @inbounds masks[slot] = (UInt32(j), mask)
+    end
+end
 
 record_name!(visited, ::Val{n}, ::Val{name}) where {n, name} = push!(visited, (n, name))
 
@@ -502,6 +514,30 @@ foreach_name_allocations(counts, weights, names) =
             f5 = TabulatedFunction((a, b, c, d, e) -> a + b + c + d + e; range=((0,1), (0,1), (0,1), (0,1), (0,1)))
             @test f5 isa TabulatedFunction5D
             =#
+        end
+    end
+
+    @testset "Warp compaction primitives" begin
+        @test !supports_warp_compaction(CPU())
+        @test warp_ballot(true) === UInt32(1)
+        @test warp_ballot(false) === UInt32(0)
+
+        counter = Int32[0]
+        @test atomic_increment!(counter) === Int32(1)
+        @test counter[1] === Int32(1)
+
+        for arch in archs
+            if supports_warp_compaction(arch)
+                masks = on_architecture(arch, Vector{Tuple{UInt32, UInt32}}(undef, 3))
+                gpu_count = on_architecture(arch, zeros(Int32, 1))
+                kernel! = _test_warp_compact_kernel!(device(arch), (32, 3))
+                kernel!(masks, gpu_count; ndrange = (32, 3))
+                Oceananigans.Utils.sync_device!(arch)
+
+                @test Array(gpu_count)[1] === Int32(2)
+                collected = sort(Array(masks)[1:2]; by = first)
+                @test collected == [(UInt32(1), UInt32(0x55555555)), (UInt32(2), UInt32(0xffff0000))]
+            end
         end
     end
 end
