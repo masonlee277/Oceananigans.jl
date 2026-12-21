@@ -1,8 +1,22 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
+using Adapt: Adapt, adapt
 using LinearAlgebra
 using Oceananigans.Architectures: array_type
 using Oceananigans.Grids: XDirection, YDirection, ZDirection
+using Oceananigans.Solvers: Solvers
+
+struct LinearCombinationRHS{U, G, T}
+    u⁰ :: U
+    G :: G
+    Δt :: T
+end
+
+Adapt.adapt_structure(to, rhs::LinearCombinationRHS) = LinearCombinationRHS(adapt(to, rhs.u⁰), adapt(to, rhs.G), adapt(to, rhs.Δt))
+
+@inline function Solvers.get_coefficient(i, j, k, grid, rhs::LinearCombinationRHS, p, tridiagonal_direction, args...)
+    return @inbounds rhs.u⁰[i, j, k] + rhs.Δt * rhs.G[i, j, k]
+end
 
 function can_solve_single_tridiagonal_system(arch, N; tridiagonal_direction=ZDirection())
     ArrayType = array_type(arch)
@@ -228,6 +242,51 @@ function multi_rhs_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; t
     return all(n -> Array(solutions[n]) == references[n] && Array(in_place[n]) == references[n], 1:num_rhs)
 end
 
+function multi_rhs_lazy_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; tridiagonal_direction = ZDirection(), factorized = false)
+    ArrayType = array_type(arch)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+
+    a = ArrayType(rand(FT, Nx, Ny, Nz))
+    b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
+    c = ArrayType(rand(FT, Nx, Ny, Nz))
+
+    solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c,
+                                      tridiagonal_direction, factorized)
+    factorized && compute_factorization!(solver)
+
+    Δt = FT(0.25)
+    u0s = ntuple(_ -> ArrayType(rand(FT, Nx, Ny, Nz)), num_rhs)
+    Gs  = ntuple(_ -> ArrayType(rand(FT, Nx, Ny, Nz)), num_rhs)
+    materialized = ntuple(n -> u0s[n] .+ Δt .* Gs[n], num_rhs)
+    lazy = ntuple(n -> LinearCombinationRHS(u0s[n], Gs[n], Δt), num_rhs)
+
+    references = map(materialized) do f
+        ϕ = zeros(arch, FT, Nx, Ny, Nz)
+        solve!(ϕ, solver, f)
+        Array(ϕ)
+    end
+
+    # Out-of-place lazy tuple solve
+    solutions = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
+    solve!(solutions, solver, lazy)
+
+    # In-place aliased lazy tuple solve (ϕ[n] === rhs[n].u⁰)
+    aliased = map(copy, u0s)
+    aliased_lazy = ntuple(n -> LinearCombinationRHS(aliased[n], Gs[n], Δt), num_rhs)
+    solve!(aliased, solver, aliased_lazy)
+
+    # Mixed tuple combining a materialized array with lazy RHS objects
+    mixed_ok = true
+    if num_rhs >= 2
+        mixed = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
+        mixed_rhs = (materialized[1], Base.tail(lazy)...)
+        solve!(mixed, solver, mixed_rhs)
+        mixed_ok = all(n -> Array(mixed[n]) == references[n], 1:num_rhs)
+    end
+
+    return mixed_ok && all(n -> Array(solutions[n]) == references[n] && Array(aliased[n]) == references[n], 1:num_rhs)
+end
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -257,6 +316,7 @@ end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection()), factorized in (false, true), num_rhs in (1, 4)
             @test multi_rhs_tuple_solve_reproduces_solve(arch, FT, 5, 6, 7, num_rhs; tridiagonal_direction, factorized)
+            @test multi_rhs_lazy_tuple_solve_reproduces_solve(arch, FT, 5, 6, 7, num_rhs; tridiagonal_direction, factorized)
         end
 
         let grid = RectilinearGrid(arch, size=(2, 2, 3), extent=(1, 1, 1)),
