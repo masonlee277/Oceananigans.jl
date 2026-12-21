@@ -23,11 +23,11 @@ using Adapt: Adapt
 using MuladdMacro: @muladd
 
 using Oceananigans: Oceananigans, fully_supported_float_types
-using Oceananigans.Architectures: Architectures, architecture, on_architecture, CPU
+using Oceananigans.Architectures: Architectures, architecture, child_architecture, on_architecture, CPU, GPU
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, Center, Face, Flat, Periodic, with_halo, horizontally_extended_interior_kernel_parameters,
                           required_halo_size_x, required_halo_size_y, required_halo_size_z,
                           XFlatGrid, YFlatGrid, ZFlatGrid
-using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid, AGFBIBG, LaterallyVaryingΔzGrid, bottom_cell
+using Oceananigans.ImmersedBoundaries: ActiveInteriorIBG, ImmersedBoundaryGrid, AGFBIBG, LaterallyVaryingΔzGrid, bottom_cell
 using Oceananigans.Operators: ∂t_σ, Ax_qᶠᶜᶜ, Axᶠᶜᶜ, Ay_qᶜᶠᶜ, Ayᶜᶠᶜ, Az_qᶜᶜᶠ,
                               Azᶜᶜᶜ, Azᶜᶜᶠ, Az⁻¹ᶜᶠᶜ, Az⁻¹ᶠᶜᶜ, V⁻¹ᶜᶜᶠ, V⁻¹ᶜᶠᶜ, V⁻¹ᶠᶜᶜ,
                               Δx_qᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy_qᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ,
@@ -83,6 +83,7 @@ include("momentum_advection_operators.jl")
 include("curvature_metric_terms.jl")
 include("tracer_advection_operators.jl")
 include("bounds_preserving_tracer_advection_operators.jl")
+include("batched_tracer_advection.jl")
 include("cell_advection_timescale.jl")
 include("adapt_advection_order.jl")
 include("materialize_advection.jl")
