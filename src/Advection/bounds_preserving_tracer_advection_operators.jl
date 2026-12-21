@@ -66,6 +66,26 @@ const BoundsPreservingWENO5 = WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation}
     return c⁻, c⁺
 end
 
+@inline function paired_weno_reconstructions(scheme::WENO{3, FT, BatchedReciprocalDivision}, ψₛ) where {FT <: Union{Float32, Float64}}
+    δ = ntuple(@inline(m -> @inbounds ψₛ[m + 1] - ψₛ[m]), Val(4))
+    β = beta_loop(scheme, δ)
+    τ = global_smoothness_indicator(Val(3), β)
+    r₁, r₂, r₃ = zweno_batched_ratios(scheme, β, τ)
+
+    α⁺ = (C★(scheme, Val(0)) * r₁, C★(scheme, Val(1)) * r₂, C★(scheme, Val(2)) * r₃)
+    α⁻ = (C★(scheme, Val(0)) * r₃, C★(scheme, Val(1)) * r₂, C★(scheme, Val(2)) * r₁)
+    m⁺, e⁺ = split_mantissa_inverse_exponent(sum(α⁺))
+    m⁻, e⁻ = split_mantissa_inverse_exponent(sum(α⁻))
+    inverse_product = newton_div(BatchedReciprocalDivision, one(FT), m⁺ * m⁻)
+    ω⁺ = α⁺ .* ((m⁻ * inverse_product) * e⁺)
+    ω⁻ = α⁻ .* ((m⁺ * inverse_product) * e⁻)
+
+    c⁺ = weno_reconstruction(scheme, @inbounds(ψₛ[3]), δ, ω⁺)
+    δᴿ = ntuple(@inline(m -> -@inbounds(δ[5 - m])), Val(4))
+    c⁻ = weno_reconstruction(scheme, @inbounds(ψₛ[3]), δᴿ, ω⁻)
+    return c⁻, c⁺
+end
+
 @inline function centered_stencil_has_data(i, j, k, grid::AbstractUnderlyingGrid, ::WENO{N}, dir) where N
     return has_data(i, j, k, grid, dir, (Center(), Center(), Center()), -(N - 1)) &
            has_data(i, j, k, grid, dir, (Center(), Center(), Center()), N - 1)
@@ -281,6 +301,167 @@ end
     dz₁, dz₂ = paired_flux_divergence_z(i, j, k, grid, scheme_1, scheme_2, ρ, U.w, c₁, c₂)
     V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
     return V⁻¹ * (dxy₁ + dz₁), V⁻¹ * (dxy₂ + dz₂)
+end
+
+#####
+##### Opt-in FaceBatchRCP6 (K = 2 paired Float32 WENO5 v2f32 Montgomery batch reciprocal)
+#####
+
+const Vec2Float32 = NTuple{2, VecElement{Float32}}
+
+@inline v2f32(a::Float32, b::Float32) = (VecElement(a), VecElement(b))
+
+@inline v2f32_mul(a::Vec2Float32, b::Vec2Float32) = Base.llvmcall("%r = fmul <2 x float> %0, %1\nret <2 x float> %r", Vec2Float32, Tuple{Vec2Float32, Vec2Float32}, a, b)
+
+@inline function split_mantissa_inverse_exponent_v2f32(x::Vec2Float32)
+    mantissa = Base.llvmcall(
+        """
+        %xb = bitcast <2 x float> %0 to <2 x i32>
+        %eb = and <2 x i32> %xb, <i32 2139095040, i32 2139095040>
+        %e254 = icmp eq <2 x i32> %eb, <i32 2130706432, i32 2130706432>
+        %mexp = select <2 x i1> %e254, <2 x i32> <i32 1073741824, i32 1073741824>, <2 x i32> <i32 1065353216, i32 1065353216>
+        %mb = and <2 x i32> %xb, <i32 8388607, i32 8388607>
+        %mo = or <2 x i32> %mb, %mexp
+        %mf = bitcast <2 x i32> %mo to <2 x float>
+        ret <2 x float> %mf
+        """, Vec2Float32, Tuple{Vec2Float32}, x)
+    inverse_exponent = Base.llvmcall(
+        """
+        %xb = bitcast <2 x float> %0 to <2 x i32>
+        %sb = and <2 x i32> %xb, <i32 -2147483648, i32 -2147483648>
+        %eb = and <2 x i32> %xb, <i32 2139095040, i32 2139095040>
+        %e254 = icmp eq <2 x i32> %eb, <i32 2130706432, i32 2130706432>
+        %raw = sub <2 x i32> <i32 2130706432, i32 2130706432>, %eb
+        %iexp = select <2 x i1> %e254, <2 x i32> <i32 8388608, i32 8388608>, <2 x i32> %raw
+        %sie = or <2 x i32> %sb, %iexp
+        %ief = bitcast <2 x i32> %sie to <2 x float>
+        ret <2 x float> %ief
+        """, Vec2Float32, Tuple{Vec2Float32}, x)
+    return mantissa, inverse_exponent
+end
+
+@inline function batch_rcp6_v2f32(::Type{WCT}, x₁::Vec2Float32, x₂::Vec2Float32, x₃::Vec2Float32) where WCT
+    m₁, e₁ = split_mantissa_inverse_exponent_v2f32(x₁)
+    m₂, e₂ = split_mantissa_inverse_exponent_v2f32(x₂)
+    m₃, e₃ = split_mantissa_inverse_exponent_v2f32(x₃)
+    m₁₂ = v2f32_mul(m₁, m₂)
+    m₁₂₃ = v2f32_mul(m₁₂, m₃)
+    a = @inbounds m₁₂₃[1].value
+    b = @inbounds m₁₂₃[2].value
+    inverse_product = newton_div(WCT, one(Float32), a * b)
+    inverse_triple = v2f32(b * inverse_product, a * inverse_product)
+    r₃ = v2f32_mul(v2f32_mul(m₁₂, inverse_triple), e₃)
+    inverse_pair = v2f32_mul(inverse_triple, m₃)
+    r₂ = v2f32_mul(v2f32_mul(m₁, inverse_pair), e₂)
+    r₁ = v2f32_mul(v2f32_mul(inverse_pair, m₂), e₁)
+    return r₁, r₂, r₃
+end
+
+@inline function batch_rcp2_v2f32(::Type{WCT}, s::Vec2Float32) where WCT
+    m, e = split_mantissa_inverse_exponent_v2f32(s)
+    a = @inbounds m[1].value
+    b = @inbounds m[2].value
+    inverse_product = newton_div(WCT, one(Float32), a * b)
+    return v2f32_mul(v2f32(b * inverse_product, a * inverse_product), e)
+end
+
+@inline function weno5_reconstruct_stencil_pair_rcp6(ψ₁, ψ₂, grid, scheme₁::WENO{3, Float32, WCT}, scheme₂::WENO{3, Float32}, bias) where WCT
+    ψᵤ₁ = ifelse(bias == LeftBias, ψ₁, reverse(ψ₁))
+    ψᵤ₂ = ifelse(bias == LeftBias, ψ₂, reverse(ψ₂))
+    δ₁ = weno_differences(scheme₁, ψᵤ₁)
+    δ₂ = weno_differences(scheme₂, ψᵤ₂)
+    β₁ = beta_loop(scheme₁, δ₁)
+    β₂ = beta_loop(scheme₂, δ₂)
+    τ₁ = global_smoothness_indicator(Val(3), β₁)
+    τ₂ = global_smoothness_indicator(Val(3), β₂)
+    ϵ₁ = zweno_regularization(scheme₁, τ₁)
+    ϵ₂ = zweno_regularization(scheme₂, τ₂)
+
+    i₁, i₂, i₃ = batch_rcp6_v2f32(WCT,
+                                  v2f32(@inbounds(β₁[1]) + ϵ₁, @inbounds(β₂[1]) + ϵ₂),
+                                  v2f32(@inbounds(β₁[2]) + ϵ₁, @inbounds(β₂[2]) + ϵ₂),
+                                  v2f32(@inbounds(β₁[3]) + ϵ₁, @inbounds(β₂[3]) + ϵ₂))
+
+    α₁ = (C★(scheme₁, Val(0)) * zweno_ratio_term(τ₁ * @inbounds(i₁[1].value)),
+          C★(scheme₁, Val(1)) * zweno_ratio_term(τ₁ * @inbounds(i₂[1].value)),
+          C★(scheme₁, Val(2)) * zweno_ratio_term(τ₁ * @inbounds(i₃[1].value)))
+    α₂ = (C★(scheme₂, Val(0)) * zweno_ratio_term(τ₂ * @inbounds(i₁[2].value)),
+          C★(scheme₂, Val(1)) * zweno_ratio_term(τ₂ * @inbounds(i₂[2].value)),
+          C★(scheme₂, Val(2)) * zweno_ratio_term(τ₂ * @inbounds(i₃[2].value)))
+
+    inverse_sums = batch_rcp2_v2f32(WCT, v2f32(sum(α₁), sum(α₂)))
+    ω₁ = α₁ .* @inbounds(inverse_sums[1].value)
+    ω₂ = α₂ .* @inbounds(inverse_sums[2].value)
+    return weno_reconstruction(scheme₁, weno_anchor(scheme₁, ψᵤ₁), δ₁, ω₁),
+           weno_reconstruction(scheme₂, weno_anchor(scheme₂, ψᵤ₂), δ₂, ω₂)
+end
+
+@inline rescale_face_tracer(::WENO{3}, cᴿ, i, j, k, grid, dir, ṽ, c) = cᴿ
+
+@inline function rescale_face_tracer(scheme::BoundsPreservingWENO5, cᴿ, i, j, k, grid, dir, ṽ, c)
+    i⁻, j⁻, k⁻ = shifted_indices(i, j, k, dir, -1)
+    iu = ifelse(ṽ > 0, i⁻, i)
+    ju = ifelse(ṽ > 0, j⁻, j)
+    ku = ifelse(ṽ > 0, k⁻, k)
+    return rescaled_reconstruction(cᴿ, iu, ju, ku, grid, scheme.bounds.limiter, c)
+end
+
+@inline function paired_upwind_reconstructed_tracer_rcp6(i, j, k, grid, scheme₁::WENO{3, Float32}, scheme₂::WENO{3, Float32}, dir, ṽ, c₁, c₂)
+    ℓ = (Center(), Center(), Center())
+    ψ₁ = stencil_values(i, j, k, grid, scheme₁, dir, ℓ, c₁)
+    ψ₂ = stencil_values(i, j, k, grid, scheme₂, dir, ℓ, c₂)
+    c₁ᴿ, c₂ᴿ = weno5_reconstruct_stencil_pair_rcp6(ψ₁, ψ₂, grid, scheme₁, scheme₂, bias(ṽ))
+    return rescale_face_tracer(scheme₁, c₁ᴿ, i, j, k, grid, dir, ṽ, c₁),
+           rescale_face_tracer(scheme₂, c₂ᴿ, i, j, k, grid, dir, ṽ, c₂)
+end
+
+@inline paired_flux_divergence_x_rcp6(i, j, k, grid::XFG, scheme₁, scheme₂, ρ, u, c₁, c₂) = (zero(grid), zero(grid))
+@inline paired_flux_divergence_y_rcp6(i, j, k, grid::YFG, scheme₁, scheme₂, ρ, v, c₁, c₂) = (zero(grid), zero(grid))
+@inline paired_flux_divergence_z_rcp6(i, j, k, grid::ZFG, scheme₁, scheme₂, ρ, w, offset, c₁, c₂) = (zero(grid), zero(grid))
+
+@inline function paired_flux_divergence_x_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, u, c₁, c₂)
+    u⁺ = @inbounds u[i + 1, j, k]
+    u⁻ = @inbounds u[i,     j, k]
+    M⁺ = ℑxᶠᵃᵃ(i + 1, j, k, grid, ρ) * Axᶠᶜᶜ(i + 1, j, k, grid) * u⁺
+    M⁻ = ℑxᶠᵃᵃ(i,     j, k, grid, ρ) * Axᶠᶜᶜ(i,     j, k, grid) * u⁻
+    c₁⁺, c₂⁺ = paired_upwind_reconstructed_tracer_rcp6(i + 1, j, k, grid, scheme₁, scheme₂, Val(1), u⁺, c₁, c₂)
+    c₁⁻, c₂⁻ = paired_upwind_reconstructed_tracer_rcp6(i,     j, k, grid, scheme₁, scheme₂, Val(1), u⁻, c₁, c₂)
+    return M⁺ * c₁⁺ - M⁻ * c₁⁻, M⁺ * c₂⁺ - M⁻ * c₂⁻
+end
+
+@inline function paired_flux_divergence_y_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, v, c₁, c₂)
+    v⁺ = @inbounds v[i, j + 1, k]
+    v⁻ = @inbounds v[i, j,     k]
+    M⁺ = ℑyᵃᶠᵃ(i, j + 1, k, grid, ρ) * Ayᶜᶠᶜ(i, j + 1, k, grid) * v⁺
+    M⁻ = ℑyᵃᶠᵃ(i, j,     k, grid, ρ) * Ayᶜᶠᶜ(i, j,     k, grid) * v⁻
+    c₁⁺, c₂⁺ = paired_upwind_reconstructed_tracer_rcp6(i, j + 1, k, grid, scheme₁, scheme₂, Val(2), v⁺, c₁, c₂)
+    c₁⁻, c₂⁻ = paired_upwind_reconstructed_tracer_rcp6(i, j,     k, grid, scheme₁, scheme₂, Val(2), v⁻, c₁, c₂)
+    return M⁺ * c₁⁺ - M⁻ * c₁⁻, M⁺ * c₂⁺ - M⁻ * c₂⁻
+end
+
+@inline function paired_flux_divergence_z_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, w, offset, c₁, c₂)
+    td = TimeSteppers.time_discretization(scheme₁)
+    wᵀ⁺ = add_vertical_offset(@inbounds(w[i, j, k + 1]), offset, i, j, k + 1)
+    wᵀ⁻ = add_vertical_offset(@inbounds(w[i, j, k]),     offset, i, j, k)
+    w̃⁺ = explicit_velocity_scale_scalar(wᵀ⁺, Δz⁻¹ᶜᶜᶠ(i, j, k + 1, grid), td) * wᵀ⁺
+    w̃⁻ = explicit_velocity_scale_scalar(wᵀ⁻, Δz⁻¹ᶜᶜᶠ(i, j, k,     grid), td) * wᵀ⁻
+    M⁺ = ℑzᵃᵃᶠ(i, j, k + 1, grid, ρ) * Azᶜᶜᶠ(i, j, k + 1, grid) * w̃⁺
+    M⁻ = ℑzᵃᵃᶠ(i, j, k,     grid, ρ) * Azᶜᶜᶠ(i, j, k,     grid) * w̃⁻
+    c₁⁺, c₂⁺ = paired_upwind_reconstructed_tracer_rcp6(i, j, k + 1, grid, scheme₁, scheme₂, Val(3), w̃⁺, c₁, c₂)
+    c₁⁻, c₂⁻ = paired_upwind_reconstructed_tracer_rcp6(i, j, k,     grid, scheme₁, scheme₂, Val(3), w̃⁻, c₁, c₂)
+    F₁⁺ = mask_vertical_tracer_flux(i, j, k + 1, grid, M⁺ * c₁⁺)
+    F₁⁻ = mask_vertical_tracer_flux(i, j, k,     grid, M⁻ * c₁⁻)
+    F₂⁺ = mask_vertical_tracer_flux(i, j, k + 1, grid, M⁺ * c₂⁺)
+    F₂⁻ = mask_vertical_tracer_flux(i, j, k,     grid, M⁻ * c₂⁻)
+    return F₁⁺ - F₁⁻, F₂⁺ - F₂⁻
+end
+
+@inline function paired_tracer_flux_divergence_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, U, c₁, c₂, offset = nothing)
+    dx₁, dx₂ = paired_flux_divergence_x_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, U.u, c₁, c₂)
+    dy₁, dy₂ = paired_flux_divergence_y_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, U.v, c₁, c₂)
+    dz₁, dz₂ = paired_flux_divergence_z_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, U.w, offset, c₁, c₂)
+    V⁻¹ = V⁻¹ᶜᶜᶜ(i, j, k, grid)
+    return V⁻¹ * (dx₁ + dy₁ + dz₁), V⁻¹ * (dx₂ + dy₂ + dz₂)
 end
 
 advection_workgroup(arch) = _advection_workgroup(Architectures.child_architecture(arch))

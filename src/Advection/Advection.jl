@@ -11,7 +11,7 @@ export
     advective_tracer_flux_y,
     advective_tracer_flux_z,
 
-    Centered, UpwindBiased, WENO, MinmodExtrapolation, ContinuedExtrapolation, BottomExtrapolation,
+    Centered, UpwindBiased, WENO, BatchedReciprocalDivision, MinmodExtrapolation, ContinuedExtrapolation, BottomExtrapolation,
     VectorInvariant, WENOVectorInvariant,
     FluxFormAdvection,
     AdaptiveImplicitVerticalAdvection,

@@ -149,6 +149,8 @@ Architectures.on_architecture(to, scheme::WENO{N, FT, WCT}) where {N, FT, WCT} =
                      on_architecture(to, scheme.advecting_velocity_scheme),
                      on_architecture(to, scheme.time_discretization))
 
+use_batched_reciprocal_weno() = get(ENV, "OCEANANIGANS_WENO5_BATCH_RCP", "0") == "1"
+
 # Select the default WENO weight computation
 # Specific backends may override
-default_weno_weight_computation(arch) = Oceananigans.Utils.BackendOptimizedDivision
+default_weno_weight_computation(arch) = use_batched_reciprocal_weno() ? BatchedReciprocalDivision : Oceananigans.Utils.BackendOptimizedDivision

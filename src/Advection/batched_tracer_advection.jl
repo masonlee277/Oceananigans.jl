@@ -26,6 +26,12 @@ end
 @inline all_weno5(schemes::Tuple{WENO{3}, Vararg}) = all_weno5(Base.tail(schemes))
 @inline all_weno5(::Tuple) = false
 
+@inline all_float32_weno5(::Tuple{}) = true
+@inline all_float32_weno5(schemes::Tuple{WENO{3, Float32}, Vararg}) = all_float32_weno5(Base.tail(schemes))
+@inline all_float32_weno5(::Tuple) = false
+
+use_face_batch_rcp6() = get(ENV, "OCEANANIGANS_WENO5_FACE_RCP6", "0") == "1"
+
 # On large Float32 GPU horizontal planes (≥ 256×256 columns, ≥ 512 `(32, 4)` threadblocks),
 # 1-pass `:xy` z-streaming keeps each scalar's 6-point z-stencil in registers with 0 B spills
 # and avoids L2 thrashing. Small planes, Float64 (where K=4 z-streaming spills), CPU, Flat
@@ -339,6 +345,25 @@ end
                                        x_metrics, y_metrics, z_metrics, offset, sign, accumulate)
 end
 
+@kernel function _paired_rcp6_flux_divergence!(Gs::NTuple{2, Any}, grid, schemes::NTuple{2, Any},
+                                               ρ, u, v, w, offset, fields::NTuple{2, Any},
+                                               sign::Val, accumulate::Val)
+    i, j, k = @index(Global, NTuple)
+    scheme₁, scheme₂ = schemes
+    c₁, c₂ = fields
+    G₁, G₂ = Gs
+    d₁, d₂ = paired_tracer_flux_divergence_rcp6(i, j, k, grid, scheme₁, scheme₂, ρ, (; u, v, w), c₁, c₂, offset)
+    store_flux_divergence!(G₁, i, j, k, d₁, sign, accumulate)
+    store_flux_divergence!(G₂, i, j, k, d₂, sign, accumulate)
+end
+
+function launch_zstream_batched_weno5!(arch, Gs, grid, schemes, ρ, u, v, w, offset, fields,
+                                       sign::Val, accumulate::Val; workgroup = advection_workgroup(arch))
+    launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
+            Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate; workgroup)
+    return nothing
+end
+
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
                                                sign::Val, accumulate::Val) where K
@@ -349,9 +374,18 @@ end
     zstream = use_zstream_advection(grid, schemes) && (shared ? K <= 4 : K <= 3)
 
     if shared
-        if zstream
-            launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
+        if use_face_batch_rcp6() && eltype(grid) === Float32 && all_float32_weno5(schemes) && (K == 2 || K == 4)
+            if K == 2
+                launch!(arch, grid, :xyz, _paired_rcp6_flux_divergence!,
+                        Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
+            else
+                launch!(arch, grid, :xyz, _paired_rcp6_flux_divergence!,
+                        (Gs[1], Gs[2]), grid, (schemes[1], schemes[2]), density, U.u, U.v, U.w, offset, (fields[1], fields[2]), sign, accumulate; workgroup)
+                launch!(arch, grid, :xyz, _paired_rcp6_flux_divergence!,
+                        (Gs[3], Gs[4]), grid, (schemes[3], schemes[4]), density, U.u, U.v, U.w, offset, (fields[3], fields[4]), sign, accumulate; workgroup)
+            end
+        elseif zstream
+            launch_zstream_batched_weno5!(arch, Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
@@ -359,8 +393,7 @@ end
     else
         offsets = offset isa Tuple ? offset : ntuple(_ -> offset, Val(K))
         if zstream
-            launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
+            launch_zstream_batched_weno5!(arch, Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)

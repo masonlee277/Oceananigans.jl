@@ -1921,4 +1921,6 @@ end
 UT.supports_warp_compaction(::CUDAGPU) = true
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
+include("weno5_tma.jl")
+
 end # module OceananigansCUDAExt
