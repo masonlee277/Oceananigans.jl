@@ -24,6 +24,10 @@ function fill_halo_regions!(c::AbstractOffsetArray, boundary_conditions, indices
 end
 
 "Fill only the bottom and top halo regions of a field's data."
+fill_bottom_and_top_halo!(::Ref, args...; kwargs...) = nothing
+fill_bottom_and_top_halo!(::Nothing, args...; kwargs...) = nothing
+fill_bottom_and_top_halo!(c::AbstractOffsetArray, ::Nothing, args...; kwargs...) = nothing
+
 function fill_bottom_and_top_halo!(c::AbstractOffsetArray, boundary_conditions, indices, loc, grid, args...; kwargs...)
     kernels!, bcs = get_boundary_kernels(boundary_conditions, c, grid, loc, indices)
     fill_halo_event!(c, kernels!.bottom_and_top, bcs.bottom_and_top, loc, grid, args...; kwargs...)

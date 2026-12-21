@@ -1,5 +1,6 @@
-using Oceananigans.Architectures: CPU, GPU, architecture, convert_to_device
-using Oceananigans.BoundaryConditions: FieldBoundaryConditions, NoKernelFBC, regularize_field_boundary_conditions,
+using Oceananigans.Architectures: CPU, GPU, architecture, child_architecture, convert_to_device
+using Oceananigans.BoundaryConditions: DistributedFillHalo, FieldBoundaryConditions, NoKernelFBC,
+                                       regularize_field_boundary_conditions, tupled_fill_halo_event!,
                                        tupled_fill_halo_regions!, needs_halo_fill_args
 using Oceananigans.Utils: foreach_element
 using LinearAlgebra: LinearAlgebra
@@ -81,6 +82,20 @@ The remaining fields are filled one by one.
     return nothing
 end
 
+@inline function BoundaryConditions.fill_bottom_and_top_halo!(fields::NamedTuple, args::Vararg{Any, N}; kwargs...) where N
+    return fill_bottom_and_top_halo!(values(fields), args...; kwargs...)
+end
+
+@inline BoundaryConditions.fill_bottom_and_top_halo!(::Tuple{}, args...; kwargs...) = nothing
+
+@inline function BoundaryConditions.fill_bottom_and_top_halo!(fields::Tuple, args::Vararg{Any, N}; kwargs...) where N
+    groups = halo_fill_groups(select_fields(tupled_bottom_and_top_fillable, fields), shares_bottom_and_top_halo_fill)
+    individual_fields = select_fields(!tupled_bottom_and_top_fillable, fields)
+    foreach_element(fill_bottom_and_top_halo_group!, groups, args...; kwargs...)
+    foreach_element(fill_bottom_and_top_halo!, individual_fields, args...; kwargs...)
+    return nothing
+end
+
 #####
 ##### Tupled halo filling
 #####
@@ -88,6 +103,7 @@ end
 const CenterOrFace = Union{Center, Face}
 const SerialGrid = AbstractGrid{<:Any, <:Any, <:Any, <:Any, <:Union{CPU, GPU}}
 const TupledFillField = Field{<:CenterOrFace, <:CenterOrFace, <:CenterOrFace, <:Any, <:SerialGrid, <:Tuple{Colon, Colon, Colon}, <:AbstractOffsetArray}
+const TupledBottomAndTopFillField = Field{<:CenterOrFace, <:CenterOrFace, <:CenterOrFace, <:Any, <:AbstractGrid, <:Tuple{Colon, Colon, Colon}, <:AbstractOffsetArray}
 
 # Whether the halos of `field` may be filled together with those of other fields
 @inline tupled_fillable(field) = false
@@ -95,11 +111,32 @@ const TupledFillField = Field{<:CenterOrFace, <:CenterOrFace, <:CenterOrFace, <:
 @inline tupled_fillable(bcs::FieldBoundaryConditions) = !needs_halo_fill_args(bcs)
 @inline tupled_fillable(::NoKernelFBC) = false
 
+# Exclude traced architectures (such as `ReactantState`) while admitting `CPU`, `GPU`, and `Distributed{CPU|GPU}`
+@inline tupled_bottom_and_top_child_arch(::Union{CPU, GPU}) = true
+@inline tupled_bottom_and_top_child_arch(arch) = false
+
+@inline tupled_bottom_and_top_fillable(field) = false
+@inline function tupled_bottom_and_top_fillable(field::TupledBottomAndTopFillField)
+    return tupled_bottom_and_top_child_arch(child_architecture(architecture(field.grid))) &&
+           tupled_bottom_and_top_fillable(field.boundary_conditions)
+end
+@inline function tupled_bottom_and_top_fillable(bcs::FieldBoundaryConditions)
+    return !(needs_halo_fill_args(bcs.bottom) | needs_halo_fill_args(bcs.top)) &&
+           !(bcs.kernels.bottom_and_top isa DistributedFillHalo)
+end
+@inline tupled_bottom_and_top_fillable(::NoKernelFBC) = false
+
 # Whether two fields launch the same halo-filling kernels
 @inline shares_halo_fill(a, b) = false
 
 @inline shares_halo_fill(a::Field{LX, LY, LZ, <:Any, G}, b::Field{LX, LY, LZ, <:Any, G}) where {LX, LY, LZ, G} =
     typeof(a.boundary_conditions.kernels) === typeof(b.boundary_conditions.kernels)
+
+@inline shares_bottom_and_top_halo_fill(a, b) = false
+
+@inline function shares_bottom_and_top_halo_fill(a::Field{LX, LY, LZ, <:Any, G}, b::Field{LX, LY, LZ, <:Any, G}) where {LX, LY, LZ, G}
+    return typeof(a.boundary_conditions.kernels.bottom_and_top) === typeof(b.boundary_conditions.kernels.bottom_and_top)
+end
 
 # Type-stable `filter` for tuples, whose `predicate` depends only on the types of the elements
 @inline select_fields(predicate, ::Tuple{}) = ()
@@ -110,13 +147,20 @@ const TupledFillField = Field{<:CenterOrFace, <:CenterOrFace, <:CenterOrFace, <:
     return predicate(head) ? (head, selected...) : selected
 end
 
-@inline halo_fill_groups(::Tuple{}) = ()
+@inline partition_fields(shares::S, head, ::Tuple{}) where S = ((), ())
 
-@inline function halo_fill_groups(fields::Tuple)
+@inline function partition_fields(shares::S, head, fields::Tuple) where S
+    item = first(fields)
+    same, others = partition_fields(shares, head, Base.tail(fields))
+    return shares(head, item) ? ((item, same...), others) : (same, (item, others...))
+end
+
+@inline halo_fill_groups(::Tuple{}, shares = shares_halo_fill) = ()
+
+@inline function halo_fill_groups(fields::Tuple, shares::S = shares_halo_fill) where S
     head = first(fields)
-    group = select_fields(field -> shares_halo_fill(head, field), fields)
-    others = select_fields(field -> !shares_halo_fill(head, field), fields)
-    return (group, halo_fill_groups(others)...)
+    group, others = partition_fields(shares, head, fields)
+    return (group, halo_fill_groups(others, shares)...)
 end
 
 @inline fill_halo_group!(group::Tuple{Any}, args::Vararg{Any, N}; kwargs...) where N =
@@ -135,6 +179,28 @@ function fill_halo_group!(group::Tuple, args::Vararg{Any, N}; kwargs...) where N
         device_data, device_bcs, device_grid = convert_to_device(architecture(grid), (data, bcs, grid))
         tupled_fill_halo_regions!(device_data, field.boundary_conditions.kernels, device_bcs,
                                   instantiated_location(field), device_grid; kwargs...)
+    end
+
+    return nothing
+end
+
+@inline function fill_bottom_and_top_halo_group!(group::Tuple{Any}, args::Vararg{Any, N}; kwargs...) where N
+    return fill_bottom_and_top_halo!(first(group), args...; kwargs...)
+end
+
+function fill_bottom_and_top_halo_group!(group::Tuple, args::Vararg{Any, N}; kwargs...) where N
+    field = first(group)
+    grid = field.grid
+
+    all(f -> f.grid === grid, group) || return foreach_element(fill_bottom_and_top_halo!, group, args...; kwargs...)
+
+    data = map(f -> f.data, group)
+    bcs = map(f -> f.boundary_conditions.ordered_bcs.bottom_and_top, group)
+
+    GC.@preserve group begin
+        device_data, device_bcs, device_grid = convert_to_device(architecture(grid), (data, bcs, grid))
+        tupled_fill_halo_event!(device_data, field.boundary_conditions.kernels.bottom_and_top, device_bcs,
+                                instantiated_location(field), device_grid; kwargs...)
     end
 
     return nothing

@@ -28,6 +28,8 @@ Grids.grid(::CF) = nothing
 
 BoundaryConditions.fill_halo_regions!(::ZeroField, args...; kw...) = nothing
 BoundaryConditions.fill_halo_regions!(::ConstantField, args...; kw...) = nothing
+BoundaryConditions.fill_bottom_and_top_halo!(::ZeroField, args...; kw...) = nothing
+BoundaryConditions.fill_bottom_and_top_halo!(::ConstantField, args...; kw...) = nothing
 
 Oceananigans.prognostic_state(f::Union{ZeroField, OneField, ConstantField}) = nothing
 Oceananigans.restore_prognostic_state!(restored::Union{ZeroField, OneField, ConstantField}, from) = restored

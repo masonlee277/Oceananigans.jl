@@ -1,7 +1,9 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, MixedBoundaryCondition
-using Oceananigans.Fields: tupled_fillable, halo_fill_groups, select_fields
+using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition, MixedBoundaryCondition, fill_bottom_and_top_halo!
+using Oceananigans.Fields: tupled_fillable, tupled_bottom_and_top_fillable,
+                           halo_fill_groups, shares_bottom_and_top_halo_fill, select_fields
+using Oceananigans.MultiRegion: getregion
 
 function tupled_halo_test_fields(grid)
     TX, TY, TZ = topology(grid)
@@ -118,5 +120,94 @@ halo_test_grid(arch, topology) = RectilinearGrid(arch; topology, size = (4, 5, 6
 
         fill_halo_regions!(tupled_fillable_fields)
         @test (@allocated fill_halo_regions!(tupled_fillable_fields)) == 0
+    end
+
+    @testset "Tupled bottom and top halo filling" begin
+        for arch in archs
+            grid = halo_test_grid(arch, (Periodic, Periodic, Bounded))
+            individual = tupled_halo_test_fields(grid)
+            tupled = tupled_halo_test_fields(grid)
+            clock = Clock(grid)
+            clock.time = 2
+            set_random_interiors!(individual, 3)
+            set_random_interiors!(tupled, 3)
+
+            for field in individual
+                fill_bottom_and_top_halo!(field, clock, individual)
+            end
+            fill_bottom_and_top_halo!(tupled, clock, tupled)
+
+            for name in keys(individual)
+                @test Array(parent(individual[name])) == Array(parent(tupled[name]))
+            end
+
+            # Periodic Z topology and heterogeneous tuples containing non-Field no-op entries
+            periodic_grid = RectilinearGrid(arch; topology = (Periodic, Periodic, Periodic),
+                                            size = (8, 8, 8), halo = (3, 3, 3),
+                                            x = (0, 1), y = (0, 1), z = (0, 1))
+            periodic_ref = ntuple(_ -> CenterField(periodic_grid), 4)
+            periodic_got = ntuple(_ -> CenterField(periodic_grid), 4)
+            for n in 1:4
+                set!(periodic_ref[n], (x, y, z) -> n * (0.5 + sin(2π * x) * cos(π * z)))
+                copyto!(parent(periodic_got[n]), parent(periodic_ref[n]))
+                fill_bottom_and_top_halo!(periodic_ref[n])
+            end
+            fill_bottom_and_top_halo!(periodic_got)
+            for n in 1:4
+                @test Array(parent(periodic_got[n])) == Array(parent(periodic_ref[n]))
+            end
+
+            het = CenterField(grid)
+            copyto!(parent(het), parent(individual.c₁))
+            Nz = grid.Nz
+            het.data[1:grid.Nx, 1:grid.Ny, 0] .= -999
+            het.data[1:grid.Nx, 1:grid.Ny, Nz + 1] .= -999
+            fill_bottom_and_top_halo!((het, ZeroField(eltype(grid)), ConstantField(one(eltype(grid))), nothing, Ref(1)))
+            @test Array(parent(het)) == Array(parent(individual.c₁))
+        end
+
+        grid = halo_test_grid(CPU(), (Periodic, Bounded, Bounded))
+        fields = tupled_halo_test_fields(grid)
+        @test tupled_bottom_and_top_fillable(fields.c₁)
+        @test tupled_bottom_and_top_fillable(fields.w)
+        @test !tupled_bottom_and_top_fillable(fields.time_dependent)
+        @test !tupled_bottom_and_top_fillable(fields.reduced)
+        @test !tupled_bottom_and_top_fillable(fields.windowed)
+
+        bt_fields = @inferred select_fields(tupled_bottom_and_top_fillable, values(fields))
+        bt_groups = @inferred halo_fill_groups(bt_fields, shares_bottom_and_top_halo_fill)
+        @test length(bt_groups) > 0
+        fill_bottom_and_top_halo!(bt_fields)
+        @test (@allocated fill_bottom_and_top_halo!(bt_fields)) == 0
+
+        for (label, mr_grid, init_fn) in (
+            ("MultiRegionGrid",
+             MultiRegionGrid(RectilinearGrid(CPU(); size = (8, 4, 4), halo = (2, 2, 2),
+                                             x = (0, 1), y = (0, 1), z = (0, 1),
+                                             topology = (Periodic, Periodic, Bounded));
+                             partition = XPartition(2)),
+             (x, y, z) -> 1 + 0.5 * z),
+            ("YinYangGrid",
+             YinYangGrid(CPU(); size = (36, 12, 4), halo = (2, 2, 2), z = (0, 1)),
+             (λ, φ, z) -> 1 + 0.5 * z),
+        )
+            f_mr = CenterField(mr_grid)
+            set!(f_mr, init_fn)
+            for call_arg in (f_mr, (f_mr, ZeroField()))
+                for r in 1:length(f_mr.data)
+                    d = getregion(f_mr, r).data
+                    Nx_r, Ny_r, Nz_r = size(getregion(mr_grid, r))
+                    d[1:Nx_r, 1:Ny_r, -1:0] .= -999
+                    d[1:Nx_r, 1:Ny_r, (Nz_r + 1):(Nz_r + 2)] .= -999
+                end
+                @test fill_bottom_and_top_halo!(call_arg) === nothing
+                for r in 1:length(f_mr.data)
+                    d = getregion(f_mr, r).data
+                    Nx_r, Ny_r, Nz_r = size(getregion(mr_grid, r))
+                    @test d[1:Nx_r, 1:Ny_r, 0] == d[1:Nx_r, 1:Ny_r, 1]
+                    @test d[1:Nx_r, 1:Ny_r, Nz_r + 1] == d[1:Nx_r, 1:Ny_r, Nz_r]
+                end
+            end
+        end
     end
 end

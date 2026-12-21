@@ -4,6 +4,7 @@ using Oceananigans.BoundaryConditions:
     BoundaryCondition,
     ContinuousBoundaryFunction,
     DiscreteBoundaryFunction,
+    fill_bottom_and_top_halo!,
     fill_halo_event!,
     needs_implicit_solver,
     MultiRegionFillHalo,
@@ -29,6 +30,10 @@ BoundaryConditions.fill_halo_regions!(field::MultiRegionField, args::Vararg{Any,
 
 BoundaryConditions.fill_halo_regions!(c::MultiRegionObject, ::Nothing, args...; kwargs...) = nothing
 BoundaryConditions.fill_halo_regions!(c::MultiRegionObject, ::Nothing, indices, loc, ::MultiRegionGrid, buffers, args...; kwargs...) = nothing
+
+function BoundaryConditions.fill_bottom_and_top_halo!(field::MultiRegionField, args::Vararg{Any, N}; kwargs...) where N
+    return apply_regionally!(fill_bottom_and_top_halo!, field, args...; kwargs...)
+end
 
 #####
 ##### fill_halo_regions! for a MultiRegionObject
