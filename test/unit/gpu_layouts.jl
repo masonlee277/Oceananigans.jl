@@ -4,7 +4,7 @@ using Adapt: Adapt
 using CUDA: CUDA
 using KernelAbstractions: KernelAbstractions
 using OffsetArrays: OffsetArrays
-using Test: @test, @test_throws, @testset
+using Test: @test, @test_throws, @testset, detect_ambiguities
 
 using Oceananigans: Oceananigans, CPU, Center, CenterField, Periodic, RectilinearGrid,
                     fill_halo_regions!, interior, set!
@@ -66,6 +66,7 @@ end
 @testset "AlignedPitchedOffsetArray 3D parent and (0,0,0) pre-offset contracts" begin
     for (FT, dims, offs) in ((Float32, (26, 14, 10), (-5, -5, -5)),
                              (Float32, (32, 8, 6), (0, 0, 0)),
+                             (Float32, (16, 8, 6), (3, 3, 3)),
                              (Float64, (20, 10, 8), (-3, -3, -3)))
         p = CUDAExt.aligned_pitch_params(FT, dims, offs)
         @test p.SX % p.align_elems == 0
@@ -148,7 +149,19 @@ end
 
         if CUDAExt.HAS_CUDA_STREAMING_ALIGNED
             @test CUDA.CUDACore.alias_streaming_aligned(dev)
-            @test CUDA.CUDACore.alias_streaming_aligned(pdev)
+            expected_parent_aligned = ((p.PadHead * es) % 32) == 0
+            @test CUDA.CUDACore.alias_streaming_aligned(pdev) == expected_parent_aligned
+        end
+
+        @test which(getindex, (typeof(dev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === CUDAExt
+        if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
+            cdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(dev)}(dev)
+            cpdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(pdev)}(pdev)
+            @test which(getindex, (typeof(cdev), Int, Int, Int)).module === CUDAExt
+            @test which(getindex, (typeof(cpdev), Int, Int, Int)).module === CUDAExt
         end
 
         @test CUDAExt.coarsened_byte_alignment(FT, Val(p.SX), Val(p.O[1]), Val(p.PadHead), Val(4)) === Val(4 * es)
@@ -157,7 +170,8 @@ end
 
 @testset "ColumnBlockedOffsetArray 3D parent and cross-layout contracts" begin
     for (FT, dims, offs) in ((Float32, (26, 14, 10), (-5, -5, -5)),
-                             (Float32, (32, 8, 6), (0, 0, 0)))
+                             (Float32, (32, 8, 6), (0, 0, 0)),
+                             (Float32, (16, 8, 6), (3, 3, 3)))
         p = CUDAExt.column_blocked_params(dims, offs; W = 32)
         @test ((1 + p.OX) & 31) == 0
         if offs == (0, 0, 0) && dims[1] % 32 == 0
@@ -218,7 +232,19 @@ end
 
         if CUDAExt.HAS_CUDA_STREAMING_ALIGNED
             @test CUDA.CUDACore.alias_streaming_aligned(dev)
-            @test CUDA.CUDACore.alias_streaming_aligned(pdev)
+            expected_parent_aligned = ((1 + p.OX + p.O[1]) & (p.W - 1)) == 0
+            @test CUDA.CUDACore.alias_streaming_aligned(pdev) == expected_parent_aligned
+        end
+
+        @test which(getindex, (typeof(dev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === CUDAExt
+        if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
+            cdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(dev)}(dev)
+            cpdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(pdev)}(pdev)
+            @test which(getindex, (typeof(cdev), Int, Int, Int)).module === CUDAExt
+            @test which(getindex, (typeof(cpdev), Int, Int, Int)).module === CUDAExt
         end
     end
 
@@ -261,9 +287,38 @@ end
         tdev = CUDAExt.AoSoA32zDeviceTupleArray{Float32, 4, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(
             Core.LLVMPtr{Float32, CUDA.AS.Global}(base_addr))
         sdev = CUDAExt.field_view(tdev, Val(3))
+        @test length(tdev) == prod(dims)
+        @test length(sdev) == prod(dims)
+        @test axes(tdev) == axes(aosoa)
+        @test axes(sdev) == axes(s2)
+        @test UInt(pointer(tdev)) == base_addr
+        @test which(getindex, (typeof(tdev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(tdev), NTuple{4, Float32}, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(sdev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(sdev), Float32, Int, Int, Int)).module === CUDAExt
         @test CUDA.CUDACore.alias_extent(tdev) == (base_addr, base_addr + UInt(p.total_len * sizeof(Float32)))
         @test CUDA.CUDACore.alias_extent(sdev) == CUDA.CUDACore.alias_extent(tdev)
+
+        p2 = CUDAExt.column_blocked_params(dims, offs; W = 32)
+        a2dev = CUDAExt.AoS2ColumnBlockedDeviceArray{Float32, p2.W, p2.S, p2.TZ, p2.NBX, p2.OX, p2.OY, p2.OZ, p2.O, CUDA.AS.Global}(
+            Core.LLVMPtr{NTuple{2, VecElement{Float32}}, CUDA.AS.Global}(base_addr))
+        @test length(a2dev) == prod(dims)
+        @test axes(a2dev) == axes(aosoa)
+        @test UInt(pointer(a2dev)) == base_addr
+        @test which(getindex, (typeof(a2dev), Int, Int, Int)).module === CUDAExt
+        @test which(setindex!, (typeof(a2dev), NTuple{2, Float32}, Int, Int, Int)).module === CUDAExt
+
+        if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
+            ctdev = CUDA.ConstDeviceArray{NTuple{4, Float32}, 3, CUDA.AS.Global, typeof(tdev)}(tdev)
+            csdev = CUDA.ConstDeviceArray{Float32, 3, CUDA.AS.Global, typeof(sdev)}(sdev)
+            ca2dev = CUDA.ConstDeviceArray{NTuple{2, Float32}, 3, CUDA.AS.Global, typeof(a2dev)}(a2dev)
+            @test which(getindex, (typeof(ctdev), Int, Int, Int)).module === CUDAExt
+            @test which(getindex, (typeof(csdev), Int, Int, Int)).module === CUDAExt
+            @test which(getindex, (typeof(ca2dev), Int, Int, Int)).module === CUDAExt
+        end
     end
+
+    @test isempty(detect_ambiguities(CUDAExt))
 
     aos2 = CUDAExt.AoS2ColumnBlockedOffsetArray(Vector, Float32, dims, offs; W = 32)
     aos2[2, 1, 3] = (11f0, 22f0)
@@ -345,26 +400,44 @@ end
     @test u[1] == 99f0
     @test u0[1] == 5f0
 
+    # Self-referencing broadcast on shared CoW slot preserves snapshot and computes from old_slot
+    Utils.cow_copy_parent!(u0, u)
+    @test u.active === u0.active
+    expected_before = collect(u)
+    u .+= 1f0
+    @test u.active !== u0.active
+    @test collect(u0) == expected_before
+    @test collect(u) == expected_before .+ 1f0
+
+    # Bounds check respected on getindex/setindex! and dimension mismatch caught in cow_copy_parent!
+    @test_throws BoundsError u[99]
+    u_other, _ = Utils.cow_pair(Float32[1, 2], Float32[3, 4])
+    @test_throws DimensionMismatch Utils.cow_copy_parent!(u_other, u)
+
     @test_throws ArgumentError Utils.prepare_write!(u; overwrite_mode = :invalid)
 end
 
 @testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin
-    # SparseWarpMask CPU roundtrip
+    # SparseWarpMask CPU roundtrip (1D default and explicit 2D/3D workgroup sizing)
     mask = Utils.allocate_sparse_warp_mask(CPU(), (64, 4, 2); block_size = 256)
     @test Utils.mask_bytes(mask) >= sizeof(UInt32)
+    mask_wg = Utils.allocate_sparse_warp_mask(CPU(), (33, 5, 2); workgroup = (32, 4))
+    @test mask_wg.nwarps == cld(33, 32) * cld(5, 4) * 2 * cld(32 * 4, 32)
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
     Utils.mark_active_warp!(mask, 0, true)
     Utils.mark_active_warp!(mask, 15, true)
     Utils.mark_active_warp!(mask, 7, false)
+    Utils.mark_active_warp!(mask, mask.nwarps + 10, true)
     @test Utils.warp_is_active(mask, 0)
     @test Utils.warp_is_active(mask, 15)
     @test !Utils.warp_is_active(mask, 7)
+    @test !Utils.warp_is_active(mask, mask.nwarps + 10)
     Utils.zero_sparse_warp_mask!(mask)
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
 
-    # PairedFieldView & Float32x2 0-ULP arithmetic
+    # PairedFieldView & Float32x2 0-ULP arithmetic (including negative lanes in batch_rcp)
     x = Utils.Float32x2(2f0, -3f0)
     y = Utils.Float32x2(4f0, 5f0)
     z = Utils.Float32x2(1f0, 2f0)
@@ -378,9 +451,18 @@ end
     @test ifelse(true, x, y) === x
     @test ifelse(false, x, y) === y
 
-    r0, r1, r2 = Utils.batch_rcp6_v2f32(Utils.Float32x2(2f0, 4f0), Utils.Float32x2(5f0, 8f0), Utils.Float32x2(10f0, 16f0))
-    @test isapprox(Utils.lane1(r0), 0.5f0; rtol = 1f-6)
-    @test isapprox(Utils.lane2(r2), 1f0 / 16f0; rtol = 1f-6)
+    r0, r1, r2 = Utils.batch_rcp6_v2f32(Utils.Float32x2(-2f0, 4f0), Utils.Float32x2(5f0, -8f0), Utils.Float32x2(-10f0, -16f0))
+    @test isapprox(Utils.lane1(r0), -0.5f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(r0), 0.25f0; rtol = 1f-6)
+    @test isapprox(Utils.lane1(r1), 0.2f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(r1), -0.125f0; rtol = 1f-6)
+    @test isapprox(Utils.lane1(r2), -0.1f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(r2), -1f0 / 16f0; rtol = 1f-6)
+
+    q0, q1, q2 = Utils.batch_rcp3_v2f32(Utils.Float32x2(-2f0, 4f0), Utils.Float32x2(5f0, -8f0), Utils.Float32x2(-10f0, -16f0))
+    @test isapprox(Utils.lane1(q0), -0.5f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(q1), -0.125f0; rtol = 1f-6)
+    @test isapprox(Utils.lane2(q2), -1f0 / 16f0; rtol = 1f-6)
 
     f1 = fill(1f0, 4, 3, 2)
     f2 = fill(2f0, 4, 3, 2)

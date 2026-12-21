@@ -61,9 +61,11 @@ end
 
 CUDA.@device_override @inline function UT.mark_active_warp!(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}},
                                                             warp_index::Integer, active::Bool)
-    ballot = CUDA.vote_ballot_sync(UInt32(0xffffffff), active)
-    if ballot != zero(UInt32) && cuda_lane_id() == zero(UInt32)
-        wid = UInt32(warp_index)
+    wid = UInt32(warp_index)
+    wid < UInt32(mask.nwarps) || return nothing
+    amask = CUDA.active_mask()
+    ballot = CUDA.vote_ballot_sync(amask, active)
+    if ballot != zero(UInt32) && cuda_lane_id() == UInt32(trailing_zeros(ballot))
         word_index = wid >> UInt32(5)
         bit_mask = one(UInt32) << (wid & UInt32(31))
         cuda_global_red_or_u32!(mask.ptr + Int(word_index) * 4, bit_mask)
@@ -74,6 +76,7 @@ end
 CUDA.@device_override @inline function UT.warp_is_active(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}},
                                                          warp_index::Integer)
     wid = UInt32(warp_index)
+    wid < UInt32(mask.nwarps) || return false
     word_index = wid >> UInt32(5)
     bit_index = wid & UInt32(31)
     word = cuda_ldg_nc_u32(mask.ptr + Int(word_index) * 4)
@@ -98,6 +101,8 @@ function Base.copyto!(dst::UT.CoWPointerSwapArray, src::CuArray)
     copyto!(dst.active.data, src)
     return dst
 end
+
+Base.copyto!(dst::CuArray, src::UT.CoWPointerSwapArray) = copyto!(dst, src.active.data)
 
 #####
 ##### Paired dual-scalar fast reciprocal on CUDA

@@ -198,7 +198,7 @@ function Base.copyto!(dst::AlignedPitchedParent3D{T, S, SX, O, PadHead},
     return dst
 end
 
-function Base.copyto!(dst::AlignedPitchedParent3D{T, S}, src::AbstractArray) where {T, S}
+function copyto_aligned_parent_fallback!(dst::AlignedPitchedParent3D{T, S}, src::AbstractArray) where {T, S}
     length(dst) == length(src) ||
         throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
     if dst.storage isa CuArray
@@ -212,6 +212,10 @@ function Base.copyto!(dst::AlignedPitchedParent3D{T, S}, src::AbstractArray) whe
     end
     return dst
 end
+
+Base.copyto!(dst::AlignedPitchedParent3D, src::AbstractArray) = copyto_aligned_parent_fallback!(dst, src)
+Base.copyto!(dst::AlignedPitchedParent3D, src::CHOLMOD.Dense) = copyto_aligned_parent_fallback!(dst, src)
+Base.copyto!(dst::AlignedPitchedParent3D{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_aligned_parent_fallback!(dst, src)
 
 function Base.Array(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
     host_buf = Array(p.storage)
@@ -239,16 +243,20 @@ Base.length(::AlignedPitchedParent3DDev{T, S}) where {T, S} = prod(S)
 Base.IndexStyle(::Type{<:AlignedPitchedParent3DDev}) = IndexCartesian()
 Base.pointer(a::AlignedPitchedParent3DDev) = a.ptr
 
-@inline function Base.getindex(a::AlignedPitchedParent3DDev{T, S, SX, O, PadHead}, ip::Integer, jp::Integer, kp::Integer) where {T, S, SX, O, PadHead}
+@inline function Base.getindex(a::AlignedPitchedParent3DDev{T, S, SX, O, PadHead}, ip::Int, jp::Int, kp::Int) where {T, S, SX, O, PadHead}
     lin = aligned_parent_index(Val(S), Val(SX), Val(PadHead), ip, jp, kp)
     return Base.unsafe_load(a.ptr, lin, datatype_alignment(T))
 end
 
-@inline function Base.setindex!(a::AlignedPitchedParent3DDev{T, S, SX, O, PadHead}, v, ip::Integer, jp::Integer, kp::Integer) where {T, S, SX, O, PadHead}
+@inline Base.getindex(a::AlignedPitchedParent3DDev, ip::Integer, jp::Integer, kp::Integer) = a[Int(ip), Int(jp), Int(kp)]
+
+@inline function Base.setindex!(a::AlignedPitchedParent3DDev{T, S, SX, O, PadHead}, v, ip::Int, jp::Int, kp::Int) where {T, S, SX, O, PadHead}
     lin = aligned_parent_index(Val(S), Val(SX), Val(PadHead), ip, jp, kp)
     Base.unsafe_store!(a.ptr, convert(T, v)::T, lin, datatype_alignment(T))
     return a
 end
+
+@inline Base.setindex!(a::AlignedPitchedParent3DDev, v, ip::Integer, jp::Integer, kp::Integer) = (a[Int(ip), Int(jp), Int(kp)] = v; a)
 
 Base.size(::AlignedPitchedDeviceArray{T, S}) where {T, S} = S
 Base.length(::AlignedPitchedDeviceArray{T, S}) where {T, S} = prod(S)
@@ -263,17 +271,21 @@ Base.pointer(a::AlignedPitchedDeviceArray) = a.ptr
     return AlignedPitchedParent3DDev{T, S, SX, O, PadHead, AS}(base_ptr)
 end
 
-@inline function Base.getindex(a::AlignedPitchedDeviceArray{T, S, SX, O, PadHead}, i::Integer, j::Integer, k::Integer) where {T, S, SX, O, PadHead}
+@inline function Base.getindex(a::AlignedPitchedDeviceArray{T, S, SX, O, PadHead}, i::Int, j::Int, k::Int) where {T, S, SX, O, PadHead}
     # a.ptr is pre-offset to logical (0, 0, 0), avoiding constant displacement subtraction
-    off = Int(i) + SX * (Int(j) + S[2] * Int(k))
+    off = i + SX * (j + S[2] * k)
     return Base.unsafe_load(a.ptr, off + 1, datatype_alignment(T))
 end
 
-@inline function Base.setindex!(a::AlignedPitchedDeviceArray{T, S, SX, O, PadHead}, v, i::Integer, j::Integer, k::Integer) where {T, S, SX, O, PadHead}
-    off = Int(i) + SX * (Int(j) + S[2] * Int(k))
+@inline Base.getindex(a::AlignedPitchedDeviceArray, i::Integer, j::Integer, k::Integer) = a[Int(i), Int(j), Int(k)]
+
+@inline function Base.setindex!(a::AlignedPitchedDeviceArray{T, S, SX, O, PadHead}, v, i::Int, j::Int, k::Int) where {T, S, SX, O, PadHead}
+    off = i + SX * (j + S[2] * k)
     Base.unsafe_store!(a.ptr, convert(T, v)::T, off + 1, datatype_alignment(T))
     return a
 end
+
+@inline Base.setindex!(a::AlignedPitchedDeviceArray, v, i::Integer, j::Integer, k::Integer) = (a[Int(i), Int(j), Int(k)] = v; a)
 
 @static if HAS_KA_COARSENED_IDX
     @inline function Base.getindex(a::AlignedPitchedDeviceArray{T, S, SX, O, PadHead, CUDA.AS.Global},
@@ -300,6 +312,13 @@ end
         a = c.a
         off = Int(i) + SX * (Int(j) + S[2] * Int(k))
         return CUDA.unsafe_cached_load(a.ptr, off + 1, datatype_alignment(T))
+    end
+
+    @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:AlignedPitchedParent3DDev{T, S, SX, O, PadHead, CUDA.AS.Global}},
+                                   ip::Integer, jp::Integer, kp::Integer) where {T, S, SX, O, PadHead}
+        a = c.a
+        lin = aligned_parent_index(Val(S), Val(SX), Val(PadHead), ip, jp, kp)
+        return CUDA.unsafe_cached_load(a.ptr, lin, datatype_alignment(T))
     end
 
     @static if HAS_KA_COARSENED_IDX
@@ -495,7 +514,7 @@ function Base.copyto!(dst::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP
     return dst
 end
 
-function Base.copyto!(dst::ColumnBlockedParent3D{T, W, S}, src::AbstractArray) where {T, W, S}
+function copyto_colblk_parent_fallback!(dst::ColumnBlockedParent3D{T, W, S}, src::AbstractArray) where {T, W, S}
     length(dst) == length(src) ||
         throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
     if dst.storage isa CuArray
@@ -509,6 +528,10 @@ function Base.copyto!(dst::ColumnBlockedParent3D{T, W, S}, src::AbstractArray) w
     end
     return dst
 end
+
+Base.copyto!(dst::ColumnBlockedParent3D, src::AbstractArray) = copyto_colblk_parent_fallback!(dst, src)
+Base.copyto!(dst::ColumnBlockedParent3D, src::CHOLMOD.Dense) = copyto_colblk_parent_fallback!(dst, src)
+Base.copyto!(dst::ColumnBlockedParent3D{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_colblk_parent_fallback!(dst, src)
 
 function Base.Array(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
     host_buf = Array(p.storage)
@@ -533,16 +556,20 @@ Base.length(::ColumnBlockedParent3DDev{T, W, S}) where {T, W, S} = prod(S)
 Base.IndexStyle(::Type{<:ColumnBlockedParent3DDev}) = IndexCartesian()
 Base.pointer(a::ColumnBlockedParent3DDev) = a.ptr
 
-@inline function Base.getindex(a::ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP}, ip::Integer, jp::Integer, kp::Integer) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
+@inline function Base.getindex(a::ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP}, ip::Int, jp::Int, kp::Int) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OXP), Val(OYP), Val(OZP), ip, jp, kp)
     return Base.unsafe_load(a.ptr, lin, datatype_alignment(T))
 end
 
-@inline function Base.setindex!(a::ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP}, v, ip::Integer, jp::Integer, kp::Integer) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
+@inline Base.getindex(a::ColumnBlockedParent3DDev, ip::Integer, jp::Integer, kp::Integer) = a[Int(ip), Int(jp), Int(kp)]
+
+@inline function Base.setindex!(a::ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP}, v, ip::Int, jp::Int, kp::Int) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OXP), Val(OYP), Val(OZP), ip, jp, kp)
     Base.unsafe_store!(a.ptr, convert(T, v)::T, lin, datatype_alignment(T))
     return a
 end
+
+@inline Base.setindex!(a::ColumnBlockedParent3DDev, v, ip::Integer, jp::Integer, kp::Integer) = (a[Int(ip), Int(jp), Int(kp)] = v; a)
 
 Base.size(::ColumnBlockedDeviceArray{T, W, S}) where {T, W, S} = S
 Base.length(::ColumnBlockedDeviceArray{T, W, S}) where {T, W, S} = prod(S)
@@ -554,15 +581,35 @@ Base.pointer(a::ColumnBlockedDeviceArray) = a.ptr
 @inline Base.parent(a::ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, AS}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, AS} =
     ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OX + O[1], OY + O[2], OZ + O[3], AS}(a.ptr)
 
-@inline function Base.getindex(a::ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ}
+@inline function Base.getindex(a::ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
     return Base.unsafe_load(a.ptr, lin, datatype_alignment(T))
 end
 
-@inline function Base.setindex!(a::ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, v, i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ}
+@inline Base.getindex(a::ColumnBlockedDeviceArray, i::Integer, j::Integer, k::Integer) = a[Int(i), Int(j), Int(k)]
+
+@inline function Base.setindex!(a::ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, v, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
     Base.unsafe_store!(a.ptr, convert(T, v)::T, lin, datatype_alignment(T))
     return a
+end
+
+@inline Base.setindex!(a::ColumnBlockedDeviceArray, v, i::Integer, j::Integer, k::Integer) = (a[Int(i), Int(j), Int(k)] = v; a)
+
+@static if HAS_CUDA_CONST_DEVICE_ARRAY
+    @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
+                                   i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+        a = c.a
+        lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
+        return CUDA.unsafe_cached_load(a.ptr, lin, datatype_alignment(T))
+    end
+
+    @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP, CUDA.AS.Global}},
+                                   ip::Integer, jp::Integer, kp::Integer) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
+        a = c.a
+        lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OXP), Val(OYP), Val(OZP), ip, jp, kp)
+        return CUDA.unsafe_cached_load(a.ptr, lin, datatype_alignment(T))
+    end
 end
 
 function Adapt.adapt_structure(to, a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
@@ -670,12 +717,20 @@ Base.axes(::AoSoA32zSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}) where 
 Base.IndexStyle(::Type{<:AoSoA32zSliceArray}) = IndexCartesian()
 
 Base.size(::AoSoA32zDeviceTupleArray{T, K, W, S}) where {T, K, W, S} = S
+Base.length(::AoSoA32zDeviceTupleArray{T, K, W, S}) where {T, K, W, S} = prod(S)
 OffsetArrays.offsets(::AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O} = O
+Base.axes(::AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O} =
+    (IdOffsetRange(Base.OneTo(S[1]), O[1]), IdOffsetRange(Base.OneTo(S[2]), O[2]), IdOffsetRange(Base.OneTo(S[3]), O[3]))
 Base.IndexStyle(::Type{<:AoSoA32zDeviceTupleArray}) = IndexCartesian()
+Base.pointer(a::AoSoA32zDeviceTupleArray) = a.ptr
 
 Base.size(::AoSoA32zDeviceSliceArray{T, K, Slot, W, S}) where {T, K, Slot, W, S} = S
+Base.length(::AoSoA32zDeviceSliceArray{T, K, Slot, W, S}) where {T, K, Slot, W, S} = prod(S)
 OffsetArrays.offsets(::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O} = O
+Base.axes(::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O} =
+    (IdOffsetRange(Base.OneTo(S[1]), O[1]), IdOffsetRange(Base.OneTo(S[2]), O[2]), IdOffsetRange(Base.OneTo(S[3]), O[3]))
 Base.IndexStyle(::Type{<:AoSoA32zDeviceSliceArray}) = IndexCartesian()
+Base.pointer(a::AoSoA32zDeviceSliceArray) = a.ptr
 
 @inline function aosoa32z_base_index(::Val{K}, ::Val{W}, ::Val{TZ}, ::Val{NBX}, ::Val{OX}, ::Val{OY}, ::Val{OZ},
                                      i::Integer, j::Integer, k::Integer) where {K, W, TZ, NBX, OX, OY, OZ}
@@ -724,7 +779,7 @@ end
 end
 
 @inline @generated function Base.getindex(a::AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ},
-                                          i::Integer, j::Integer, k::Integer) where {T, K, W, S, TZ, NBX, OX, OY, OZ}
+                                          i::Int, j::Int, k::Int) where {T, K, W, S, TZ, NBX, OX, OY, OZ}
     al = Base.datatype_alignment(T)
     loads = [:(Base.unsafe_load(a.ptr, base + $((s - 1) * W), Val($al))) for s in 1:K]
     return quote
@@ -733,26 +788,55 @@ end
     end
 end
 
+@inline Base.getindex(a::AoSoA32zDeviceTupleArray, i::Integer, j::Integer, k::Integer) = a[Int(i), Int(j), Int(k)]
+
 @inline @generated function Base.setindex!(a::AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ},
-                                           vals::NTuple{K, Any}, i::Integer, j::Integer, k::Integer) where {T, K, W, S, TZ, NBX, OX, OY, OZ}
+                                           vals, i::Int, j::Int, k::Int) where {T, K, W, S, TZ, NBX, OX, OY, OZ}
     al = Base.datatype_alignment(T)
-    stores = [:(Base.unsafe_store!(a.ptr, convert($T, vals[$s])::$T, base + $((s - 1) * W), Val($al))) for s in 1:K]
+    stores = [:(Base.unsafe_store!(a.ptr, convert($T, tup[$s])::$T, base + $((s - 1) * W), Val($al))) for s in 1:K]
     return quote
+        tup = convert(NTuple{$K, $T}, vals)::NTuple{$K, $T}
         base = aosoa32z_base_index(Val($K), Val($W), Val($TZ), Val($NBX), Val($OX), Val($OY), Val($OZ), i, j, k)
         $(stores...)
         return a
     end
 end
 
-@inline function Base.getindex(a::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}, i::Integer, j::Integer, k::Integer) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}
+@inline Base.setindex!(a::AoSoA32zDeviceTupleArray, vals, i::Integer, j::Integer, k::Integer) = (a[Int(i), Int(j), Int(k)] = vals; a)
+
+@inline function Base.getindex(a::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}, i::Int, j::Int, k::Int) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}
     base = aosoa32z_base_index(Val(K), Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
     return Base.unsafe_load(a.ptr, base, datatype_alignment(T))
 end
 
-@inline function Base.setindex!(a::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}, v, i::Integer, j::Integer, k::Integer) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}
+@inline Base.getindex(a::AoSoA32zDeviceSliceArray, i::Integer, j::Integer, k::Integer) = a[Int(i), Int(j), Int(k)]
+
+@inline function Base.setindex!(a::AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}, v, i::Int, j::Int, k::Int) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ}
     base = aosoa32z_base_index(Val(K), Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
     Base.unsafe_store!(a.ptr, convert(T, v)::T, base, datatype_alignment(T))
     return a
+end
+
+@inline Base.setindex!(a::AoSoA32zDeviceSliceArray, v, i::Integer, j::Integer, k::Integer) = (a[Int(i), Int(j), Int(k)] = v; a)
+
+@static if HAS_CUDA_CONST_DEVICE_ARRAY
+    @inline @generated function Base.getindex(c::CUDA.ConstDeviceArray{NTuple{K, T}, 3, CUDA.AS.Global, <:AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
+                                              i::Integer, j::Integer, k::Integer) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O}
+        al = Base.datatype_alignment(T)
+        loads = [:(CUDA.unsafe_cached_load(a.ptr, base + $((s - 1) * W), Val($al))) for s in 1:K]
+        return quote
+            a = c.a
+            base = aosoa32z_base_index(Val($K), Val($W), Val($TZ), Val($NBX), Val($OX), Val($OY), Val($OZ), i, j, k)
+            return ($(loads...),)
+        end
+    end
+
+    @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
+                                   i::Integer, j::Integer, k::Integer) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}
+        a = c.a
+        base = aosoa32z_base_index(Val(K), Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
+        return CUDA.unsafe_cached_load(a.ptr, base, datatype_alignment(T))
+    end
 end
 
 function Adapt.adapt_structure(to, a::AoSoA32zTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O}
@@ -798,6 +882,7 @@ Base.parent(a::AoS2ColumnBlockedOffsetArray) = a.storage
 OffsetArrays.offsets(::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O} = O
 OffsetArrays.parenttype(::Type{<:AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, A}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, A} = A
 Base.size(::AoS2ColumnBlockedOffsetArray{T, W, S}) where {T, W, S} = S
+Base.length(::AoS2ColumnBlockedOffsetArray{T, W, S}) where {T, W, S} = prod(S)
 Base.axes(::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O} =
     (IdOffsetRange(Base.OneTo(S[1]), O[1]), IdOffsetRange(Base.OneTo(S[2]), O[2]), IdOffsetRange(Base.OneTo(S[3]), O[3]))
 Base.IndexStyle(::Type{<:AoS2ColumnBlockedOffsetArray}) = IndexCartesian()
@@ -807,26 +892,45 @@ Base.IndexStyle(::Type{<:AoS2ColumnBlockedOffsetArray}) = IndexCartesian()
     return @inbounds a.storage[colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)]
 end
 
-@inline function Base.setindex!(a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ}, v::NTuple{2, T}, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
+@inline function Base.setindex!(a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ}, v, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
     @boundscheck checkbounds(a, i, j, k)
-    @inbounds a.storage[colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)] = v
+    @inbounds a.storage[colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)] = convert(NTuple{2, T}, v)
     return a
 end
 
 Base.size(::AoS2ColumnBlockedDeviceArray{T, W, S}) where {T, W, S} = S
+Base.length(::AoS2ColumnBlockedDeviceArray{T, W, S}) where {T, W, S} = prod(S)
 OffsetArrays.offsets(::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O} = O
+Base.axes(::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O} =
+    (IdOffsetRange(Base.OneTo(S[1]), O[1]), IdOffsetRange(Base.OneTo(S[2]), O[2]), IdOffsetRange(Base.OneTo(S[3]), O[3]))
 Base.IndexStyle(::Type{<:AoS2ColumnBlockedDeviceArray}) = IndexCartesian()
+Base.pointer(a::AoS2ColumnBlockedDeviceArray) = a.ptr
 
-@inline function Base.getindex(a::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ}
+@inline function Base.getindex(a::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
     v = Base.unsafe_load(a.ptr, lin, Val(2 * aligned_sizeof(T)))
     return (v[1].value, v[2].value)
 end
 
-@inline function Base.setindex!(a::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, v::NTuple{2, T}, i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ}
+@inline Base.getindex(a::AoS2ColumnBlockedDeviceArray, i::Integer, j::Integer, k::Integer) = a[Int(i), Int(j), Int(k)]
+
+@inline function Base.setindex!(a::AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ}, v, i::Int, j::Int, k::Int) where {T, W, S, TZ, NBX, OX, OY, OZ}
+    pair = convert(NTuple{2, T}, v)::NTuple{2, T}
     lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
-    Base.unsafe_store!(a.ptr, (VecElement(v[1]), VecElement(v[2])), lin, Val(2 * aligned_sizeof(T)))
+    Base.unsafe_store!(a.ptr, (VecElement(pair[1]), VecElement(pair[2])), lin, Val(2 * aligned_sizeof(T)))
     return a
+end
+
+@inline Base.setindex!(a::AoS2ColumnBlockedDeviceArray, v, i::Integer, j::Integer, k::Integer) = (a[Int(i), Int(j), Int(k)] = v; a)
+
+@static if HAS_CUDA_CONST_DEVICE_ARRAY
+    @inline function Base.getindex(c::CUDA.ConstDeviceArray{NTuple{2, T}, 3, CUDA.AS.Global, <:AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
+                                   i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+        a = c.a
+        lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), i, j, k)
+        v = CUDA.unsafe_cached_load(a.ptr, lin, Val(2 * aligned_sizeof(T)))
+        return (v[1].value, v[2].value)
+    end
 end
 
 function Adapt.adapt_structure(to, a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
@@ -1026,14 +1130,15 @@ end
     end
 
     @inline function CUDA.CUDACore.alias_streaming_aligned(a::AlignedPitchedParent3DDev{T, S, SX, O, PadHead, CUDA.AS.Global}) where {T, S, SX, O, PadHead}
-        return (UInt(a.ptr) & UInt(31)) == UInt(0) && ((SX * aligned_sizeof(T)) % 32) == 0
+        es = aligned_sizeof(T)
+        return (UInt(a.ptr) & UInt(31)) == UInt(0) && ((PadHead * es) % 32) == 0 && ((SX * es) % 32) == 0
     end
 
     @inline CUDA.CUDACore.alias_streaming_aligned(a::ColumnBlockedDeviceArray{T, W, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, CUDA.AS.Global}) where {T, W} =
         (UInt(a.ptr) & UInt(31)) == UInt(0) && ((W * aligned_sizeof(T)) % 32) == 0
 
-    @inline CUDA.CUDACore.alias_streaming_aligned(a::ColumnBlockedParent3DDev{T, W, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, CUDA.AS.Global}) where {T, W} =
-        (UInt(a.ptr) & UInt(31)) == UInt(0) && ((W * aligned_sizeof(T)) % 32) == 0
+    @inline CUDA.CUDACore.alias_streaming_aligned(a::ColumnBlockedParent3DDev{T, W, <:Any, <:Any, <:Any, OXP, <:Any, <:Any, CUDA.AS.Global}) where {T, W, OXP} =
+        (UInt(a.ptr) & UInt(31)) == UInt(0) && ((W * aligned_sizeof(T)) % 32) == 0 && ((1 + OXP) & (W - 1)) == 0
 
     @inline CUDA.CUDACore.alias_streaming_aligned(a::AoSoA32zDeviceTupleArray{T, <:Any, W, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, CUDA.AS.Global}) where {T, W} =
         (UInt(a.ptr) & UInt(31)) == UInt(0) && ((W * aligned_sizeof(T)) % 32) == 0

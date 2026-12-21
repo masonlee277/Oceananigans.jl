@@ -22,7 +22,7 @@ using KernelAbstractions: KernelAbstractions, Kernel, backend, workgroupsize
 using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using KernelInterface: KernelInterface
 using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
-using SparseArrays: SparseMatrixCSC
+using SparseArrays: CHOLMOD, SparseMatrixCSC
 using Statistics: median
 
 using Oceananigans.Advection: Advection as AD
@@ -294,6 +294,7 @@ end
 @inline KernelInterface.argconvert(dev::CUDACompileHintBackend, arg) = KernelInterface.argconvert(dev.backend, arg)
 @inline KernelInterface.record_event(dev::CUDACompileHintBackend) = KernelInterface.record_event(dev.backend)
 @inline KernelInterface.wait_event(dev::CUDACompileHintBackend, ev) = KernelInterface.wait_event(dev.backend, ev)
+@inline KernelInterface.wait_event(::CUDACompileHintBackend, ::Nothing) = nothing
 @inline KernelInterface.priority!(dev::CUDACompileHintBackend, prio::Symbol) = KernelInterface.priority!(dev.backend, prio)
 @inline KernelInterface.max_work_group_size(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_size(dev.backend)
 @inline KernelInterface.max_work_group_dims(dev::CUDACompileHintBackend) = KernelInterface.max_work_group_dims(dev.backend)
@@ -1029,6 +1030,12 @@ end
     @static if HAS_CUDA_MAXREGS
         skip_autotune |= (device_backend.maxregs !== nothing)
     end
+    @static if HAS_CUDA_CODEGEN
+        skip_autotune |= (device_backend.codegen !== nothing)
+    end
+    @static if HAS_CUDA_CLUSTERSIZE
+        skip_autotune |= (device_backend.clustersize !== nothing)
+    end
     @static if HAS_CUDA_POLICY_HOOK
         skip_autotune |= (CUDA.CUDACore.KERNEL_POLICY_HOOK[] !== nothing)
     end
@@ -1053,7 +1060,9 @@ end
         return nothing
     end
 
-    loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(worksize))
+    GC.@preserve kernel_arguments begin
+        loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(worksize))
+    end
     return nothing
 end
 
@@ -1712,7 +1721,9 @@ end
     return Fx + Fy, (previous_west_transport, previous_east_transport, previous_south_transport, previous_north_transport)
 end
 
-@inline momentum_async_vertical_transport(i, j, k, start_x, grid, ::FD.ZeroField, direction, previous, tx, in_bounds, ::Type{FT}) where FT = zero(FT), previous
+@inline momentum_async_vertical_transport(i, j, k, start_x, grid, ::FD.ZeroField, ::Val{1}, previous, tx, in_bounds, ::Type{FT}) where FT = zero(FT), previous
+@inline momentum_async_vertical_transport(i, j, k, start_x, grid, ::FD.ZeroField, ::Val{2}, previous, tx, in_bounds, ::Type{FT}) where FT = zero(FT), previous
+@inline momentum_async_vertical_transport(i, j, k, start_x, grid, ::FD.ZeroField, ::Val{3}, previous, tx, in_bounds, ::Type{FT}) where FT = zero(FT), previous
 
 @inline function momentum_async_vertical_transport(i, j, k, start_x, grid, W, ::Val{1}, previous, tx, in_bounds, ::Type{FT}) where FT
     q₀ = in_bounds ? Az_qᶜᶜᶠ(i, j, k, grid, W) : zero(FT)

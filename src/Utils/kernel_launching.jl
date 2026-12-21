@@ -300,7 +300,9 @@ Keyword Arguments
                                   workgroup = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
-                                  maxregs = nothing) where F
+                                  maxregs = nothing,
+                                  codegen = nothing,
+                                  clustersize = nothing) where F
 
     # Transform keyword arguments into arguments to be able to dispatch correctly
     return configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
@@ -309,7 +311,9 @@ Keyword Arguments
                             workgroup,
                             always_inline,
                             fastmath,
-                            maxregs)
+                            maxregs,
+                            codegen,
+                            clustersize)
 end
 
 @inline select_workgroup(::Nothing, default_workgroup, worksize) = default_workgroup
@@ -328,9 +332,11 @@ end
                                   workgroup = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
-                                  maxregs = nothing) where F
+                                  maxregs = nothing,
+                                  codegen = nothing,
+                                  clustersize = nothing) where F
 
-    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs, codegen, clustersize)
     default_workgroup, worksize = work_layout(dev, grid, workspec, reduced_dimensions)
     chosen_workgroup = select_workgroup(workgroup, default_workgroup, worksize)
     loop = kernel!(dev, chosen_workgroup, worksize)
@@ -345,9 +351,11 @@ end
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
+                                  codegen = nothing,
+                                  clustersize = nothing,
                                   kwargs...) where F
 
-    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs, codegen, clustersize)
     workgroup, worksize = interior_work_layout(dev, grid, workspec, location)
     loop = kernel!(dev, workgroup, worksize)
 
@@ -360,9 +368,11 @@ end
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
+                                  codegen = nothing,
+                                  clustersize = nothing,
                                   kwargs...) where F
 
-    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs, codegen, clustersize)
     workgroup, worksize = offset_work_layout(dev, grid, workspec, reduced_dimensions)
     loop = kernel!(dev, workgroup, worksize)
 
@@ -374,9 +384,11 @@ end
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
+                                  codegen = nothing,
+                                  clustersize = nothing,
                                   kwargs...) where F
 
-    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs)
+    dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs, codegen, clustersize)
     loop = kernel!(dev, StaticSize((256,)), NDIteration.DynamicSize())
     return loop, IndexMap(active_cells_map)
 end
@@ -414,7 +426,9 @@ end
                           workgroup = nothing,
                           always_inline = nothing,
                           fastmath = nothing,
-                          maxregs = nothing) where {F, N}
+                          maxregs = nothing,
+                          codegen = nothing,
+                          clustersize = nothing) where {F, N}
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
@@ -426,7 +440,9 @@ end
                                        workgroup,
                                        always_inline,
                                        fastmath,
-                                       maxregs)
+                                       maxregs,
+                                       codegen,
+                                       clustersize)
 
     # Don't launch kernels with no size
     if length(worksize) > 0

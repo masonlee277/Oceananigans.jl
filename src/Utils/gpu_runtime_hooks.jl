@@ -3,6 +3,7 @@
 #####
 
 using KernelInterface: KernelInterface
+using SparseArrays: AbstractSparseMatrixCSC, CHOLMOD
 
 #####
 ##### Green context fork-join hooks (extended by GPU extensions)
@@ -31,12 +32,26 @@ struct SparseWarpMaskDev{P}
     warps_per_block :: Int32
 end
 
-function allocate_sparse_warp_mask(arch, ndrange::NTuple{3, Int}; block_size::Int = 256)
+function allocate_sparse_warp_mask(arch, ndrange::NTuple{3, Int};
+                                   block_size::Int = 256,
+                                   workgroup::Union{Nothing, Tuple} = nothing)
     block_size > 0 || throw(ArgumentError("`block_size` must be positive, got $block_size"))
-    nwarps = cld(prod(ndrange), 32)
+    if workgroup === nothing
+        nwarps = cld(prod(ndrange), block_size) * cld(block_size, 32)
+        effective_block_size = block_size
+    else
+        1 <= length(workgroup) <= 3 || throw(ArgumentError("`workgroup` must have 1 to 3 dimensions, got $(repr(workgroup))"))
+        bx = Int(workgroup[1])
+        by = length(workgroup) >= 2 ? Int(workgroup[2]) : 1
+        bz = length(workgroup) == 3 ? Int(workgroup[3]) : 1
+        (bx > 0 && by > 0 && bz > 0) || throw(ArgumentError("`workgroup` entries must be positive integers, got $(repr(workgroup))"))
+        effective_block_size = bx * by * bz
+        nblocks = cld(ndrange[1], bx) * cld(ndrange[2], by) * cld(ndrange[3], bz)
+        nwarps = nblocks * cld(effective_block_size, 32)
+    end
     nwords = max(1, cld(nwarps, 32))
     bits = KernelInterface.zeros(Architectures.device(arch), UInt32, nwords)
-    return SparseWarpMask(bits, nwarps, block_size, ndrange)
+    return SparseWarpMask(bits, nwarps, effective_block_size, ndrange)
 end
 
 mask_bytes(mask::SparseWarpMask) = sizeof(mask.bits)
@@ -49,8 +64,8 @@ Adapt.adapt_structure(to, mask::SparseWarpMask) =
 @inline mark_active_warp!(::Nothing, warp_index::Integer, active::Bool) = nothing
 
 @inline function mark_active_warp!(mask::SparseWarpMask, warp_index::Integer, active::Bool)
-    if active
-        wid = Int(warp_index)
+    wid = Int(warp_index)
+    if active && 0 <= wid < mask.nwarps
         word_index = (wid >> 5) + 1
         bit_mask = one(UInt32) << (wid & 31)
         @inbounds mask.bits[word_index] |= bit_mask
@@ -62,6 +77,7 @@ end
 
 @inline function warp_is_active(mask::SparseWarpMask, warp_index::Integer)
     wid = Int(warp_index)
+    (0 <= wid < mask.nwarps) || return false
     word_index = (wid >> 5) + 1
     bit_index = wid & 31
     return ((@inbounds mask.bits[word_index] >> bit_index) & one(UInt32)) != zero(UInt32)
@@ -141,11 +157,11 @@ Architectures.on_architecture(arch::Architectures.AbstractSerialArchitecture, x:
 
 slot_id(x::CoWPointerSwapArray) = x.active.id
 
-@inline Base.getindex(x::CoWPointerSwapArray, I::Vararg{Int, N}) where N = @inbounds getindex(x.active.data, I...)
+Base.@propagate_inbounds Base.getindex(x::CoWPointerSwapArray, I::Vararg{Int, N}) where N = getindex(x.active.data, I...)
 
-@inline function Base.setindex!(x::CoWPointerSwapArray, v, I::Vararg{Int, N}) where N
+Base.@propagate_inbounds function Base.setindex!(x::CoWPointerSwapArray, v, I::Vararg{Int, N}) where N
     prepare_write!(x; overwrite_mode = :partial)
-    @inbounds setindex!(x.active.data, v, I...)
+    setindex!(x.active.data, v, I...)
     return x
 end
 
@@ -156,6 +172,8 @@ function Base.fill!(x::CoWPointerSwapArray, v)
 end
 
 function cow_copy_parent!(dst::CoWPointerSwapArray{T, N, A}, src::CoWPointerSwapArray{T, N, A}) where {T, N, A}
+    size(dst) == size(src) ||
+        throw(DimensionMismatch("CoW destination size $(size(dst)) does not match source size $(size(src))"))
     dst.active === src.active && return dst
     dst.active.refcount -= 1
     if dst.pool !== src.pool
@@ -172,24 +190,38 @@ end
 
 cow_copy_parent!(dst, src) = copyto!(dst, src)
 
-function Base.copyto!(dst::CoWPointerSwapArray, src::CoWPointerSwapArray)
-    if typeof(dst) === typeof(src)
-        return cow_copy_parent!(dst, src)
-    end
-    prepare_write!(dst; overwrite_mode = :full_interior)
-    copyto!(dst.active.data, src.active.data)
-    return dst
-end
-
-function Base.copyto!(dst::CoWPointerSwapArray, src::Array)
+function copyto_cow_fallback!(dst::CoWPointerSwapArray, src::AbstractArray)
     prepare_write!(dst; overwrite_mode = :full_interior)
     copyto!(dst.active.data, src)
     return dst
 end
 
+function Base.copyto!(dst::CoWPointerSwapArray, src::CoWPointerSwapArray)
+    if typeof(dst) === typeof(src)
+        return cow_copy_parent!(dst, src)
+    end
+    return copyto_cow_fallback!(dst, src.active.data)
+end
+
+Base.copyto!(dst::CoWPointerSwapArray, src::AbstractArray) = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::CoWPointerSwapArray, src::CHOLMOD.Dense) = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::CoWPointerSwapArray{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::CoWPointerSwapArray{T, 2}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::CoWPointerSwapArray{<:Any, 2}, src::AbstractSparseMatrixCSC) = copyto_cow_fallback!(dst, src)
+
 function Base.Broadcast.materialize!(dst::CoWPointerSwapArray, bc::Base.Broadcast.Broadcasted)
-    prepare_write!(dst; overwrite_mode = :full_interior)
-    return Base.Broadcast.materialize!(dst.active.data, bc)
+    if dst.active.refcount > 1
+        old_slot = dst.active
+        new_slot = acquire_free_slot!(dst.pool, old_slot.data)
+        Base.Broadcast.materialize!(new_slot.data, bc)
+        old_slot.refcount -= 1
+        new_slot.refcount = 1
+        dst.active = new_slot
+        dst.halo_dirty = false
+        return dst
+    end
+    Base.Broadcast.materialize!(dst.active.data, bc)
+    return dst
 end
 
 prepare_write!(arr; overwrite_mode::Symbol = :full_interior) = arr
@@ -415,7 +447,7 @@ end
     mantissa = Base.llvmcall(
         """
         %xb = bitcast <2 x float> %0 to <2 x i32>
-        %mb = and <2 x i32> %xb, <i32 8388607, i32 8388607>
+        %mb = and <2 x i32> %xb, <i32 -2139095041, i32 -2139095041>
         %mo = or <2 x i32> %mb, <i32 1065353216, i32 1065353216>
         %mf = bitcast <2 x i32> %mo to <2 x float>
         ret <2 x float> %mf
