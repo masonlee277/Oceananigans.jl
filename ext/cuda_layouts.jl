@@ -9,7 +9,7 @@ const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.
 
 for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D,
                :AoSoA32zTupleArray, :AoSoA32zSliceArray, :AoS2ColumnBlockedOffsetArray)
-    @eval function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::$Layout)
+    @eval function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.$Layout)
         canonical_arrays_enabled() && return canonical_leaf(to, a)
         return device_view(a, pointer(Adapt.adapt(to, a.storage)))
     end
