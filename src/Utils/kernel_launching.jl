@@ -206,6 +206,31 @@ backend-specific compile hints.
 """
 @inline kernel_backend(arch, grid, kernel!) = Architectures.device(arch)
 
+const APPROXIMATE_MATH = Ref(false)
+const APPROXIMATE_MATH_IS_FIXED = Ref(false)
+
+"""
+$(TYPEDSIGNATURES)
+
+Let GPU kernels with many divisions and powers use the approximate instructions of NVIDIA GPUs: divisions within 1 ulp,
+other functions within about 5 ulp. By default, divisions are correctly rounded. It is an error to change this after the
+first of these kernels was launched, so that all kernels of a session have the same accuracy.
+"""
+function approximate_math!(approximate::Bool = true)
+    approximate != APPROXIMATE_MATH[] && APPROXIMATE_MATH_IS_FIXED[] &&
+        throw(ArgumentError("`approximate_math!` has to be called before the first kernel is launched"))
+    return APPROXIMATE_MATH[] = approximate
+end
+
+@inline function approximates_math()
+    APPROXIMATE_MATH_IS_FIXED[] = true
+    return APPROXIMATE_MATH[]
+end
+
+# Compile hints for kernels with many divisions, and for kernels which also have powers, logarithms or square roots
+@inline division_hints() = (; codegen = :nvvm, prec_div = approximates_math() ? 1 : nothing)
+@inline math_hints() = (; division_hints()..., math_diet = approximates_math() ? :sfu_diet_keep_pow : :exact_0ulp)
+
 @inline function validate_maxregs(maxregs)
     if maxregs !== nothing
         (maxregs isa Integer && !(maxregs isa Bool) && maxregs > 0) ||
@@ -245,11 +270,11 @@ end
 $(SIGNATURES)
 
 Return a copy of backend `dev` with per-kernel compile hints (`always_inline`, `fastmath`,
-`maxregs`, `codegen`, `clustersize`) applied. Backends that do not support a hint return
-`dev` unchanged.
+`maxregs`, `codegen`, `clustersize`) applied. All other keywords are passed on to the backend's
+compiler. Backends that do not support a hint return `dev` unchanged.
 """
 @inline function with_kernel_hints(dev; always_inline=nothing, fastmath=nothing, maxregs=nothing,
-                                   codegen=nothing, clustersize=nothing)
+                                   codegen=nothing, clustersize=nothing, options...)
     validate_maxregs(maxregs)
     validate_codegen(codegen)
     normalize_clustersize(clustersize)

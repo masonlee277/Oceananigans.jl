@@ -310,6 +310,9 @@ end
     end
 end
 
+@inline Utils.kernel_backend(arch, grid, ::typeof(compute_batched_tridiagonal_factorization_kernel!)) =
+    Utils.with_kernel_hints(device(arch); codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
+
 @inline stores_column(β, m₁, m₂) = true
 @inline stores_column(β::ActiveColumnArray, m₁, m₂) = chunk_slot(β.chunks, m₁, m₂) != 0
 @inline stores_column(::OneField, m₁, m₂) = false
