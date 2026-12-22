@@ -287,15 +287,19 @@ end
 # Activate the chunk of every column whose system is not exactly the identity
 @kernel function _activate_columns!(chunks, a, b, c, grid, p, args, tridiagonal_direction)
     i, j = @index(Global, NTuple)
-    Nz = size(grid, 3)
+    identity_column(i, j, grid, a, b, c, p, tridiagonal_direction, args...) || activate_chunk!(chunks, i, j)
+end
+
+# Whether the system of a column is exactly the identity
+@inline function identity_column(i, j, grid, a, b, c, p, tridiagonal_direction, args...)
     identity = get_coefficient(i, j, 1, grid, b, p, tridiagonal_direction, args...) === one(grid)
-    for k = 2:Nz
+    for k = 2:size(grid, 3)
         aᵏ⁻¹ = get_coefficient(i, j, k-1, grid, a, p, tridiagonal_direction, args...)
         cᵏ⁻¹ = get_coefficient(i, j, k-1, grid, c, p, tridiagonal_direction, args...)
         bᵏ = get_coefficient(i, j, k, grid, b, p, tridiagonal_direction, args...)
         identity &= (aᵏ⁻¹ === zero(grid)) & (cᵏ⁻¹ === zero(grid)) & (bᵏ === one(grid))
     end
-    identity || activate_chunk!(chunks, i, j)
+    return identity
 end
 
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
