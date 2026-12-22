@@ -64,8 +64,8 @@ Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, I::CartesianIndex{
 Base.@propagate_inbounds Base.getindex(p::LayoutParent3D, i::Int) = p[CartesianIndices(p)[i]]
 Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, i::Int) = setindex!(p, v, CartesianIndices(p)[i])
 Base.dataids(p::LayoutParent3D) = Base.dataids(p.storage)
-Base.BroadcastStyle(W::Type{<:WrappedLayoutParent3D{T, N}}) where {T, N} =
-    typeof(Base.Broadcast.BroadcastStyle(Adapt.unwrap_type(W)))(Val(N))
+Base.BroadcastStyle(W::Type{<:WrappedLayoutParent3D}) =
+    typeof(Base.Broadcast.BroadcastStyle(Adapt.unwrap_type(W)))(Val(ndims(W)))
 KernelInterface.get_backend(p::LayoutParent3D) = KernelInterface.get_backend(p.storage)
 Architectures.architecture(p::LayoutParent3D) = Architectures.architecture(p.storage)
 
