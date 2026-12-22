@@ -19,7 +19,7 @@ supports_warp_compaction(arch) = false
 $(TYPEDSIGNATURES)
 
 Return a mask with bit `lane - 1` set for each lane in the warp where `predicate` is `true`.
-The mask is a `UInt32` for warps of 32 lanes and a `UInt64` for wavefronts of 64 lanes. On CPU, returns `UInt32(predicate)`.
+The mask is a `UInt32` on NVIDIA GPUs and a `UInt64` on AMD GPUs. On CPU, returns `UInt32(predicate)`.
 
 On GPU, all lanes of every participating warp must reach `warp_ballot` uniformly
 (no divergent branches before the call and padded `ndrange` along the warp dimension).
