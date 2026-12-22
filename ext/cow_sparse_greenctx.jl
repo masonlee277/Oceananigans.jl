@@ -8,9 +8,13 @@ const HAS_CUDA_GREEN_CTX = isdefined(CUDA, :AutoTuneGreenContext) && isdefined(C
 ##### Green context fork-join
 #####
 
+struct CUDAGreenContext{C} <: UT.DeviceRuntimeObject
+    context :: C
+end
+
 function UT.green_ctx_create(::CUDAGPU; kwargs...)
     @static if HAS_CUDA_GREEN_CTX
-        return CUDA.AutoTuneGreenContext(CUDA.device(); kwargs...)
+        return CUDAGreenContext(CUDA.AutoTuneGreenContext(CUDA.device(); kwargs...))
     else
         return nothing
     end
@@ -21,14 +25,14 @@ UT.green_ctx_retune!(::CUDAGPU, ::Nothing, compute_time_ms::Real, memory_time_ms
 UT.green_ctx_calibrate!(::CUDAGPU, ::Nothing, branch_a, branch_b; warmup::Int = 1, reps::Int = 3) = false
 
 @static if HAS_CUDA_GREEN_CTX
-    UT.green_ctx_active_split(::CUDAGPU, green_context::CUDA.AutoTuneGreenContext) = CUDA.active_split(green_context)
-    UT.green_ctx_retune!(::CUDAGPU, green_context::CUDA.AutoTuneGreenContext, compute_time_ms::Real, memory_time_ms::Real) =
-        CUDA.retune!(green_context, compute_time_ms, memory_time_ms)
-    UT.green_ctx_calibrate!(::CUDAGPU, green_context::CUDA.AutoTuneGreenContext, branch_a::FA, branch_b::FB;
+    UT.green_ctx_active_split(::CUDAGPU, green_context::CUDAGreenContext) = CUDA.active_split(green_context.context)
+    UT.green_ctx_retune!(::CUDAGPU, green_context::CUDAGreenContext, compute_time_ms::Real, memory_time_ms::Real) =
+        CUDA.retune!(green_context.context, compute_time_ms, memory_time_ms)
+    UT.green_ctx_calibrate!(::CUDAGPU, green_context::CUDAGreenContext, branch_a::FA, branch_b::FB;
                             warmup::Int = 1, reps::Int = 3) where {FA, FB} =
-        CUDA.calibrate!(green_context, CUDA.stream(), branch_a, branch_b; warmup, reps)
-    UT.green_ctx_fork_join!(::CUDAGPU, green_context::CUDA.AutoTuneGreenContext, branch_a::FA, branch_b::FB) where {FA, FB} =
-        CUDA.green_ctx_fork_join!(green_context, CUDA.stream(), branch_a, branch_b)
+        CUDA.calibrate!(green_context.context, CUDA.stream(), branch_a, branch_b; warmup, reps)
+    UT.green_ctx_fork_join!(::CUDAGPU, green_context::CUDAGreenContext, branch_a::FA, branch_b::FB) where {FA, FB} =
+        CUDA.green_ctx_fork_join!(green_context.context, CUDA.stream(), branch_a, branch_b)
 end
 
 #####

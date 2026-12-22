@@ -5,6 +5,14 @@
 using KernelInterface: KernelInterface
 using SparseArrays: AbstractSparseMatrixCSC, CHOLMOD
 
+"""
+    abstract type DeviceRuntimeObject
+
+Supertype of objects through which a model controls its device, such as streams and contexts.
+They never hold fields or other model data.
+"""
+abstract type DeviceRuntimeObject end
+
 #####
 ##### Green context fork-join hooks (extended by GPU extensions)
 #####
