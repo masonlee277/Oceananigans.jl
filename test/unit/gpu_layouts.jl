@@ -461,9 +461,9 @@ end
     @test_throws ArgumentError Utils.prepare_write!(u; overwrite_mode = :invalid)
 end
 
-@kernel function _mark_rows!(mask)
-    i, j = @index(Global, NTuple)
-    Utils.mark_active_warp!(mask, j - 1, true)
+@kernel function _mark_rows!(mask, words)
+    n = @index(Global, Linear) - 1
+    Utils.mark_active_warp!(mask, 32 * (n % words) + n ÷ words, true)
 end
 
 @testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin
@@ -486,14 +486,14 @@ end
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
 
-    # Workgroups that run at the same time mark rows in the same word
-    rows = 2^14
-    mask = Utils.allocate_sparse_warp_mask(CPU(), (32, rows, 1); block_size = 32)
-    mark_rows! = _mark_rows!(KernelAbstractions.CPU(), (32, 1), (32, rows))
+    # Work items next to each other mark rows in different words, so that threads meet in the same word
+    words = 512
+    mask = Utils.allocate_sparse_warp_mask(CPU(), (32, 32words, 1); block_size = 32)
+    mark_rows! = _mark_rows!(KernelAbstractions.CPU(), 64, 32words)
     lost_rows = map(1:20) do _
         Utils.zero_sparse_warp_mask!(mask)
-        mark_rows!(mask)
-        count(row -> !Utils.warp_is_active(mask, row), 0:rows-1)
+        mark_rows!(mask, words)
+        count(row -> !Utils.warp_is_active(mask, row), 0:32words-1)
     end
     @test all(iszero, lost_rows)
 
