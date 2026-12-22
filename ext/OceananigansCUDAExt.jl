@@ -465,44 +465,9 @@ fast_inv_cuda(a) = inv(a)
 include("cuda_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
-const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
-const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
-const CachedTableVec128 = Union{NTuple{4, Float32}, NTuple{2, Float64}}
-const CachedTableVec128Ptr = Union{Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},
-                                   Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}}
+@inline UT.table_base(A::CuDeviceArray{<:UT.CachedTableEntry, <:Any, CUDA.AS.Global}, base::Integer) = UT.packed_table_pointer(pointer(A, base))
 
-# Single base pointer + immediate-offset read-only loads for scalar and packed lookup tables
-@inline UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableScalar, N} = pointer(A, base)
-
-# Pack NTuple{2, Float32} as UInt64 so read-only cached loads emit ld.global.nc[.L2::cache_hint].b64
-@inline function UT.table_base(A::GlobalDeviceArray{NTuple{2, Float32}, N}, base::Integer) where N
-    return reinterpret(Core.LLVMPtr{UInt64, CUDA.AS.Global}, pointer(A, base))
-end
-
-@inline function UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableVec128, N}
-    return reinterpret(Core.LLVMPtr{NTuple{fieldcount(T), VecElement{eltype(T)}}, CUDA.AS.Global}, pointer(A, base))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{T, CUDA.AS.Global}, offset::Integer) where {T <: Union{Float32, Float64}}
-    return table_evict_last_load(ptr, Int(offset) + 1, Val(sizeof(T)))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{UInt64, CUDA.AS.Global}, offset::Integer)
-    bits = table_evict_last_load(ptr, Int(offset) + 1, Val(8))
-    return (reinterpret(Float32, bits % UInt32), reinterpret(Float32, (bits >> 32) % UInt32))
-end
-
-@inline function UT.table_load(ptr::CachedTableVec128Ptr, offset::Integer)
-    return map(x -> x.value, table_evict_last_load(ptr, Int(offset) + 1, Val(16)))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{NTuple{4, Float64}, CUDA.AS.Global}, offset::Integer)
-    p2 = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}, ptr)
-    i = 2 * Int(offset)
-    v₁ = table_evict_last_load(p2, i + 1, Val(16))
-    v₂ = table_evict_last_load(p2, i + 2, Val(16))
-    return (v₁[1].value, v₁[2].value, v₂[1].value, v₂[2].value)
-end
+CUDA.@device_override @inline UT.table_pointer_load(ptr::Core.LLVMPtr, index::Integer, alignment::Val) = table_evict_last_load(ptr, index, alignment)
 
 #####
 ##### CUDA graph capture
