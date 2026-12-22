@@ -12,7 +12,7 @@ using Test: @test, @test_throws, @testset
 using Oceananigans: Oceananigans, CenterField, Field, Center, Face, Bounded, Periodic, RectilinearGrid, set!
 using Oceananigans.BoundaryConditions: getbc
 using Oceananigans.Grids: with_field_layout
-using Oceananigans.Utils: PreparedInterpolation, StaticStridesOffsetArray, _interpolate, launch!
+using Oceananigans.Utils: Utils, PreparedInterpolation, StaticStridesOffsetArray, _interpolate, launch!
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
@@ -48,8 +48,8 @@ const CASES = (((26, 14, 10), (-5, -5, -5)), ((32, 8, 6), (0, 0, 0)), ((16, 8, 6
     strided = StaticStridesOffsetArray(reshape(numbered(T, prod(dims)), dims), offsets...)
     @test same_elements(lower(strided), strided)
 
-    pitched = CUDAExt.aligned_pitch_params(T, dims, offsets)
-    pitched = CUDAExt.AlignedPitchedOffsetArray(numbered(T, pitched.total_len), dims, offsets)
+    pitched = Utils.aligned_pitch_params(T, dims, offsets)
+    pitched = Utils.AlignedPitchedOffsetArray(numbered(T, pitched.total_len), dims, offsets)
     @test same_elements(lower(pitched), pitched)
     @test same_elements(lower(parent(pitched)), parent(pitched))
     alignment = row_alignment(T, typeof(layout(lower(pitched))))
@@ -57,8 +57,8 @@ const CASES = (((26, 14, 10), (-5, -5, -5)), ((32, 8, 6), (0, 0, 0)), ((16, 8, 6
     @test all(j -> sizeof(T) * (storage_index(lower(pitched), (1, j, 1)) - 1) % alignment == 0, axes(pitched, 2))
 
     for W in (32, 64)
-        blocked = CUDAExt.column_blocked_params(dims, offsets; W)
-        blocked = CUDAExt.ColumnBlockedOffsetArray(numbered(T, blocked.total_len), dims, offsets; W)
+        blocked = Utils.column_blocked_params(dims, offsets; W)
+        blocked = Utils.ColumnBlockedOffsetArray(numbered(T, blocked.total_len), dims, offsets; W)
         @test same_elements(lower(blocked), blocked)
         @test same_elements(lower(parent(blocked)), parent(blocked))
 
@@ -67,15 +67,15 @@ const CASES = (((26, 14, 10), (-5, -5, -5)), ((32, 8, 6), (0, 0, 0)), ((16, 8, 6
             @test same_elements(lower(shifted), shifted)
         end
 
-        interleaved = CUDAExt.aosoa32z_params(dims, offsets, 4; W)
-        interleaved = CUDAExt.AoSoA32zTupleArray{T, 4}(numbered(T, interleaved.total_len), dims, offsets; W)
+        interleaved = Utils.aosoa32z_params(dims, offsets, 4; W)
+        interleaved = Utils.AoSoA32zTupleArray{T, 4}(numbered(T, interleaved.total_len), dims, offsets; W)
         for slot in 1:4
-            slice = CUDAExt.field_view(interleaved, Val(slot))
+            slice = Utils.field_view(interleaved, Val(slot))
             @test same_elements(lower(slice), slice)
-            @test same_elements(CUDAExt.field_view(lower(interleaved), Val(slot)), slice)
+            @test same_elements(Utils.field_view(lower(interleaved), Val(slot)), slice)
         end
 
-        pairs = CUDAExt.AoS2ColumnBlockedOffsetArray(Vector, T, dims, offsets; W)
+        pairs = Utils.AoS2ColumnBlockedOffsetArray(Vector, T, dims, offsets; W)
         parent(pairs) .= tuple.(eachindex(parent(pairs)), 0)
         @test same_elements(lower(pairs).storage, pairs)
     end
@@ -138,7 +138,7 @@ if CUDA.functional() && canonical_arrays_enabled()
                                    topology = (Periodic, Periodic, Bounded))
             field, plane = CenterField(grid), Field{Center, Center, Nothing}(grid)
             data = field.data
-            pairs = CUDAExt.AoS2ColumnBlockedOffsetArray(CUDA.CuVector, Float32, (14, 14, 14), (-3, -3, -3))
+            pairs = Utils.AoS2ColumnBlockedOffsetArray(CUDA.CuVector, Float32, (14, 14, 14), (-3, -3, -3))
 
             arrays = (; dense = (data, CanonicalDenseField),
                         reduced = (plane, CanonicalDenseField),

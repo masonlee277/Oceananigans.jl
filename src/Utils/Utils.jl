@@ -121,5 +121,8 @@ include("tabulated_function.jl")
 include("getvalue.jl")
 include("warp_compaction.jl")
 include("gpu_runtime_hooks.jl")
+include("gpu_device_arrays.jl")
+include("gpu_layouts.jl")
+include("gpu_table_loads.jl")
 
 end # module

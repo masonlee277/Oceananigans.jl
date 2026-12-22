@@ -15,13 +15,13 @@ if isdefined(CUDA, :cuFFT)
 else
     const cuFFT = CUDA.CUFFT
 end
-using GPUArraysCore: AbstractGPUArray, allowscalar
+using GPUArraysCore: allowscalar
 using MPI: MPI
 using Base.Libc.Libdl: dllist, dlopen, dlsym
 using KernelAbstractions: KernelAbstractions, Kernel, backend, workgroupsize
 using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using KernelInterface: KernelInterface
-using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
+using OffsetArrays: AbstractOffsetArray, IdOffsetRange
 using SparseArrays: SparseMatrixCSC
 using Statistics: median
 
@@ -35,7 +35,13 @@ using Oceananigans.MultiRegion: MultiRegion as MR
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑyᵃᶠᵃ
 using Oceananigans.Solvers: Solvers as SO
 using Oceananigans.TimeSteppers: TimeSteppers
-using Oceananigans.Utils: Utils as UT, apply_regionally!, launch!
+using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitchedOffsetArray, AlignedPitchedParent3D,
+    AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoS2ColumnBlockedOffsetArray, AoSoA32zDeviceSliceArray,
+    AoSoA32zDeviceTupleArray, AoSoA32zSliceArray, AoSoA32zTupleArray, ColumnBlockedDeviceArray,
+    ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX, StaticDeviceArray,
+    adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_origin_111_elem, aligned_parent_index,
+    aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global, coarsened_byte_alignment,
+    colblock_linear_index, datatype_alignment, device_view, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
@@ -94,46 +100,14 @@ AC.architecture(::Type{CuDeviceArray}) = CUDAGPU()
 AC.architecture(::CuSparseMatrixCSC) = CUDAGPU()
 AC.array_type(::AC.GPU{CUDABackend}) = CuArray
 
-# Device array storing only a pointer; dimensions live in the type parameter S.
-struct StaticDeviceArray{T, N, S, AS} <: DenseArray{T, N}
-    ptr :: Core.LLVMPtr{T, AS}
-end
-
-StaticDeviceArray{T, N, S}(ptr::Core.LLVMPtr{T, AS}) where {T, N, S, AS} = StaticDeviceArray{T, N, S, AS}(ptr)
-
 AC.architecture(::StaticDeviceArray) = CUDAGPU()
 AC.architecture(::Type{StaticDeviceArray}) = CUDAGPU()
 
-Base.size(::StaticDeviceArray{T, N, S}) where {T, N, S} = S
-Base.IndexStyle(::Type{<:StaticDeviceArray}) = IndexLinear()
-Base.elsize(::Type{<:StaticDeviceArray{T}}) where {T} = aligned_sizeof(T)
-Base.pointer(a::StaticDeviceArray) = a.ptr
-@inline Base.pointer(a::StaticDeviceArray{T}, i::Integer) where {T} = a.ptr + (Int(i) - 1) * aligned_sizeof(T)
-Base.unsafe_convert(::Type{Core.LLVMPtr{T, AS}}, a::StaticDeviceArray{T, <:Any, <:Any, AS}) where {T, AS} = a.ptr
-Base.show(io::IO, a::StaticDeviceArray{T, N, S}) where {T, N, S} = print(io, join(S, '×'), " StaticDeviceArray{", T, "} at ", repr(UInt(a.ptr)))
-Base.show(io::IO, ::MIME"text/plain", a::StaticDeviceArray) = show(io, a)
+CUDA.@device_override @inline UT.static_arrayref(a::StaticDeviceArray{T}, i::Integer) where {T} = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
 
-@generated aligned_sizeof(::Type{T}) where {T} = Base.aligned_sizeof(T)
-@generated datatype_alignment(::Type{T}) where {T} = :(Val($(Base.datatype_alignment(T))))
-
-static_arrayref(::StaticDeviceArray, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
-static_arrayset(::StaticDeviceArray, _, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
-
-CUDA.@device_override @inline static_arrayref(a::StaticDeviceArray{T}, i::Integer) where {T} = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
-
-CUDA.@device_override @inline function static_arrayset(a::StaticDeviceArray{T}, v::T, i::Integer) where {T}
+CUDA.@device_override @inline function UT.static_arrayset(a::StaticDeviceArray{T}, v::T, i::Integer) where {T}
     Base.unsafe_store!(a.ptr, v, i, datatype_alignment(T))
     return a
-end
-
-Base.@propagate_inbounds function Base.getindex(a::StaticDeviceArray, i::Integer)
-    @boundscheck ((one(i) <= i) & (i <= length(a))) || Base.throw_boundserror(a, i)
-    return static_arrayref(a, i)
-end
-
-Base.@propagate_inbounds function Base.setindex!(a::StaticDeviceArray{T}, v, i::Integer) where {T}
-    @boundscheck ((one(i) <= i) & (i <= length(a))) || Base.throw_boundserror(a, i)
-    return static_arrayset(a, convert(T, v)::T, i)
 end
 
 Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O, <:UT.CoWPointerSwapArray}) where {T, N, S, O} =
@@ -236,7 +210,6 @@ const HAS_KA_LAUNCH_CONV   = isdefined(KernelAbstractions, :supports_launch_conv
 const HAS_KA_SKIP_BOUNDS   = isdefined(KernelAbstractions, :skip_bounds_check)
 const HAS_KA_KERNEL_FN_AS  = isdefined(KernelAbstractions, :kernel_function_as)
 const HAS_KA_EXPECTED_WG   = isdefined(KernelAbstractions, :expected_workgroupsize)
-const HAS_KA_COARSENED_IDX = isdefined(KernelAbstractions, :CoarsenedIndex)
 const HAS_CUDA_POLICY_HOOK = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :KERNEL_POLICY_HOOK)
 
 struct CUDACompileHintBackend{M <: Union{Nothing, Int}, G <: Union{Nothing, Symbol}, C <: Union{Nothing, Dims{3}}} <: KernelInterface.Backend
@@ -493,48 +466,13 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
-include("gpu_layouts.jl")
+include("cuda_layouts.jl")
 include("canonical_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
-const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
-const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
-const CachedTableVec128 = Union{NTuple{4, Float32}, NTuple{2, Float64}}
-const CachedTableVec128Ptr = Union{Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},
-                                   Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}}
+@inline UT.table_base(A::CuDeviceArray{<:UT.CachedTableEntry, <:Any, CUDA.AS.Global}, base::Integer) = UT.packed_table_pointer(pointer(A, base))
 
-# Single base pointer + immediate-offset read-only loads for scalar and packed lookup tables
-@inline UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableScalar, N} = pointer(A, base)
-
-# Pack NTuple{2, Float32} as UInt64 so read-only cached loads emit ld.global.nc[.L2::cache_hint].b64
-@inline function UT.table_base(A::GlobalDeviceArray{NTuple{2, Float32}, N}, base::Integer) where N
-    return reinterpret(Core.LLVMPtr{UInt64, CUDA.AS.Global}, pointer(A, base))
-end
-
-@inline function UT.table_base(A::GlobalDeviceArray{T, N}, base::Integer) where {T <: CachedTableVec128, N}
-    return reinterpret(Core.LLVMPtr{NTuple{fieldcount(T), VecElement{eltype(T)}}, CUDA.AS.Global}, pointer(A, base))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{T, CUDA.AS.Global}, offset::Integer) where {T <: Union{Float32, Float64}}
-    return table_evict_last_load(ptr, Int(offset) + 1, Val(sizeof(T)))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{UInt64, CUDA.AS.Global}, offset::Integer)
-    bits = table_evict_last_load(ptr, Int(offset) + 1, Val(8))
-    return (reinterpret(Float32, bits % UInt32), reinterpret(Float32, (bits >> 32) % UInt32))
-end
-
-@inline function UT.table_load(ptr::CachedTableVec128Ptr, offset::Integer)
-    return map(x -> x.value, table_evict_last_load(ptr, Int(offset) + 1, Val(16)))
-end
-
-@inline function UT.table_load(ptr::Core.LLVMPtr{NTuple{4, Float64}, CUDA.AS.Global}, offset::Integer)
-    p2 = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{Float64}}, CUDA.AS.Global}, ptr)
-    i = 2 * Int(offset)
-    v₁ = table_evict_last_load(p2, i + 1, Val(16))
-    v₂ = table_evict_last_load(p2, i + 2, Val(16))
-    return (v₁[1].value, v₁[2].value, v₂[1].value, v₂[2].value)
-end
+CUDA.@device_override @inline UT.table_pointer_load(ptr::Core.LLVMPtr, index::Integer, alignment::Val) = table_evict_last_load(ptr, index, alignment)
 
 #####
 ##### CUDA graph capture
@@ -561,30 +499,10 @@ end
 
 const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 
-function record_cuda_graph(f)
-    user_error = Ref{Any}(nothing)
-    body = () -> begin
-        try
-            f()
-        catch err
-            is_cuda_capture_error(err) || (user_error[] = err)
-            rethrow()
-        end
-        return nothing
-    end
-    graph = try
-        if CUDA_CAPTURE_HAS_MODE
-            CUDA.capture(body; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
-        else
-            CUDA.capture(body; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
-        end
-    catch err
-        isnothing(user_error[]) && is_cuda_capture_error(err) && return nothing
-        rethrow()
-    end
-    isnothing(user_error[]) || throw(user_error[])
-    return graph
-end
+const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL) :
+                                                    (; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL)
+
+record_cuda_graph(f) = UT.record_graph(f, body -> CUDA.capture(body; CUDA_CAPTURE_OPTIONS..., throw_error = false), is_cuda_capture_error)
 
 function UT.capture_graph(::CUDAGPU, f)
     graph = record_cuda_graph(f)

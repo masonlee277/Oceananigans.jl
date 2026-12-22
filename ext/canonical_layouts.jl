@@ -70,14 +70,14 @@ end
     blocked_leaf(to, a.storage, Val(W), Val(K), Val(Slot), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), Val(S), Val(O), Val(false))
 
 @inline canonical_leaf(to, a::AoSoA32zTupleArray{T, K, W}) where {T, K, W} =
-    CanonicalEncodedField(NTuple{K, T}, 3, canonical_leaf(to, field_view(a, Val(1))), InterleavedCodec{K, W}())
+    CanonicalEncodedField(NTuple{K, T}, 3, canonical_leaf(to, UT.field_view(a, Val(1))), InterleavedCodec{K, W}())
 
 @inline function canonical_leaf(to, a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
     leaf = blocked_leaf(to, a.storage, Val(W), Val(1), Val(1), Val(TZ), Val(NBX), Val(OX), Val(OY), Val(OZ), Val(S), Val(O), Val(false))
     return CanonicalEncodedField(NTuple{2, T}, 3, vector_leaf(leaf), VectorCodec())
 end
 
-@inline field_view(a::CanonicalEncodedField{NTuple{K, T}, 3, <:Any, InterleavedCodec{K, W}}, ::Val{Slot}) where {T, K, W, Slot} =
+@inline UT.field_view(a::CanonicalEncodedField{NTuple{K, T}, 3, <:Any, InterleavedCodec{K, W}}, ::Val{Slot}) where {T, K, W, Slot} =
     offset_leaf(a.storage, (Slot - 1) * W)
 
 # Offsets on top of the parent of a pitched or blocked array
