@@ -191,6 +191,9 @@ struct VerticallyImplicitDiffusionLowerDiagonal end
 struct VerticallyImplicitDiffusionDiagonal end
 struct VerticallyImplicitDiffusionUpperDiagonal end
 
+# Without diffusion, adaptive-implicit advection is explicit wherever the CFL number is small
+Solvers.identity_columns(::VerticallyImplicitDiffusionDiagonal) = true
+
 """
 $(TYPEDSIGNATURES)
 
