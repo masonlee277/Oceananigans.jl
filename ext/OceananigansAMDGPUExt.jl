@@ -10,6 +10,7 @@ using KernelAbstractions.NDIteration: StaticSize
 using KernelInterface: KernelInterface
 using SparseArrays: SparseMatrixCSC
 
+using Oceananigans.Advection: Advection as AD
 using Oceananigans.Architectures: Architectures as AC
 using Oceananigans.BoundaryConditions: BoundaryConditions as BC
 using Oceananigans.DistributedComputations: DistributedComputations as DC, Distributed
@@ -21,7 +22,12 @@ using Oceananigans.Utils: Utils as UT, StaticDeviceArray, apply_regionally!, dat
 
 const GPUVar = Union{ROCArray, Ptr}
 
+# `AEOLUS_INFRA_DISABLE=F92`, read when this extension is loaded, selects the workgroups, divisions, device arrays and
+# field layouts that all backends share, and launches without HIP graphs
+const amd_kernels_enabled = Ref(true)
+
 function __init__()
+    amd_kernels_enabled[] = "F92" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
     if AMDGPU.functional()
         @debug "ROCm-enabled GPU(s) detected:"
         for (gpu, dev) in enumerate(AMDGPU.devices())
@@ -29,9 +35,6 @@ function __init__()
         end
     end
 end
-
-# `AEOLUS_INFRA_DISABLE=F92` selects the generic workgroups and launches without HIP graphs
-wavefront_launches_enabled() = "F92" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
 
 const ROCGPU = AC.GPU{ROCBackend}
 ROCGPU() = AC.GPU(AMDGPU.ROCBackend())
@@ -112,7 +115,7 @@ const KernelAdaptor = AMDGPU.Runtime.Adaptor
 
 function Adapt.adapt_structure(to::KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
     p = Adapt.adapt(to, parent(a))
-    p isa ROCDeviceArray{T, N} && isbitstype(T) && return UT.rewrap(a, StaticDeviceArray{T, N, S}(pointer(p)))
+    amd_kernels_enabled[] && p isa ROCDeviceArray{T, N} && isbitstype(T) && return UT.rewrap(a, StaticDeviceArray{T, N, S}(pointer(p)))
     p isa UT.AlignedPitchedParent3DDev{T, S, <:Any, O} && return UT.adapt_parent_dev_to_offset(p)
     p isa UT.ColumnBlockedParent3DDev{T, <:Any, S} && return UT.adapt_colblk_parent_dev_to_offset(p, Val(O))
     return UT.rewrap(a, p)
@@ -146,7 +149,7 @@ GD.allocate_column_blocked_data(arch::ROCGPU, ::Type{FT}, Tsz::NTuple{3, Int}, o
 
 # Column blocks are as wide as a wavefront
 allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
-    UT.allocate_layout((T, dims...) -> zeros(arch, T, dims...), FT, Tsz, offsets, layout; W = KernelInterface.sub_group_size(arch.device))
+    UT.allocate_layout((T, dims...) -> zeros(arch, T, dims...), FT, Tsz, offsets, amd_kernels_enabled[] ? layout : :legacy; W = KernelInterface.sub_group_size(arch.device))
 
 #####
 ##### Kernels for wavefronts of 64 work items
@@ -154,13 +157,19 @@ allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
 
 # Each wavefront covers 64 consecutive cells along x
 @inline UT.workgroup_layout(::ROCBackend, grid_size) =
-    StaticSize(wavefront_launches_enabled() ? wavefront_workgroup(grid_size...) : UT.heuristic_workgroup(grid_size...))
+    StaticSize(amd_kernels_enabled[] ? wavefront_workgroup(grid_size...) : UT.heuristic_workgroup(grid_size...))
 
 wavefront_workgroup(Wx) = UT.heuristic_workgroup(Wx)
 wavefront_workgroup(Wx, Wy, Wz...) = Wx >= 64 && Wy > 1 ? (64, min(4, Wy)) : UT.heuristic_workgroup(Wx, Wy, Wz...)
 
 @device_override @inline UT.warp_ballot(predicate::Bool) = AMDGPU.Device.ballot(predicate)
 UT.supports_warp_compaction(::ROCGPU) = true
+
+# The division of `BackendOptimizedDivision` without a method for the backend
+struct GenericFastDivision <: UT.NewtonDivConfig end
+@inline UT.newton_div(::Type{GenericFastDivision}, a, b) = Base.FastMath.div_fast(a, b)
+
+AD.default_weno_weight_computation(::ROCGPU) = amd_kernels_enabled[] ? UT.BackendOptimizedDivision : GenericFastDivision
 
 @device_override @inline UT.newton_div(::Type{UT.BackendOptimizedDivision}, a, b) = a * fast_inv_amdgpu(b)
 @device_override @inline UT.fast_rcp_f32(x::Float32) = fast_inv_amdgpu(x)
@@ -183,7 +192,7 @@ end
 ##### HIP graph capture
 #####
 
-UT.supports_graphs(::ROCGPU) = wavefront_launches_enabled()
+UT.supports_graphs(::ROCGPU) = amd_kernels_enabled[]
 UT.is_capturing_graph(::ROCGPU) = AMDGPU.is_capturing()
 UT.graph_handle_type(::ROCGPU) = HIP.HIPGraphExec
 
