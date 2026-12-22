@@ -305,6 +305,12 @@ end
     end
 end
 
+# LLVM IR that Julia cannot parse compiles to an error
+@testset "Aligned device pointers" begin
+    p = Core.LLVMPtr{Float32, CUDA.AS.Global}(UInt(0x0000_7f00_0100_0000))
+    @test CUDAExt.assume_align_global(p, Val(32)) === p
+end
+
 @testset "AoSoA32z, AoS2ColumnBlocked, and ConstZMetricTable" begin
     dims = (16, 6, 8)
     offs = (-2, -2, -2)
