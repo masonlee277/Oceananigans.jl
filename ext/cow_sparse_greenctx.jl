@@ -59,10 +59,12 @@ function Adapt.adapt_structure(to::CUDA.KernelAdaptor, mask::UT.SparseWarpMask{<
     return UT.SparseWarpMaskDev(pointer(dev_bits), Int32(mask.nwarps), Int32(cld(mask.block_size, 32)))
 end
 
+# `nwarps` is an `Int32`, so 32 bits of an index are enough, and those of a negative one are out of bounds.
+# Without a check for the conversion, the index is computed with 32 bits, too.
 CUDA.@device_override @inline function UT.mark_active_warp!(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}},
                                                             warp_index::Integer, active::Bool)
-    wid = UInt32(warp_index)
-    wid < UInt32(mask.nwarps) || return nothing
+    wid = warp_index % UInt32
+    wid < mask.nwarps % UInt32 || return nothing
     amask = CUDA.active_mask()
     ballot = CUDA.vote_ballot_sync(amask, active)
     if ballot != zero(UInt32) && cuda_lane_id() == UInt32(trailing_zeros(ballot))
@@ -75,8 +77,8 @@ end
 
 CUDA.@device_override @inline function UT.warp_is_active(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}},
                                                          warp_index::Integer)
-    wid = UInt32(warp_index)
-    wid < UInt32(mask.nwarps) || return false
+    wid = warp_index % UInt32
+    wid < mask.nwarps % UInt32 || return false
     word_index = wid >> UInt32(5)
     bit_index = wid & UInt32(31)
     word = cuda_ldg_nc_u32(mask.ptr + Int(word_index) * 4)
