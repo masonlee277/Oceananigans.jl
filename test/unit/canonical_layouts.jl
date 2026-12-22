@@ -2,7 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: Adapt
 using CanonicalDeviceArrays: CanonicalDeviceArrays, CanonicalDenseField, CanonicalEncodedField, CanonicalLazyField,
-    CanonicalSparseField, SumOp, canonical_arrays_enabled, element_offset, reduce_dims
+    CanonicalSparseField, SumOp, canonical_arrays_enabled, element_offset, layout, reduce_dims, row_alignment,
+    rows_end_at_sectors
 using CUDA: CUDA
 using CUDA.CUDACore: CUDACore, GPUCompiler
 using KernelAbstractions: @atomic, @Const, @index, @kernel
@@ -51,6 +52,9 @@ const CASES = (((26, 14, 10), (-5, -5, -5)), ((32, 8, 6), (0, 0, 0)), ((16, 8, 6
     pitched = CUDAExt.AlignedPitchedOffsetArray(numbered(T, pitched.total_len), dims, offsets)
     @test same_elements(lower(pitched), pitched)
     @test same_elements(lower(parent(pitched)), parent(pitched))
+    alignment = row_alignment(T, typeof(layout(lower(pitched))))
+    @test alignment >= (rows_end_at_sectors() ? 64 : 128)
+    @test all(j -> sizeof(T) * (storage_index(lower(pitched), (1, j, 1)) - 1) % alignment == 0, axes(pitched, 2))
 
     for W in (32, 64)
         blocked = CUDAExt.column_blocked_params(dims, offsets; W)

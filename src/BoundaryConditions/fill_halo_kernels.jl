@@ -165,7 +165,23 @@ Adapt.adapt_structure(to, c::ParentIndices{Ny}) where Ny = ParentIndices(adapt(t
 Base.@propagate_inbounds Base.getindex(c::ParentIndices, i, j, k) = c.data[((i, j, k) .+ c.offsets)...]
 Base.@propagate_inbounds Base.setindex!(c::ParentIndices, value, i, j, k) = c.data[((i, j, k) .+ c.offsets)...] = value
 
-# `shape` holds the offsets of the data and its size in `y`, or is `nothing` if the `kernel` gets these from the data.
+# Data whose kernel also writes to the padding next to the halos
+struct PaddedRows{C}
+    data :: C
+end
+
+Adapt.adapt_structure(to, c::PaddedRows) = without_shape(adapt(to, c.data))
+
+"""
+    periodic_fill_width(arch, data, N, H)
+
+How many cells on either side of the `N` interior ones a periodic fill in `x` writes on `arch`: the halo `H`, or more if
+they complete the sectors of the memory and lie in padding that belongs to the same row of `data`.
+"""
+@inline periodic_fill_width(arch, data, N, H) = H
+
+# `shape` holds the offsets of the filled cells, the size of the data in `y` and whether the fill writes to padding, or is
+# `nothing` if the `kernel` gets the shape from the data.
 # `worksize` is `nothing` if it is part of the type of the `kernel`.
 struct PeriodicFillHalo{K, S, W, N, H}
     kernel :: K
@@ -176,7 +192,11 @@ struct PeriodicFillHalo{K, S, W, N, H}
 end
 
 @inline with_shape(c, ::Nothing) = c
-@inline with_shape(c, shape::Tuple) = ParentIndices(c, shape...)
+@inline with_shape(c, (offsets, Ny, writes_padding)::Tuple) = ParentIndices(with_padding(c, writes_padding), offsets, Ny)
+
+@inline with_padding(c, ::Val{false}) = c
+@inline with_padding(c, ::Val{true}) = PaddedRows(c)
+@inline with_padding(c::Tuple, ::Val{true}) = map(PaddedRows, c)
 
 @inline fill_periodic_halos!(c, pfh::PeriodicFillHalo{K, S, W, N, H}) where {K, S, W, N, H} =
     pfh.kernel(with_shape(c, pfh.shape), Val(N), Val(H); ndrange = pfh.worksize)
@@ -184,8 +204,9 @@ end
 @inline function fill_halo_kernel(side::WestAndEast, bc::PBC, grid, size, offset, data, reduced_dimensions)
     yz_size = periodic_size(data, 2, 3, size)
     yz_offset = periodic_offset(data, 2, 3, offset)
-    return periodic_fill_halo(side, architecture(grid), grid, data, yz_size, yz_offset,
-                              Base.size(grid, 1), halo_size(grid, 1),
+    arch, N, H = architecture(grid), Base.size(grid, 1), halo_size(grid, 1)
+    width = yz_offset == (0, 0) ? periodic_fill_width(child_architecture(arch), data, N, H) : H
+    return periodic_fill_halo(side, arch, grid, data, yz_size, yz_offset, N, width,
                               _fill_periodic_west_and_east_halo!, _fill_periodic_west_and_east_halo_linear!)
 end
 
@@ -207,7 +228,9 @@ end
 
 @inline function periodic_fill_halo(side, arch, grid, data, plane_size, plane_offset, N, H, plane_kernel!, gpu_kernel!)
     on_gpu = child_architecture(arch) isa GPU
-    shape = on_gpu && canonical_arrays_enabled() ? (OffsetArrays.offsets(data), Val(size(data, 2))) : nothing
+    padding = side isa WestAndEast ? H - halo_size(grid, 1) : 0
+    offsets = OffsetArrays.offsets(data) .- (padding, 0, 0)
+    shape = on_gpu && canonical_arrays_enabled() ? (offsets, Val(size(data, 2)), Val(padding > 0)) : nothing
     if on_gpu && plane_offset == (0, 0) && H <= N
         # H <= N keeps interior reads disjoint from halo writes across parallel halo threads
         worksize = side isa WestAndEast ? (H * plane_size[1] * plane_size[2],) : (plane_size[1], H * plane_size[2])

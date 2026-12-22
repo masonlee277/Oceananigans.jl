@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: Adapt
-using CanonicalDeviceArrays: canonical_arrays_enabled
+using CanonicalDeviceArrays: canonical_arrays_enabled, rows_end_at_sectors
 using CUDA: CUDA
 using GPUArraysCore: AbstractGPUArray
 using KernelAbstractions: KernelAbstractions, @index, @kernel
@@ -12,6 +12,7 @@ using Oceananigans: Oceananigans, CPU, Center, CenterField, Field, Periodic, Rec
                     compute!, fill_halo_regions!, interior, set!
 using Oceananigans.AbstractOperations: Average
 using Oceananigans.Architectures: architecture
+using Oceananigans.BoundaryConditions: periodic_fill_width
 using Oceananigans.Grids: Grids
 using Oceananigans.Utils: Utils, launch!
 
@@ -73,11 +74,12 @@ end
                              (Float32, (16, 8, 6), (3, 3, 3)),
                              (Float64, (20, 10, 8), (-3, -3, -3)))
         p = CUDAExt.aligned_pitch_params(FT, dims, offs)
-        @test p.SX % p.align_elems == 0
+        row_alignment = rows_end_at_sectors() ? 64 : 128
+        @test p.SX * sizeof(FT) % row_alignment == 0
         @test (p.PadHead - offs[1]) % p.align_elems == 0
 
         origin_111 = CUDAExt.aligned_origin_111_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
-        @test origin_111 % p.align_elems == 0
+        @test origin_111 * sizeof(FT) % row_alignment == 0
 
         a = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
         pa = parent(a)
@@ -536,6 +538,37 @@ end
                 @test Array(kept[4])[4:43, 4:9, 4:8] == now
             end
         end
+    end
+end
+
+@testset "Periodic fills of memory with padding [$layout, $Nx cells, halo $H]" for layout in (:aligned_pitched, :column_blocked),
+                                                                                  Nx in (32, 37, 64), H in (3, 5)
+    if CUDA.functional()
+        size_with_halos, offsets = (Nx, 7, 6) .+ 2H, (-H, -H, -H)
+        periodic_grid(arch) = RectilinearGrid(arch, Float32; size = (Nx, 7, 6), halo = (H, H, H), extent = (1, 1, 1),
+                                              topology = (Periodic, Periodic, Periodic))
+        values = reshape(collect(Float32, 1:prod(size_with_halos)), size_with_halos)
+        expected = CenterField(periodic_grid(CPU()))
+        parent(expected) .= values
+        fill_halo_regions!(expected)
+
+        data = Grids.with_field_layout(() -> Grids.allocate_field_data(Oceananigans.GPU(), Float32, size_with_halos, offsets), layout)
+        storage = Utils.active_data(parent(data)).storage
+        fill!(storage, -1)
+        copyto!(parent(data), values)
+        is_padding = Array(storage) .== -1
+        c = CenterField(periodic_grid(Oceananigans.GPU()), Float32; data)
+        fill_halo_regions!(c)
+        @test Array(parent(c)) == parent(expected)
+
+        # whole sectors are filled where they lie in the padding of the same row, and nothing else is written to
+        width = periodic_fill_width(Oceananigans.GPU(), data, Nx, H)
+        @test width == (canonical_arrays_enabled() && rows_end_at_sectors() && Nx % 8 == 0 ? 8 : H)
+        padding = Array(storage)[is_padding]
+        @test count(!=(-1), padding) == 2 * (width - H) * prod(size_with_halos[2:3])
+
+        # a view has no padding of its own
+        @test periodic_fill_width(Oceananigans.GPU(), view(c, :, :, 1:2).data, Nx, H) == H
     end
 end
 

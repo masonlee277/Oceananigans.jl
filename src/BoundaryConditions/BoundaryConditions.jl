@@ -21,7 +21,7 @@ export
     DistributedFillHalo
 
 using Adapt: Adapt, adapt
-using CanonicalDeviceArrays: CanonicalDenseField, canonical_arrays_enabled, canonical_dispatch_enabled, reduced_dims
+using CanonicalDeviceArrays: CanonicalDenseField, canonical_arrays_enabled, canonical_dispatch_enabled, reduced_dims, without_shape
 using KernelAbstractions: @index, @kernel, workgroupsize
 using KernelAbstractions.NDIteration: DynamicSize
 

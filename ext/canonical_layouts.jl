@@ -7,7 +7,8 @@
 
 using CanonicalDeviceArrays: CHECK_BOUNDS, BlockedColumnLayout, CanonicalDenseField, CanonicalEncodedField, CanonicalLazyField,
     ConstBankOp, DirectHalo, InterleavedCodec, ShapedLayout, ShiftedLayout, StridedLayout, VectorCodec,
-    canonical_arrays_enabled, column_major, dense_leaf, is_contiguous, layout, offset_leaf, reduce_dims, reduced_dims, vector_leaf
+    canonical_arrays_enabled, column_major, dense_leaf, is_contiguous, layout, offset_leaf, reduce_dims, reduced_dims,
+    row_stride, rows_end_at_sectors, sector_length, vector_leaf
 
 const DenseLeaf{T, N, L} = CanonicalDenseField{T, N, L, DirectHalo, CUDA.AS.Global}
 
@@ -87,6 +88,28 @@ const PitchedOrBlockedParent{T, S} = Union{AlignedPitchedParent3D{T, S}, ColumnB
 
 @inline canonical_leaf(to, ::UT.StaticStridesOffsetArray{T, 3, S, O}, p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}; shaped = Val(false)) where {T, W, S, TZ, NBX, OXP, OYP, OZP, O} =
     blocked_leaf(to, p.storage, Val(W), Val(1), Val(1), Val(TZ), Val(NBX), Val(OXP - O[1]), Val(OYP - O[2]), Val(OZP - O[3]), Val(S), Val(O), shaped)
+
+#####
+##### Padding of rows
+#####
+
+# How many elements after the start of a sector a row begins, or a multiple of sectors more, and how many elements on either
+# side of the row belong to no other row
+@inline row_padding(parent) = (0, 0)
+
+@inline row_padding(::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead} = (PadHead, min(PadHead, (SX - S[1]) ÷ 2))
+
+@inline row_padding(::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP}) where {T, W, S, TZ, NBX, OXP} =
+    (OXP + 1, min(OXP + 1, W * NBX - S[1] - OXP - 1))
+
+@inline function BC.periodic_fill_width(::CUDAGPU, data::AbstractOffsetArray{T, 3}, N, H) where T
+    rows_end_at_sectors() && canonical_arrays_enabled() || return H
+    sector = sector_length(T)
+    before, padding = row_padding(UT.active_data(parent(data)))
+    whole_sectors = cld(H, sector) * sector
+    ends_at_sectors = (before + H) % sector == 0 && N % sector == 0
+    return ends_at_sectors && whole_sectors <= min(N, H + padding) ? whole_sectors : H
+end
 
 #####
 ##### Constant memory

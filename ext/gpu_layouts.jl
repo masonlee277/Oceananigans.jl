@@ -144,7 +144,7 @@ function aligned_pitch_params(::Type{T}, dims::NTuple{3, Int}, offs::NTuple{3, I
     es = Base.aligned_sizeof(T)
     align_elems = max(1, align_bytes ÷ es)
     Tx, Ty, Tz = dims
-    SX = cld(Tx, align_elems) * align_elems
+    SX = row_stride(T, Tx, offs[1])
     # Guarantee (PadHead - O[1]) % align_elems == 0 so logical (1, 1, 1) lands on align_bytes
     PadHead = mod(offs[1], align_elems)
     total_len = PadHead + SX * Ty * Tz
