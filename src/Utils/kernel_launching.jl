@@ -212,7 +212,7 @@ const APPROXIMATE_MATH_IS_FIXED = Ref(false)
 """
 $(TYPEDSIGNATURES)
 
-Let GPU kernels with many divisions and powers use the approximate instructions of NVIDIA GPUs: divisions within 1 ulp,
+Let GPU kernels with many divisions and powers use the approximate instructions of NVIDIA GPUs: divisions within 2 ulp,
 other functions within about 5 ulp. By default, divisions are correctly rounded. It is an error to change this after the
 first of these kernels was launched, so that all kernels of a session have the same accuracy.
 """
