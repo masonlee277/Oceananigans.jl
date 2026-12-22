@@ -388,6 +388,7 @@ end
 end
 
 @inline TurbulenceClosures.viscosity(::FlavorOfCATKE, closure_fields) = closure_fields.κu
+TurbulenceClosures.may_read_solution(::FlavorOfCATKE) = false # its closure fields are computed before the implicit step
 @inline TurbulenceClosures.diffusivity(::FlavorOfCATKE, closure_fields, ::Val{id}) where id = closure_fields._tupled_tracer_diffusivities[id]
 
 #####

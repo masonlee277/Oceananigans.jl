@@ -8,7 +8,7 @@ using Oceananigans.Grids: Periodic, ZDirection, topology
 using Oceananigans.ImmersedBoundaries: ImmersedBoundaryCondition, ImmersedBoundaryGrid, immersed_inactive_node,
                                        immersed_peripheral_node
 using Oceananigans.Operators: Δz⁻¹
-using Oceananigans.Solvers: BatchedTridiagonalSolver, solve!, masked_multiply
+using Oceananigans.Solvers: BatchedTridiagonalSolver, load_levels, solve!, masked_multiply
 
 const IBG = ImmersedBoundaryGrid
 
@@ -256,6 +256,31 @@ end
     dbc = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     dF  = forcing_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, forcing)
     return dκ + dw + dbc + dF
+end
+
+"""
+    may_read_solution(closure)
+
+Whether the implicit step of a field with `closure` could read that field in its coefficients, or closure fields without vertical
+levels. Then its columns aren't solved in local memory.
+"""
+may_read_solution(closure) = true
+may_read_solution(::Union{Nothing, Number, Function}) = false # functions of `x, y, z, t`
+may_read_solution(closures::Union{Tuple, NamedTuple}) = any(may_read_solution, values(closures))
+
+# The implicit flux at the bottom is read in row 1, before the solution changes
+function Solvers.computes_rows_ahead(::VerticallyImplicitDiffusionLowerDiagonal, ::VerticallyImplicitDiffusionDiagonal,
+                                     ::VerticallyImplicitDiffusionUpperDiagonal, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields,
+                                     advection, w, density, top_bc, bottom_bc, immersed_bc, ϕ, forcing)
+    any(needs_implicit_solver, (top_bc, immersed_bc, forcing)) && return false
+    needs_implicit_solver(advection) && w === ϕ && return false
+    return !may_read_solution(clo)
+end
+
+@inline function Solvers.load_arguments(i, j, k₀, ::VerticallyImplicitDiffusionLowerDiagonal, args, N)
+    clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, advection, w, density, others... = args
+    K, advection, w, density = load_levels(i, j, k₀, (K, advection, w, density), ℓx, ℓy, N)
+    return (clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, advection, w, density, others...)
 end
 
 # The known w[Nz+1], nonzero with a free surface or an open top, enters the right hand side of row Nz

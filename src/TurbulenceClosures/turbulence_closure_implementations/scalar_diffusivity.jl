@@ -6,6 +6,8 @@ struct ScalarDiffusivity{TD, F, N, V, K, O} <: AbstractScalarDiffusivity{TD, F, 
     ScalarDiffusivity{TD, F, N}(ν::V, κ::K, ::Val{O}=Val(2)) where {TD, F, N, V, K, O} = new{TD, F, N, V, K, O}(ν, κ)
 end
 
+may_read_solution(closure::ScalarDiffusivity) = may_read_solution(closure.ν) || may_read_solution(closure.κ)
+
 @inline stencil_order(::ScalarDiffusivity{TD, F, N, V, K, O}) where {TD, F, N, V, K, O} = Val(O)
 
 """

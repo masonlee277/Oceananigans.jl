@@ -70,6 +70,18 @@ function AC.GPU()
     end
 end
 
+# Sweeps with local scratch are measured on compute capability 7.5 only. Other GPUs keep the scratch in global memory until they are.
+# The targets `sm_90a` and `sm_100a` accept more shared memory per block than the others, which end at the default limit.
+function SO.local_scratch_size(::CUDAGPU)
+    UT.switched_off("F11") && return 0
+    capability = CUDA.capability(CUDA.device())
+    forced = "F11" in eachsplit(get(ENV, "AEOLUS_INFRA_ENABLE", ""), ',')
+    capability == v"7.5" || forced || return 0
+    limit = capability in (v"9.0", v"10.0") ? CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN :
+                                              CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK
+    return Int(CUDA.attribute(CUDA.device(), limit))
+end
+
 function UT.versioninfo_with_gpu(::CUDAGPU)
     gpu_name = CUDA.CuDevice(0) |> CUDA.name
     return "CUDA GPU: $gpu_name"
