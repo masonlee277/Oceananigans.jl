@@ -15,12 +15,13 @@ const DenseLeaf{T, N, L} = CanonicalDenseField{T, N, L, DirectHalo, CUDA.AS.Glob
 @inline canonical_leaf(to, ::UT.StaticStridesOffsetArray{T, N, S, O}, storage; shaped = Val(all(iszero, O))) where {T, N, S, O} =
     strided_leaf(to, storage, Val(S), Val(O), shaped)
 
+# (defined before the generated functions that call it, which see only what exists when they are defined)
+offset_axes(S, O) = map((n, o) -> o+1:o+n, S, O)
+
 @inline @generated function strided_leaf(to, storage::AbstractArray{T}, ::Val{S}, ::Val{O}, shaped::Val) where {T, S, O}
     layout, origin = column_major(T, Val(S), Val(O), shaped())
     return :(dense_leaf(to, storage, $layout, DirectHalo(), Val($origin), Val($(prod(S))), Val($(offset_axes(S, O)))))
 end
-
-offset_axes(S, O) = map((n, o) -> o+1:o+n, S, O)
 
 @inline shaped_layout(layout, ::Val{Shaped}, ::Val{S}, ::Val{O}) where {Shaped, S, O} =
     Shaped || CHECK_BOUNDS ? ShapedLayout{typeof(layout), S, O}() : layout
