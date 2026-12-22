@@ -156,11 +156,11 @@ computes_rows_ahead(::AbstractArray, ::AbstractArray, ::AbstractArray, args...) 
 @inline right_hand_side(i, j, k, grid, f::Tuple, p, args) = map(f -> right_hand_side(i, j, k, grid, f, p, args), f)
 
 """
-    first_row(i, j, grid, columns, Val(Nz))
+    first_row(i, j, grid, columns)
 
 Return the diagonal and the right-hand side of row 1, and what the next rows need from it.
 """
-@inline function first_row(i, j, grid, columns::TridiagonalColumns, Nz)
+@inline function first_row(i, j, grid, columns::TridiagonalColumns)
     b, f, p, args = columns.b, columns.f, columns.p, columns.args
     return (get_coefficient(i, j, 1, grid, b, p, ZDirection(), args...), right_hand_side(i, j, 1, grid, f, p, args)), nothing
 end
@@ -231,20 +231,23 @@ end
     t = ColumnScratch(memory, lane, 1)
     ϕ★ = ϕ isa Tuple ? ntuple(n -> ColumnScratch(memory, lane, n + 1), Val(length(ϕ))) : ColumnScratch(memory, lane, 2)
 
-    (β, f¹), state = first_row(i, j, grid, columns, Val(Nz))
+    (β, f¹), state = first_row(i, j, grid, columns)
     ϕ⁻ = store_level!(i, j, 1, ϕ★, divide(f¹, β))
 
+    # The constant `Nz` only says how many rows are at the top. With constant levels the compiler would simplify the rows, fuse other products with
+    # sums than in the sweep in global memory, and unroll the way down.
+    N = size(grid, 3)
     top_levels = mod1(Nz - 1, B)
-    for k = 2:B:(Nz - top_levels)
+    for k = 2:B:(N - top_levels)
         rows, state = next_rows(i, j, k, grid, columns, state, Val(B), Val(false))
         β, ϕ⁻ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
     end
-    k = Nz - top_levels + 1
+    k = N - top_levels + 1
     rows, _ = next_rows(i, j, k, grid, columns, state, Val(top_levels), Val(true))
     _, ϕ⁺ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
-    store_level!(i, j, Nz, ϕ, ϕ⁺)
+    store_level!(i, j, N, ϕ, ϕ⁺)
 
-    for k = (size(grid, 3) - 1):-1:1 # not the constant `Nz`, with which the compiler would unroll the whole column
+    for k = (N - 1):-1:1
         ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
     end
     return nothing
