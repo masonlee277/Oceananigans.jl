@@ -1,5 +1,5 @@
 using Oceananigans: prognostic_state, restore_prognostic_state!
-using Oceananigans.Utils: time_difference_in_seconds
+using Oceananigans.Utils: switched_off, time_difference_in_seconds
 
 """
     RungeKutta3TimeStepper{FT, TG} <: AbstractTimeStepper
@@ -169,6 +169,7 @@ function time_step!(model::AbstractModel{<:RungeKutta3TimeStepper}, Δt; callbac
     cache_boundary_conditions!(model)
     substep_lagrangian_particles!(model, kernel_Δt, 3)
     rk3_substep!(model, kernel_Δt, γ³, ζ³, callbacks)
+    switched_off("F29c") && cache_previous_tendencies!(model)
 
     # Correct the third stage Δt to reduce floating point error accumulation.
     # This matters especially for Float32 (e.g., Metal GPU).
