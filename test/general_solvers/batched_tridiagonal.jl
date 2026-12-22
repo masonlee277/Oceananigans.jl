@@ -212,6 +212,37 @@ function factorized_solve_reproduces_solve(arch, FT, Nx, Ny, Nz; tridiagonal_dir
     return same
 end
 
+struct MostlyIdentityDiagonal{B}
+    values :: B
+end
+
+Adapt.adapt_structure(to, b::MostlyIdentityDiagonal) = MostlyIdentityDiagonal(adapt(to, b.values))
+Solvers.identity_columns(::MostlyIdentityDiagonal) = true
+
+@inline Solvers.get_coefficient(i, j, k, grid, b::MostlyIdentityDiagonal, p, tridiagonal_direction, args...) = @inbounds b.values[i, j, k]
+
+# Skipping the columns with identity systems does not change a bit of the solution, also when the active columns change
+function identity_columns_reproduce_solve(arch, FT, Nx, Ny, Nz)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a, b, c = zeros(arch, FT, Nx, Ny, Nz), zeros(arch, FT, Nx, Ny, Nz), zeros(arch, FT, Nx, Ny, Nz)
+    solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c)
+    factorized_solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=MostlyIdentityDiagonal(b), upper_diagonal=c, factorized=true)
+
+    return all((0, 0.02, 0.3, 1)) do active_fraction
+        active = rand(Nx, Ny) .< active_fraction
+        copyto!(a, FT.(active .* rand(FT, Nx, Ny, Nz)))
+        copyto!(b, FT.(1 .+ active .* (2 .+ rand(FT, Nx, Ny, Nz))))
+        copyto!(c, FT.(active .* rand(FT, Nx, Ny, Nz)))
+        compute_factorization!(factorized_solver)
+
+        f = on_architecture(arch, rand(FT, Nx, Ny, Nz))
+        ϕ, ψ = zeros(arch, FT, Nx, Ny, Nz), copy(f)
+        solve!(ϕ, solver, f)
+        solve!(ψ, factorized_solver, ψ)
+        Array(ϕ) == Array(ψ)
+    end
+end
+
 function multi_rhs_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; tridiagonal_direction = ZDirection(), factorized = false)
     ArrayType = array_type(arch)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
@@ -312,6 +343,10 @@ end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
             @test factorized_solve_reproduces_solve(arch, FT, 5, 6, 7; tridiagonal_direction)
+        end
+
+        for FT in float_types, (Nx, Ny, Nz) in ((37, 29, 7), (1, 37, 7), (16, 2, 1), (5, 6, 2))
+            @test identity_columns_reproduce_solve(arch, FT, Nx, Ny, Nz)
         end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection()), factorized in (false, true), num_rhs in (1, 4)

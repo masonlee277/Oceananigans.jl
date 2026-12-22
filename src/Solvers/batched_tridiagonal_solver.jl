@@ -34,6 +34,9 @@ end
 Adapt.adapt_structure(to, factors::TridiagonalFactors) =
     TridiagonalFactors(adapt(to, factors.β), adapt(to, factors.a))
 
+@inline active_chunks(factors::TridiagonalFactors) = active_chunks(factors.β)
+@inline column_background(factors::TridiagonalFactors) = TridiagonalFactors(column_background(factors.β), column_background(factors.a))
+
 function Base.summary(solver::BatchedTridiagonalSolver)
     dirstr = prettysummary(solver.tridiagonal_direction)
     return "BatchedTridiagonalSolver in $dirstr"
@@ -109,21 +112,47 @@ coefficients and solves the system that was last factored. The factorization use
 floating-point operations as the unfactored sweep, so the solution is bitwise identical to that of
 the default, `factorized = false`.
 
+For coefficients with [`identity_columns`](@ref), a `ZDirection` solver without a given `scratch` stores
+the factors of the columns that differ from the identity only.
 """
 function BatchedTridiagonalSolver(grid;
                                   lower_diagonal,
                                   diagonal,
                                   upper_diagonal,
-                                  scratch = zeros(architecture(grid), eltype(grid), worksize(grid)...),
+                                  scratch = nothing,
                                   parameters = nothing,
                                   tridiagonal_direction = ZDirection(),
                                   factorized = false)
 
-    factors = factorized ? TridiagonalFactors(similar(scratch), similar(scratch)) : nothing
+    arch = architecture(grid)
+    active_columns_only = factorized && isnothing(scratch) && tridiagonal_direction isa ZDirection &&
+                          identity_columns(diagonal) && skips_identity_columns(child_architecture(arch))
+
+    if active_columns_only
+        FT = eltype(grid)
+        N = worksize(grid)
+        chunks = column_chunks(arch, N[1], N[2])
+        scratch = ActiveColumnArray(arch, ZeroField(FT), chunks, N)
+        factors = TridiagonalFactors(ActiveColumnArray(arch, OneField(FT), chunks, N),
+                                     ActiveColumnArray(arch, ZeroField(FT), chunks, N))
+    else
+        scratch = isnothing(scratch) ? zeros(arch, eltype(grid), worksize(grid)...) : scratch
+        factors = factorized ? TridiagonalFactors(similar(scratch), similar(scratch)) : nothing
+    end
 
     return BatchedTridiagonalSolver(lower_diagonal, diagonal, upper_diagonal,
                                     scratch, grid, parameters, tridiagonal_direction, factors)
 end
+
+"""
+$(TYPEDSIGNATURES)
+
+Return whether many systems with the main diagonal `diagonal` are expected to be the identity.
+"""
+identity_columns(diagonal) = false
+
+skips_identity_columns(arch) = false
+skips_identity_columns(::Union{CPU, GPU}) = "F36" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
 
 """
 $(TYPEDSIGNATURES)
@@ -190,6 +219,13 @@ function compute_factorization!(solver::BatchedTridiagonalSolver, args...)
 
     launch_config = main_diagonal_launch_configuration(solver.tridiagonal_direction)
 
+    for chunks in active_chunks(solver.factors)
+        fill!(chunks.slots, 0)
+        launch!(architecture(solver), solver.grid, launch_config, _activate_columns!,
+                chunks, solver.a, solver.b, solver.c, solver.grid, solver.parameters, Tuple(args),
+                solver.tridiagonal_direction)
+    end
+
     launch!(architecture(solver), solver.grid, launch_config,
             compute_batched_tridiagonal_factorization_kernel!,
             solver.factors,
@@ -248,11 +284,35 @@ end
 
 @inline pivot(i, j, k, grid, factors::TridiagonalFactors, args...) = @inbounds factors.β[i, j, k]
 
+# Activate the chunk of every column whose system is not exactly the identity
+@kernel function _activate_columns!(chunks, a, b, c, grid, p, args, tridiagonal_direction)
+    i, j = @index(Global, NTuple)
+    identity_column(i, j, grid, a, b, c, p, tridiagonal_direction, args...) || activate_chunk!(chunks, i, j)
+end
+
+# Whether the system of a column is exactly the identity
+@inline function identity_column(i, j, grid, a, b, c, p, tridiagonal_direction, args...)
+    identity = get_coefficient(i, j, 1, grid, b, p, tridiagonal_direction, args...) === one(grid)
+    for k = 2:size(grid, 3)
+        aᵏ⁻¹ = get_coefficient(i, j, k-1, grid, a, p, tridiagonal_direction, args...)
+        cᵏ⁻¹ = get_coefficient(i, j, k-1, grid, c, p, tridiagonal_direction, args...)
+        bᵏ = get_coefficient(i, j, k, grid, b, p, tridiagonal_direction, args...)
+        identity &= (aᵏ⁻¹ === zero(grid)) & (cᵏ⁻¹ === zero(grid)) & (bᵏ === one(grid))
+    end
+    return identity
+end
+
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
-    compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+    if stores_column(factors.β, m₁, m₂)
+        compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+    end
 end
+
+@inline stores_column(β, m₁, m₂) = true
+@inline stores_column(β::ActiveColumnArray, m₁, m₂) = chunk_slot(β.chunks, m₁, m₂) != 0
+@inline stores_column(::OneField, m₁, m₂) = false
 
 # The forward recurrence of the sweep, without a right-hand side: stores `β`, `t`, and `a`
 @inline function compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args,
