@@ -772,3 +772,81 @@ function Adapt.adapt_structure(to, a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, 
     buf = Adapt.adapt(to, a.storage)
     return AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, typeof(buf)}(buf)
 end
+
+#####
+##### 4. Device views, transfers and allocation for any GPU
+#####
+
+# Device array of a layout whose storage starts at `ptr`
+@inline device_view(::AlignedPitchedOffsetArray{T, S, SX, O, PadHead}, ptr::Core.LLVMPtr{T, AS}) where {T, S, SX, O, PadHead, AS} =
+    adapt_parent_dev_to_offset(AlignedPitchedParent3DDev{T, S, SX, O, PadHead, AS}(ptr))
+
+@inline device_view(::AlignedPitchedParent3D{T, S, SX, O, PadHead}, ptr::Core.LLVMPtr{T, AS}) where {T, S, SX, O, PadHead, AS} =
+    AlignedPitchedParent3DDev{T, S, SX, O, PadHead, AS}(ptr)
+
+@inline device_view(::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}, ptr::Core.LLVMPtr{T, AS}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, AS} =
+    ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, AS}(ptr)
+
+@inline device_view(::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, ptr::Core.LLVMPtr{T, AS}) where {T, W, S, TZ, NBX, OXP, OYP, OZP, AS} =
+    ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP, AS}(ptr)
+
+@inline device_view(::AoSoA32zTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O}, ptr::Core.LLVMPtr{T, AS}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O, AS} =
+    AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, AS}(ptr)
+
+@inline device_view(::AoSoA32zSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}, ptr::Core.LLVMPtr{T, AS}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, AS} =
+    field_view(AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, AS}(ptr), Val(Slot))
+
+@inline device_view(::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}, ptr::Core.LLVMPtr{NTuple{2, T}, AS}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, AS} =
+    AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, AS}(reinterpret(Core.LLVMPtr{NTuple{2, VecElement{T}}, AS}, ptr))
+
+with_storage(::AlignedPitchedOffsetArray{T, S, SX, O, PadHead}, storage::A) where {T, S, SX, O, PadHead, A} =
+    AlignedPitchedOffsetArray{eltype(A), S, SX, O, PadHead, A}(storage)
+
+with_storage(::AlignedPitchedParent3D{T, S, SX, O, PadHead}, storage::A) where {T, S, SX, O, PadHead, A} =
+    AlignedPitchedParent3D{eltype(A), S, SX, O, PadHead, A}(storage)
+
+with_storage(::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}, storage::A) where {T, W, S, TZ, NBX, OX, OY, OZ, O, A} =
+    ColumnBlockedOffsetArray{eltype(A), W, S, TZ, NBX, OX, OY, OZ, O, A}(storage)
+
+with_storage(::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, storage::A) where {T, W, S, TZ, NBX, OXP, OYP, OZP, A} =
+    ColumnBlockedParent3D{eltype(A), W, S, TZ, NBX, OXP, OYP, OZP, A}(storage)
+
+for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D)
+    @eval Architectures.on_architecture(arch::Architectures.GPU, a::$Layout) = with_storage(a, on_architecture(arch, a.storage))
+end
+
+function copyto_parent_fallback!(dst::Union{AlignedPitchedParent3D, ColumnBlockedParent3D}, src::AbstractArray)
+    length(dst) == length(src) ||
+        throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
+    backend = KernelInterface.get_backend(dst.storage)
+    if backend isa KernelAbstractions.CPU
+        reshaped_src = size(src) == size(dst) ? src : reshape(src, size(dst))
+        @inbounds for k in axes(dst, 3), j in axes(dst, 2), i in axes(dst, 1)
+            dst[i, j, k] = reshaped_src[i, j, k]
+        end
+    else
+        device_src = KernelInterface.get_backend(src) == backend ? src : Adapt.adapt(backend, src)
+        dst .= size(device_src) == size(dst) ? device_src : reshape(device_src, size(dst))
+    end
+    return dst
+end
+
+for Parent in (:AlignedPitchedParent3D, :ColumnBlockedParent3D)
+    @eval begin
+        Base.copyto!(dst::$Parent, src::AbstractArray) = copyto_parent_fallback!(dst, src)
+        Base.copyto!(dst::$Parent, src::CHOLMOD.Dense) = copyto_parent_fallback!(dst, src)
+        Base.copyto!(dst::$Parent{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_parent_fallback!(dst, src)
+    end
+end
+
+# Offset array with a `layout` in memory from `allocate(T, dims...)`, with blocks of `W` columns if it is column blocked
+function allocate_layout(allocate::F, ::Type{T}, dims::NTuple{3, Int}, offsets::NTuple{3, Int}, layout::Symbol; W::Int = 32) where {F, T}
+    eligible_3d = isbitstype(T) && dims[1] > 1 && dims[2] > 1
+    if eligible_3d && layout === :column_blocked
+        return ColumnBlockedOffsetArray(allocate(T, column_blocked_params(dims, offsets; W).total_len), dims, offsets; W)
+    elseif eligible_3d && layout === :aligned_pitched
+        return AlignedPitchedOffsetArray(allocate(T, aligned_pitch_params(T, dims, offsets).total_len), dims, offsets)
+    else
+        return StaticStridesOffsetArray(allocate(T, dims...), offsets...)
+    end
+end

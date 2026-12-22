@@ -21,8 +21,8 @@ using Base.Libc.Libdl: dllist, dlopen, dlsym
 using KernelAbstractions: KernelAbstractions, Kernel, backend, workgroupsize
 using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using KernelInterface: KernelInterface
-using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
-using SparseArrays: CHOLMOD, SparseMatrixCSC
+using OffsetArrays: AbstractOffsetArray, IdOffsetRange
+using SparseArrays: SparseMatrixCSC
 using Statistics: median
 
 using Oceananigans.Advection: Advection as AD
@@ -38,11 +38,10 @@ using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitchedOffsetArray, AlignedPitchedParent3D,
     AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoS2ColumnBlockedOffsetArray, AoSoA32zDeviceSliceArray,
     AoSoA32zDeviceTupleArray, AoSoA32zSliceArray, AoSoA32zTupleArray, ColumnBlockedDeviceArray,
-    ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX,
-    StaticDeviceArray, adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem,
-    aligned_parent_index, aligned_pitch_params, aligned_sizeof, aosoa32z_base_index, apply_regionally!,
-    assume_align_global, coarsened_byte_alignment, colblock_linear_index, column_blocked_params, datatype_alignment,
-    launch!
+    ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX, StaticDeviceArray,
+    adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_parent_index,
+    aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global, coarsened_byte_alignment,
+    colblock_linear_index, datatype_alignment, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 

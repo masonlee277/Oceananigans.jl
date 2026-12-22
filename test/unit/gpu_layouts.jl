@@ -498,3 +498,33 @@ end
         @test rehinted.clustersize == (2, 1, 1)
     end
 end
+
+# Device view of a layout in host memory
+host_device_view(a) = Utils.device_view(a, reinterpret(Core.LLVMPtr{eltype(a.storage), 1}, pointer(a.storage)))
+
+same_elements(a, b) = axes(a) == axes(b) && all(I -> a[Tuple(I)...] === b[Tuple(I)...], CartesianIndices(axes(a)))
+
+@testset "Device views of the layouts for any GPU, blocks of $W columns, $FT" for W in (32, 64), FT in (Float32, Float64)
+    dims, offsets = (74, 7, 6), (-5, -2, -3)
+    p = Utils.column_blocked_params(dims, offsets; W)
+    bundle = Utils.AoSoA32zTupleArray{FT, 4}(rand(FT, 4 * p.total_len), dims, offsets; W)
+    pairs = Utils.AoS2ColumnBlockedOffsetArray(Vector, FT, dims, offsets; W)
+    pairs.storage .= tuple.(rand(FT, p.total_len), rand(FT, p.total_len))
+
+    layouts = map((:legacy, :aligned_pitched, :column_blocked)) do layout
+        a = Utils.allocate_layout((T, dims...) -> zeros(T, dims...), FT, dims, offsets, layout; W)
+        @test all(iszero, a)
+        copyto!(parent(a), rand(FT, dims))
+        a
+    end
+    @test layouts[1] isa Utils.StaticStridesOffsetArray
+    @test layouts[3] isa Utils.ColumnBlockedOffsetArray{FT, W}
+
+    for a in (layouts[2:3]..., parent(layouts[2]), parent(layouts[3]), bundle, Utils.field_view(bundle, Val(3)), pairs)
+        GC.@preserve a begin
+            device_array = host_device_view(a)
+            @test sizeof(device_array) == 8
+            @test same_elements(a, device_array)
+        end
+    end
+end

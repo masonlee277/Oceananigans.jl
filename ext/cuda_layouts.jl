@@ -11,35 +11,6 @@ const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.
 ##### 1. AlignedPitchedOffsetArray
 #####
 
-function AC.on_architecture(::CUDAGPU, a::AlignedPitchedOffsetArray{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    buf = AC.on_architecture(CUDAGPU(), a.storage)
-    return AlignedPitchedOffsetArray{T, S, SX, O, PadHead, typeof(buf)}(buf)
-end
-
-function copyto_aligned_parent_fallback!(dst::AlignedPitchedParent3D{T, S}, src::AbstractArray) where {T, S}
-    length(dst) == length(src) ||
-        throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
-    if dst.storage isa CuArray
-        src_gpu = KernelInterface.get_backend(src) isa CUDABackend ? src : Adapt.adapt(CuArray, src)
-        dst .= size(src_gpu) == S ? src_gpu : reshape(src_gpu, S)
-    else
-        src_3d = size(src) == S ? src : reshape(src, S)
-        @inbounds for kp in 1:S[3], jp in 1:S[2], ip in 1:S[1]
-            dst[ip, jp, kp] = src_3d[ip, jp, kp]
-        end
-    end
-    return dst
-end
-
-Base.copyto!(dst::AlignedPitchedParent3D, src::AbstractArray) = copyto_aligned_parent_fallback!(dst, src)
-Base.copyto!(dst::AlignedPitchedParent3D, src::CHOLMOD.Dense) = copyto_aligned_parent_fallback!(dst, src)
-Base.copyto!(dst::AlignedPitchedParent3D{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_aligned_parent_fallback!(dst, src)
-
-function AC.on_architecture(::CUDAGPU, p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    buf = AC.on_architecture(CUDAGPU(), p.storage)
-    return AlignedPitchedParent3D{T, S, SX, O, PadHead, typeof(buf)}(buf)
-end
-
 @static if HAS_CUDA_CONST_DEVICE_ARRAY
     @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:AlignedPitchedDeviceArray{T, S, SX, O, PadHead, CUDA.AS.Global}},
                                    i::Integer, j::Integer, k::Integer) where {T, S, SX, O, PadHead}
@@ -83,35 +54,6 @@ end
 #####
 ##### 2. ColumnBlockedOffsetArray
 #####
-
-function AC.on_architecture(::CUDAGPU, a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
-    buf = AC.on_architecture(CUDAGPU(), a.storage)
-    return ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, typeof(buf)}(buf)
-end
-
-function copyto_colblk_parent_fallback!(dst::ColumnBlockedParent3D{T, W, S}, src::AbstractArray) where {T, W, S}
-    length(dst) == length(src) ||
-        throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
-    if dst.storage isa CuArray
-        src_gpu = KernelInterface.get_backend(src) isa CUDABackend ? src : Adapt.adapt(CuArray, src)
-        dst .= size(src_gpu) == S ? src_gpu : reshape(src_gpu, S)
-    else
-        src_3d = size(src) == S ? src : reshape(src, S)
-        @inbounds for kp in 1:S[3], jp in 1:S[2], ip in 1:S[1]
-            dst[ip, jp, kp] = src_3d[ip, jp, kp]
-        end
-    end
-    return dst
-end
-
-Base.copyto!(dst::ColumnBlockedParent3D, src::AbstractArray) = copyto_colblk_parent_fallback!(dst, src)
-Base.copyto!(dst::ColumnBlockedParent3D, src::CHOLMOD.Dense) = copyto_colblk_parent_fallback!(dst, src)
-Base.copyto!(dst::ColumnBlockedParent3D{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_colblk_parent_fallback!(dst, src)
-
-function AC.on_architecture(::CUDAGPU, p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    buf = AC.on_architecture(CUDAGPU(), p.storage)
-    return ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, typeof(buf)}(buf)
-end
 
 @static if HAS_CUDA_CONST_DEVICE_ARRAY
     @inline function Base.getindex(c::CUDA.ConstDeviceArray{T, 3, CUDA.AS.Global, <:ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
@@ -404,15 +346,6 @@ end
 ##### 6. CUDA Field Allocators (AlignedPitched, ColBlk32z, and VMM Compression)
 #####
 
-function allocate_cuda_vector(::Type{FT}, length::Int; compressed::Bool = false) where FT
-    @static if HAS_CUDA_VMM
-        if compressed && isbitstype(FT) && length > 0
-            return CUDA.zeros_vmm(FT, length; compress = true, fallback = true)
-        end
-    end
-    return CUDA.zeros(FT, length)
-end
-
 function allocate_cuda_array(::Type{FT}, dims::Dims{N}; compressed::Bool = false) where {FT, N}
     @static if HAS_CUDA_VMM
         if compressed && isbitstype(FT) && prod(dims) > 0
@@ -422,22 +355,8 @@ function allocate_cuda_array(::Type{FT}, dims::Dims{N}; compressed::Bool = false
     return CUDA.zeros(FT, dims...)
 end
 
-function allocate_cuda_field_with_layout(::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int},
-                                         layout::Symbol, compressed::Bool) where FT
-    eligible_3d = isbitstype(FT) && Tsz[1] > 1 && Tsz[2] > 1
-    if eligible_3d && layout === :column_blocked
-        p = column_blocked_params(Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return ColumnBlockedOffsetArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, typeof(buf)}(buf)
-    elseif eligible_3d && layout === :aligned_pitched
-        p = aligned_pitch_params(FT, Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return AlignedPitchedOffsetArray{FT, p.S, p.SX, p.O, p.PadHead, typeof(buf)}(buf)
-    else
-        buf = allocate_cuda_array(FT, Tsz; compressed)
-        return UT.StaticStridesOffsetArray(buf, offsets...)
-    end
-end
+allocate_cuda_field_with_layout(::Type{FT}, Tsz, offsets, layout::Symbol, compressed::Bool) where FT =
+    UT.allocate_layout((T, dims...) -> allocate_cuda_array(T, dims; compressed), FT, Tsz, offsets, layout)
 
 function GD.allocate_field_data(arch::CUDAGPU, ::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int}) where FT
     ctx = GD.current_field_layout()
