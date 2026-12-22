@@ -212,9 +212,10 @@ const APPROXIMATE_MATH_IS_FIXED = Ref(false)
 """
 $(TYPEDSIGNATURES)
 
-Let GPU kernels with many divisions and powers use the approximate instructions of NVIDIA GPUs: divisions within 2 ulp,
-other functions within about 5 ulp. By default, divisions are correctly rounded. It is an error to change this after the
-first of these kernels was launched, so that all kernels of a session have the same accuracy.
+Let GPU kernels with many divisions and powers use the approximate instructions of NVIDIA GPUs: divisions within 2 ulp
+for normal divisors up to 2^126 (8.5e37), other functions within about 5 ulp. By default, divisions are correctly
+rounded. It is an error to change this after the first of these kernels was launched, so that all kernels of a session
+have the same accuracy.
 """
 function approximate_math!(approximate::Bool = true)
     approximate != APPROXIMATE_MATH[] && APPROXIMATE_MATH_IS_FIXED[] &&
@@ -228,7 +229,7 @@ end
 end
 
 # Compile hints for kernels with many divisions, and for kernels which also have powers, logarithms or square roots
-@inline division_hints() = (; codegen = :nvvm, prec_div = approximates_math() ? 1 : nothing)
+@inline division_hints() = (; codegen = :nvvm, prec_div = approximates_math() ? 0 : nothing)
 @inline math_hints() = (; division_hints()..., math_diet = approximates_math() ? :sfu_diet_keep_pow : :exact_0ulp)
 
 @inline function validate_maxregs(maxregs)
