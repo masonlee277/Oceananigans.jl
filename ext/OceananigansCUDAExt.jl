@@ -494,7 +494,7 @@ include("gpu_layouts.jl")
 include("canonical_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
-const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}, ShapedLeaf{T, N}}
+const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
 const CachedTableScalar = Union{Float32, Float64, NTuple{4, Float64}}
 const CachedTableVec128 = Union{NTuple{4, Float32}, NTuple{2, Float64}}
 const CachedTableVec128Ptr = Union{Core.LLVMPtr{NTuple{4, VecElement{Float32}}, CUDA.AS.Global},

@@ -5,13 +5,13 @@ using CanonicalDeviceArrays: CanonicalDeviceArrays, CanonicalDenseField, Canonic
     CanonicalSparseField, SumOp, canonical_arrays_enabled, element_offset, reduce_dims
 using CUDA: CUDA
 using CUDA.CUDACore: CUDACore, GPUCompiler
-using KernelAbstractions: @index, @kernel
-using Test: @test, @testset
+using KernelAbstractions: @atomic, @Const, @index, @kernel
+using Test: @test, @test_throws, @testset
 
 using Oceananigans: Oceananigans, CenterField, Field, Center, Face, Bounded, Periodic, RectilinearGrid, set!
 using Oceananigans.BoundaryConditions: getbc
 using Oceananigans.Grids: with_field_layout
-using Oceananigans.Utils: StaticStridesOffsetArray, launch!
+using Oceananigans.Utils: PreparedInterpolation, StaticStridesOffsetArray, _interpolate, launch!
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
@@ -153,6 +153,105 @@ if CUDA.functional() && canonical_arrays_enabled()
                     @test any(T -> T <: Family, parts(launched))
                     @test !any(is_host_or_rebuilt, parts(launched))
                 end
+            end
+        end
+    end
+end
+
+@kernel function _read_parent!(out, a)
+    I = @index(Global, NTuple)
+    @inbounds out[I...] = parent(a)[I...]
+end
+
+@kernel function _read_const_parent!(out, @Const(a))
+    I = @index(Global, NTuple)
+    @inbounds out[I...] = parent(a)[I...]
+end
+
+# Everything a kernel can learn about an array of which it doesn't know the axes
+@kernel function _read_with_axes!(out, a)
+    I = @index(Global, NTuple)
+    J = I .+ map(first, axes(a)) .- 1
+    @inbounds out[I...] = a[J...] + size(a, 1) + 100 * firstindex(a, 1) + 10000 * lastindex(a, 1) + length(a)
+end
+
+@kernel function _add_atomically!(a)
+    I = @index(Global, NTuple)
+    J = I .+ map(first, axes(a)) .- 1
+    @inbounds @atomic a[J...] += evalpoly(10, I)
+end
+
+@kernel function _add_atomically_with_logical_indices!(a)
+    i, j, k = @index(Global, NTuple)
+    @inbounds @atomic a[i, j, k] += 1
+end
+
+@kernel function _add_atomically_with_linear_index!(a)
+    n = @index(Global, Linear)
+    @inbounds @atomic a[n] += n
+end
+
+@kernel function _interpolate_table!(out, table, base, fractions)
+    n = @index(Global)
+    @inbounds out[n] = _interpolate(table, PreparedInterpolation{length(fractions), Int, eltype(fractions)}(base + n - 1, fractions))
+end
+
+@kernel function _interpolate_const_table!(out, @Const(table), base, fractions)
+    n = @index(Global)
+    @inbounds out[n] = _interpolate(table, PreparedInterpolation{length(fractions), Int, eltype(fractions)}(base + n - 1, fractions))
+end
+
+function run_kernel(kernel!, arch, worksize, args...)
+    out = zeros(arch, Float64, worksize...)
+    backend = Oceananigans.Architectures.device(arch)
+    kernel!(backend, 16)(out, args...; ndrange = worksize)
+    return Array(out)
+end
+
+if CUDA.functional() && canonical_arrays_enabled()
+    host, gpu = Oceananigans.CPU(), Oceananigans.GPU()
+    on_gpu(a) = StaticStridesOffsetArray(CUDA.CuArray(parent(a)), map(r -> first(r) - 1, axes(a))...)
+
+    @testset "Kernels see the shape and the parent of arrays with axes $ranges" for ranges in ((-2:9,), (4:9,), (1:7,), (-2:9, -1:5), (0:6, 1:3), (1:4, 1:5, 1:3))
+        a = StaticStridesOffsetArray(reshape(numbered(Float64, prod(length.(ranges))), length.(ranges)), (first.(ranges) .- 1)...)
+        for kernel! in (_read_parent!, _read_const_parent!, _read_with_axes!)
+            @test run_kernel(kernel!, gpu, size(a), on_gpu(a)) == run_kernel(kernel!, host, size(a), a)
+        end
+
+        device_a = on_gpu(a)
+        _add_atomically!(CUDA.CUDABackend(), 16)(device_a; ndrange = size(a))
+        added = [evalpoly(10, Tuple(I)) for I in CartesianIndices(size(a))]
+        @test Array(parent(device_a)) == parent(a) .+ added
+
+        fractions = ntuple(d -> d / 8, ndims(a))
+        for kernel! in (_interpolate_table!, _interpolate_const_table!)
+            @test run_kernel(kernel!, gpu, (2,), on_gpu(a), 1, fractions) == run_kernel(kernel!, host, (2,), a, 1, fractions)
+        end
+    end
+
+    @testset "Kernels that ask a field for a shape that it lost don't compile, $layout" for layout in (:legacy, :aligned_pitched, :column_blocked)
+        with_field_layout(layout) do
+            grid = RectilinearGrid(gpu, Float32; size = (8, 8, 8), halo = (3, 3, 3), extent = (1, 1, 1))
+            field = CenterField(grid)
+            for kernel! in (_read_parent!, _read_const_parent!, _read_with_axes!), a in (field, field.data)
+                @test_throws "shape_unknown_in_kernels" run_kernel(kernel!, gpu, (8, 8, 8), a)
+            end
+
+            for kernel! in (_add_atomically!, _add_atomically_with_logical_indices!, _add_atomically_with_linear_index!)
+                @test_throws "shape_unknown_in_kernels" kernel!(CUDA.CUDABackend(), 16)(field; ndrange = (8, 8, 8))
+            end
+
+            # the array below the offsets has its shape
+            set!(field, reshape(numbered(Float32, 512), 8, 8, 8))
+            @test run_kernel(_read_with_axes!, gpu, size(parent(field)), parent(field)) ==
+                  run_kernel(_read_with_axes!, host, size(parent(field)), Array(parent(field)))
+
+            for kernel! in (_add_atomically!, _add_atomically_with_linear_index!)
+                fill!(parent(field), 0)
+                expected = zeros(Float32, size(parent(field)))
+                kernel!(CUDA.CUDABackend(), 16)(parent(field); ndrange = size(expected))
+                kernel!(Oceananigans.Architectures.device(host), 16)(expected; ndrange = size(expected))
+                @test Array(parent(field)) == expected
             end
         end
     end

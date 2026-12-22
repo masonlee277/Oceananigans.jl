@@ -7,12 +7,12 @@
 
 using CanonicalDeviceArrays: CHECK_BOUNDS, BlockedColumnLayout, CanonicalDenseField, CanonicalEncodedField, CanonicalLazyField,
     ConstBankOp, DirectHalo, InterleavedCodec, ShapedLayout, ShiftedLayout, StridedLayout, VectorCodec,
-    canonical_arrays_enabled, column_major, dense_leaf, offset_leaf, reduce_dims, reduced_dims, vector_leaf
+    canonical_arrays_enabled, column_major, dense_leaf, is_contiguous, layout, offset_leaf, reduce_dims, reduced_dims, vector_leaf
 
 const DenseLeaf{T, N, L} = CanonicalDenseField{T, N, L, DirectHalo, CUDA.AS.Global}
 
-# An array without offsets, such as a lookup table, keeps its shape, which the kernels that use it ask for
-@inline canonical_leaf(to, ::UT.StaticStridesOffsetArray{T, N, S, O}, storage; shaped = Val(all(iszero, O))) where {T, N, S, O} =
+# Kernels ask coordinates and lookup tables for their shape: arrays with one or two dimensions, or without offsets
+@inline canonical_leaf(to, ::UT.StaticStridesOffsetArray{T, N, S, O}, storage; shaped = Val(N < 3 || all(iszero, O))) where {T, N, S, O} =
     strided_leaf(to, storage, Val(S), Val(O), shaped)
 
 # (defined before the generated functions that call it, which see only what exists when they are defined)
@@ -161,3 +161,12 @@ with_shape(field) = field
 with_shape(field::FD.Field) = canonical_arrays_enabled() ? WithShape(field.data) : field
 
 const ShapedLeaf{T, N} = DenseLeaf{T, N, <:ShapedLayout{<:StridedLayout}}
+
+# Lookup tables are read with linear indices that start at one, whatever the axes of the array are
+@inline UT.table_base(table::CUDA.ConstDeviceArray{T, N, CUDA.AS.Global, <:ShapedLeaf{T, N}}, base) where {T, N} = (parent(table), base)
+
+@inline function UT.table_base(table::ShapedLeaf{T, N}, base) where {T, N}
+    elements = parent(table)
+    is_contiguous(layout(elements)) || return (elements, base)
+    return UT.table_base(CuDeviceArray{T, N, CUDA.AS.Global}(pointer(elements), size(elements)), base)
+end
