@@ -7,6 +7,11 @@ const HAS_CUDA_CONST_DEVICE_ARRAY = isdefined(CUDA, :ConstDeviceArray)
 const HAS_CUDA_ALIAS_HOOKS = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :alias_pointer_offset)
 const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :alias_streaming_aligned)
 
+for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D,
+               :AoSoA32zTupleArray, :AoSoA32zSliceArray, :AoS2ColumnBlockedOffsetArray)
+    @eval Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::$Layout) = device_view(a, pointer(Adapt.adapt(to, a.storage)))
+end
+
 #####
 ##### 1. AlignedPitchedOffsetArray
 #####
@@ -38,19 +43,6 @@ const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.
     end
 end
 
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               a::AlignedPitchedOffsetArray{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
-    p = Adapt.adapt(to, a.storage)
-    ptr_000 = p.ptr + aligned_origin_000_elem(Val(S), Val(SX), Val(O), Val(PadHead)) * aligned_sizeof(T)
-    return AlignedPitchedDeviceArray{T, S, SX, O, PadHead, CUDA.AS.Global}(ptr_000)
-end
-
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               p::AlignedPitchedParent3D{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
-    dev = Adapt.adapt(to, p.storage)
-    return AlignedPitchedParent3DDev{T, S, SX, O, PadHead, CUDA.AS.Global}(dev.ptr)
-end
-
 #####
 ##### 2. ColumnBlockedOffsetArray
 #####
@@ -69,18 +61,6 @@ end
         lin = colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OXP), Val(OYP), Val(OZP), ip, jp, kp)
         return CUDA.unsafe_cached_load(a.ptr, lin, datatype_alignment(T))
     end
-end
-
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
-    p = Adapt.adapt(to, a.storage)
-    return ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
-end
-
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    dev = Adapt.adapt(to, p.storage)
-    return ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP, CUDA.AS.Global}(dev.ptr)
 end
 
 #####
@@ -107,19 +87,6 @@ end
     end
 end
 
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               a::AoSoA32zTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O}
-    p = Adapt.adapt(to, a.storage)
-    return AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
-end
-
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               a::AoSoA32zSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}
-    p = Adapt.adapt(to, a.storage)
-    ptr_slot = p.ptr + (Slot - 1) * W * aligned_sizeof(T)
-    return AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(ptr_slot)
-end
-
 @static if HAS_CUDA_CONST_DEVICE_ARRAY
     @inline function Base.getindex(c::CUDA.ConstDeviceArray{NTuple{2, T}, 3, CUDA.AS.Global, <:AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}},
                                    i::Integer, j::Integer, k::Integer) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
@@ -128,13 +95,6 @@ end
         v = CUDA.unsafe_cached_load(a.ptr, lin, Val(2 * aligned_sizeof(T)))
         return (v[1].value, v[2].value)
     end
-end
-
-function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
-                               a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{NTuple{2, T}, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
-    p = Adapt.adapt(to, a.storage)
-    vptr = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{T}}, CUDA.AS.Global}, p.ptr)
-    return AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(vptr)
 end
 
 #####

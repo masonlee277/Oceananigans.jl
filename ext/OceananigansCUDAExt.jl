@@ -41,7 +41,7 @@ using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitched
     ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX, StaticDeviceArray,
     adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_parent_index,
     aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global, coarsened_byte_alignment,
-    colblock_linear_index, datatype_alignment, launch!
+    colblock_linear_index, datatype_alignment, device_view, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
