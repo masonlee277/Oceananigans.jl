@@ -252,3 +252,43 @@ end
         @test all(isapprox(p, s; atol = eps(eltype(p)), rtol = sqrt(eps(eltype(p)))))
     end
 end
+
+# A stratified fluid beneath a wavy free surface, so that the pressure gradient depends on the slope of the z-star levels
+function zstar_wave_test(arch; timestepper)
+    grid = RectilinearGrid(arch, size = (32, 32, 5), x = (0, 4e5), y = (0, 3e5), halo = (4, 4, 4),
+                           z = MutableVerticalDiscretization([-4000, -2500, -1500, -700, -200, 0]),
+                           topology = (Periodic, Bounded, Bounded))
+
+    model = HydrostaticFreeSurfaceModel(grid; tracers = :b, buoyancy = BuoyancyTracer(), timestepper,
+                                        coriolis = FPlane(f = 1e-4),
+                                        free_surface = SplitExplicitFreeSurface(grid; substeps = 30))
+
+    ηᵢ(x, y, z) = sin(2π * x / 4e5) * cos(π * y / 3e5) / 10
+    set!(model, η = ηᵢ, b = (x, y, z) -> 1e-5 * z)
+
+    for _ in 1:4
+        time_step!(model, 60)
+    end
+
+    return model
+end
+
+@testset "z-star pressure gradient at rank edges on $(timestepper)" for timestepper in (:QuasiAdamsBashforth2, :SplitRungeKutta3)
+    for arch in archs
+        (arch.partition.x isa Fractional || arch.partition.y isa Fractional) && continue
+
+        ms = zstar_wave_test(child_architecture(arch); timestepper)
+        mp = zstar_wave_test(arch; timestepper)
+        cpu_arch = cpu_architecture(arch)
+
+        for (s, p) in ((ms.velocities.u, mp.velocities.u),
+                       (ms.velocities.v, mp.velocities.v),
+                       (ms.tracers.b, mp.tracers.b),
+                       (ms.free_surface.displacement, mp.free_surface.displacement))
+
+            p = interior(on_architecture(cpu_arch, p))
+            s = partition(interior(on_architecture(CPU(), s)), cpu_arch, size(p))
+            @test p == s
+        end
+    end
+end

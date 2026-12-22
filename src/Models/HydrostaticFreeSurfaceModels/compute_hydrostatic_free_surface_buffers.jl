@@ -1,7 +1,9 @@
+using Oceananigans: instantiated_location
+using Oceananigans.BoundaryConditions: _fill_bottom_and_top_halo!
 using Oceananigans.DistributedComputations: AsynchronousDistributed, Distributed, DistributedGrid,
                                             synchronize_communication!
 using Oceananigans.Grids: XFlatGrid, YFlatGrid, halo_size
-using Oceananigans.ImmersedBoundaries: CellMaps
+using Oceananigans.ImmersedBoundaries: CellMaps, MutableGridOfSomeKind
 using Oceananigans.Models.NonhydrostaticModels: buffer_parameters, buffer_tendency_kernel_parameters,
                                                 buffer_κ_kernel_parameters
 
@@ -39,6 +41,7 @@ function complete_communication_and_compute_momentum_buffer!(model::HydrostaticF
 
     compute_buoyancy_gradients!(model.buoyancy, grid, model.tracers, parameters = volume_params)
     update_hydrostatic_pressure!(model.pressure.pHY′, arch, grid, model.buoyancy, model.tracers, model.pressure.top_pressure; parameters = surface_params)
+    fill_vertical_pressure_halos!(model.pressure.pHY′, arch, grid, surface_params)
     compute_closure_fields!(model.closure_fields, model.closure, model; parameters = κ_params)
 
     fill_halo_regions!(model.closure_fields; only_local_halos=true)
@@ -46,6 +49,24 @@ function complete_communication_and_compute_momentum_buffer!(model::HydrostaticF
     # parameters for communicating North / South / East / West side
     @apply_regionally compute_momentum_buffer_contributions!(grid, arch, model)
 
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Fill the halos of the hydrostatic pressure `pHY′` below and above the columns in `parameters` on distributed
+grids with a moving vertical coordinate.
+
+The horizontal pressure gradient on such grids includes a vertical derivative in both neighboring columns,
+of which one can lie in a horizontal halo. `fill_halo_regions!` fills only the vertical halos of interior columns.
+"""
+fill_vertical_pressure_halos!(pHY′, arch, grid, parameters) = nothing
+
+function fill_vertical_pressure_halos!(pHY′, arch::Distributed, grid::MutableGridOfSomeKind, parameters)
+    (; bottom, top) = pHY′.boundary_conditions
+    launch!(arch, grid, parameters, _fill_bottom_and_top_halo!,
+            pHY′.data, bottom, top, instantiated_location(pHY′), grid, ())
     return nothing
 end
 
@@ -90,9 +111,8 @@ $(TYPEDSIGNATURES)
 Complete halo communication and compute tracer tendencies in buffer regions for distributed grids.
 
 This function is called after interior tracer tendencies are computed to:
-1. synchronize halo communication for transport velocities and free surface,
-2. update the vertical transport velocities in buffer regions, and
-3. compute the tracer tendencies in cells that depend on halo data.
+1. synchronize halo communication for velocities and free surface, and
+2. compute the tracer tendencies in cells that depend on halo data.
 """
 function complete_communication_and_compute_tracer_buffer!(model::HydrostaticFreeSurfaceModel, ::DistributedGrid, ::AsynchronousDistributed)
     grid = model.grid
