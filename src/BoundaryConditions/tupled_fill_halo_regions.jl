@@ -47,13 +47,22 @@ for fill_halo! in (:_fill_west_halo!, :_fill_east_halo!, :_fill_south_halo!, :_f
 end
 
 for fill_periodic_halo! in (:fill_periodic_west_and_east_halo!, :fill_periodic_south_and_north_halo!, :fill_periodic_bottom_and_top_halo!)
-    @eval @inline function $fill_periodic_halo!(i, j, c::Tuple, offsets, ::Val{N}, ::Val{H}) where {N, H}
-        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, c[n], offsets, Val(N), Val(H))), Val(length(c)))
+    @eval @inline function $fill_periodic_halo!(i, j, c::Tuple, ::Val{N}, ::Val{H}) where {N, H}
+        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, c[n], Val(N), Val(H))), Val(length(c)))
         return nothing
     end
 
-    @eval @inline function $fill_periodic_halo!(i, j, k, c::Tuple, offsets, ::Val{N}, ::Val{H}) where {N, H}
-        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], offsets, Val(N), Val(H))), Val(length(c)))
+    @eval @inline function $fill_periodic_halo!(i, j, k, c::Tuple, ::Val{N}, ::Val{H}) where {N, H}
+        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], Val(N), Val(H))), Val(length(c)))
         return nothing
     end
+
+    @eval @inline $fill_periodic_halo!(i, j, c::ParentIndices{<:Any, <:Tuple}, ::Val{N}, ::Val{H}) where {N, H} =
+        $fill_periodic_halo!(i, j, each_with_offsets(c), Val(N), Val(H))
+
+    @eval @inline $fill_periodic_halo!(i, j, k, c::ParentIndices{<:Any, <:Tuple}, ::Val{N}, ::Val{H}) where {N, H} =
+        $fill_periodic_halo!(i, j, k, each_with_offsets(c), Val(N), Val(H))
 end
+
+@inline each_with_offsets(c::ParentIndices{Ny, C}) where {Ny, C <: Tuple} =
+    ntuple(n -> (@inline; ParentIndices(c.data[n], c.offsets, Val(Ny))), Val(fieldcount(C)))
