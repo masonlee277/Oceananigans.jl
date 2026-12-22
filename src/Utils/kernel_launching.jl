@@ -442,17 +442,15 @@ end
 
     location = Oceananigans.instantiated_location(first(kernel_args))
 
-    kernel, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
-                                        location,
-                                        reduced_dimensions,
-                                        workgroup,
-                                        always_inline,
-                                        fastmath,
-                                        maxregs,
-                                        codegen,
-                                        clustersize)
-
-    loop! = kernel_versions(kernel, kernel_args)
+    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
+                                       location,
+                                       reduced_dimensions,
+                                       workgroup,
+                                       always_inline,
+                                       fastmath,
+                                       maxregs,
+                                       codegen,
+                                       clustersize)
 
     # Don't launch kernels with no size
     if length(worksize) > 0
@@ -470,9 +468,6 @@ end
 
     return nothing
 end
-
-# Extended for arguments that a kernel is compiled for in more than one version
-@inline kernel_versions(kernel, kernel_args) = kernel
 
 # `:xyz` and `:xy` launch over the corresponding active cells map of `grid`, if it has one
 @inline possibly_load_active_cells_map(grid, workspec, exclude_periphery) = workspec
