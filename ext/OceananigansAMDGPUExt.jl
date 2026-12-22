@@ -1,9 +1,12 @@
 module OceananigansAMDGPUExt
 
-using AMDGPU: AMDGPU, ROCArray, ROCBackend
+using Adapt: Adapt
+using AMDGPU: AMDGPU, ROCArray, ROCBackend, ROCDeviceArray
+using AMDGPU.Device: @device_override
 using AMDGPU.rocSPARSE: ROCSparseMatrixCSC
 using AbstractFFTs: plan_fft!, plan_ifft!
 using KernelAbstractions: KernelAbstractions
+using KernelInterface: KernelInterface
 using SparseArrays: SparseMatrixCSC
 
 using Oceananigans.Architectures: Architectures as AC
@@ -13,7 +16,7 @@ using Oceananigans.Fields: Fields as FD, Field
 using Oceananigans.Grids: Grids as GD
 using Oceananigans.MultiRegion: MultiRegion as MR
 using Oceananigans.Solvers: Solvers as SO
-using Oceananigans.Utils: Utils as UT, apply_regionally!
+using Oceananigans.Utils: Utils as UT, StaticDeviceArray, apply_regionally!, datatype_alignment
 
 const GPUVar = Union{ROCArray, Ptr}
 
@@ -34,6 +37,8 @@ AC.device!(::ROCGPU, i) = AMDGPU.device_id!(i + 1) # AMD devices are numbered 1.
 
 AC.architecture(::ROCArray) = ROCGPU()
 AC.architecture(::Type{ROCArray}) = ROCGPU()
+AC.architecture(::ROCDeviceArray) = ROCGPU()
+AC.architecture(::Type{ROCDeviceArray}) = ROCGPU()
 AC.architecture(::ROCSparseMatrixCSC) = ROCGPU()
 AC.array_type(::AC.GPU{ROCBackend}) = ROCArray
 
@@ -94,5 +99,49 @@ end
 
 @inline UT.sync_device!(::ROCGPU)     = AMDGPU.synchronize()
 @inline UT.sync_device!(::ROCBackend) = AMDGPU.synchronize()
+
+#####
+##### Static device arrays and field layouts
+#####
+
+const KernelAdaptor = AMDGPU.Runtime.Adaptor
+
+function Adapt.adapt_structure(to::KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
+    p = Adapt.adapt(to, parent(a))
+    p isa ROCDeviceArray{T, N} && isbitstype(T) && return UT.rewrap(a, StaticDeviceArray{T, N, S}(pointer(p)))
+    p isa UT.AlignedPitchedParent3DDev{T, S, <:Any, O} && return UT.adapt_parent_dev_to_offset(p)
+    p isa UT.ColumnBlockedParent3DDev{T, <:Any, S} && return UT.adapt_colblk_parent_dev_to_offset(p, Val(O))
+    return UT.rewrap(a, p)
+end
+
+for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D,
+               :AoSoA32zTupleArray, :AoSoA32zSliceArray, :AoS2ColumnBlockedOffsetArray)
+    @eval Adapt.adapt_structure(to::KernelAdaptor, a::UT.$Layout) = UT.device_view(a, pointer(Adapt.adapt(to, a.storage)))
+end
+
+# These device arrays hold only a pointer, so converting them again leaves them as they are
+for DeviceArray in (:AlignedPitchedDeviceArray, :ColumnBlockedDeviceArray, :AoSoA32zDeviceTupleArray,
+                    :AoSoA32zDeviceSliceArray, :AoS2ColumnBlockedDeviceArray)
+    @eval Adapt.adapt_structure(::KernelAdaptor, a::UT.$DeviceArray) = a
+end
+
+@device_override AC.architecture(::StaticDeviceArray) = ROCGPU()
+@device_override @inline UT.static_arrayref(a::StaticDeviceArray{T}, i::Integer) where T = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
+@device_override @inline UT.static_arrayset(a::StaticDeviceArray{T}, v::T, i::Integer) where T = (Base.unsafe_store!(a.ptr, v, i, datatype_alignment(T)); a)
+
+@inline UT.table_base(A::ROCDeviceArray{<:UT.CachedTableEntry, <:Any, AMDGPU.Device.AS.Global}, base::Integer) = UT.packed_table_pointer(pointer(A, base))
+
+function GD.allocate_field_data(arch::ROCGPU, ::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int}) where FT
+    context = GD.current_field_layout()
+    layout = isnothing(context) || context.layout === :default ? GD.gpu_layout_mode() : context.layout
+    return allocate_roc_layout(arch, FT, Tsz, offsets, layout)
+end
+
+GD.allocate_column_blocked_data(arch::ROCGPU, ::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int}; compressed::Bool = false) where FT =
+    allocate_roc_layout(arch, FT, Tsz, offsets, :column_blocked)
+
+# Column blocks are as wide as a wavefront
+allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
+    UT.allocate_layout((T, dims...) -> zeros(arch, T, dims...), FT, Tsz, offsets, layout; W = KernelInterface.sub_group_size(arch.device))
 
 end # module

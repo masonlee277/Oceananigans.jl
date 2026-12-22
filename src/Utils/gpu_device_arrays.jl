@@ -17,8 +17,8 @@ Base.show(io::IO, ::MIME"text/plain", a::StaticDeviceArray) = show(io, a)
 @generated aligned_sizeof(::Type{T}) where {T} = Base.aligned_sizeof(T)
 @generated datatype_alignment(::Type{T}) where {T} = :(Val($(Base.datatype_alignment(T))))
 
-static_arrayref(::StaticDeviceArray, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
-static_arrayset(::StaticDeviceArray, _, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
+static_arrayref(::StaticDeviceArray, ::Integer) = error("StaticDeviceArray can only be indexed in a GPU kernel")
+static_arrayset(::StaticDeviceArray, _, ::Integer) = error("StaticDeviceArray can only be indexed in a GPU kernel")
 
 Base.@propagate_inbounds function Base.getindex(a::StaticDeviceArray, i::Integer)
     @boundscheck ((one(i) <= i) & (i <= length(a))) || Base.throw_boundserror(a, i)
