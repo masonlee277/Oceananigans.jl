@@ -136,6 +136,9 @@ Base.@propagate_inbounds function Base.setindex!(a::StaticDeviceArray{T}, v, i::
     return static_arrayset(a, convert(T, v)::T, i)
 end
 
+Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O, <:UT.CoWPointerSwapArray}) where {T, N, S, O} =
+    Adapt.adapt_structure(to, UT.rewrap(a, UT.active_data(parent(a))))
+
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
     canonical_arrays_enabled() && parent(a) isa PitchedOrBlockedParent{T, S} && return canonical_leaf(to, a, parent(a))
     p = Adapt.adapt(to, parent(a))
@@ -1552,8 +1555,9 @@ function async_field_supported(grid, field)
     field isa FD.Field || return false
     field.indices === (Colon(), Colon(), Colon()) || return false
     (field.grid === grid || (GD.halo_size(field.grid) == GD.halo_size(grid) && field.grid == grid)) || return false
-    return field.data isa UT.StaticStridesOffsetArray{<:Union{Float32, Float64}, 3, <:Any, <:Any, <:CuArray} ||
-           field.data isa AlignedPitchedOffsetArray{<:Union{Float32, Float64}, <:Any, <:Any, <:Any, <:Any, <:CuArray}
+    storage = UT.active_data(parent(field.data))
+    return storage isa CuArray{<:Union{Float32, Float64}, 3} ||
+           storage isa AlignedPitchedParent3D{<:Union{Float32, Float64}, <:Any, <:Any, <:Any, <:Any, <:CuArray}
 end
 
 function async_horizontal_tile_supported(grid, scheme, c)

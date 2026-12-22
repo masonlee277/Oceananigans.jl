@@ -3,14 +3,17 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 using Adapt: Adapt
 using CanonicalDeviceArrays: canonical_arrays_enabled
 using CUDA: CUDA
-using KernelAbstractions: KernelAbstractions
+using GPUArraysCore: AbstractGPUArray
+using KernelAbstractions: KernelAbstractions, @index, @kernel
 using OffsetArrays: OffsetArrays
 using Test: @test, @test_throws, @testset, detect_ambiguities
 
-using Oceananigans: Oceananigans, CPU, Center, CenterField, Periodic, RectilinearGrid,
-                    fill_halo_regions!, interior, set!
+using Oceananigans: Oceananigans, CPU, Center, CenterField, Field, Periodic, RectilinearGrid,
+                    compute!, fill_halo_regions!, interior, set!
+using Oceananigans.AbstractOperations: Average
+using Oceananigans.Architectures: architecture
 using Oceananigans.Grids: Grids
-using Oceananigans.Utils: Utils
+using Oceananigans.Utils: Utils, launch!
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
@@ -474,6 +477,102 @@ end
     @test_throws DimensionMismatch Utils.cow_copy_parent!(u_other, u)
 
     @test_throws ArgumentError Utils.prepare_write!(u; overwrite_mode = :invalid)
+end
+
+@kernel function _store_index!(c, step)
+    i, j, k = @index(Global, NTuple)
+    @inbounds c[i, j, k] = i + 10j + 100k + 1000step
+end
+
+@testset "Fields that share memory with their start state [$layout]" for layout in (:aligned_pitched, :column_blocked)
+    if CUDA.functional()
+        grid = RectilinearGrid(Oceananigans.GPU(); size = (40, 6, 5), halo = (3, 3, 3), extent = (1, 1, 1))
+        offsets, size_with_halos = (-3, -3, -3), (46, 12, 11)
+        data = Grids.with_field_layout(() -> Grids.allocate_field_data(Oceananigans.GPU(), Float32, size_with_halos, offsets), layout)
+        @test data isa Utils.StaticStridesOffsetArray
+        switched_off = withenv("AEOLUS_INFRA_DISABLE" => "F10,F16") do
+            Grids.with_field_layout(() -> Grids.allocate_field_data(Oceananigans.GPU(), Float32, size_with_halos, offsets), layout)
+        end
+        @test !(switched_off isa Utils.StaticStridesOffsetArray)
+        @test typeof(CUDA.cudaconvert(switched_off)) === typeof(CUDA.cudaconvert(data))
+
+        u, u0 = map(p -> Utils.rewrap(data, p), Utils.cow_pair(parent(data), zero(parent(data))))
+        interior(a) = view(parent(a), 4:43, 4:9, 4:8)
+        interior(u) .= 1
+        Utils.cow_copy_parent!(parent(u0), parent(u))
+
+        # both are the same buffer until one of them is written to, and are passed to kernels like an array without a partner
+        @test CUDA.cudaconvert(u0) === CUDA.cudaconvert(u)
+        @test typeof(CUDA.cudaconvert(u)) === typeof(CUDA.cudaconvert(data))
+        Utils.prepare_write!(parent(u))
+        @test CUDA.cudaconvert(u0) !== CUDA.cudaconvert(u)
+        interior(u) .= 2
+        @test all(==(1), Array(interior(u0))) && all(==(2), Array(interior(u)))
+
+        # a reduction reads the buffer in use, whether it is shared or not (the sums are exact in Float32)
+        values = Float32[i + 10j + 100k for i in 1:40, j in 1:6, k in 1:5]
+        c, c0 = CenterField(grid, Float32; data = u), CenterField(grid, Float32; data = u0)
+        horizontal_average(c) = Array(parent(compute!(Field(Average(c, dims = (1, 2))))))[1, 1, 4:8]
+        expected = vec(sum(values; dims = (1, 2))) ./ 240
+        set!(c, values)
+        @test horizontal_average(c) ≈ expected
+        @test horizontal_average(c0) ≈ ones(5)
+        Utils.cow_copy_parent!(parent(u0), parent(u))
+        @test horizontal_average(c0) ≈ expected
+
+        # what a callback or an output writer keeps before a time loop shows the present values after every exchange
+        views(c) = (Oceananigans.interior(c), Oceananigans.interior(c, :, :, 2), Oceananigans.interior(view(c, :, :, 2)), parent(c))
+        kept, kept0 = views(c), views(c0)
+        for step in 1:3
+            Utils.cow_copy_parent!(parent(u0), parent(u))
+            Utils.prepare_write!(parent(u))
+            launch!(architecture(grid), grid, :xyz, _store_index!, c, step)
+            present, start = (Array(Oceananigans.interior(x)) for x in (c, c0))
+            @test present == Float32[i + 10j + 100k + 1000step for i in 1:40, j in 1:6, k in 1:5]
+            @test start == (step == 1 ? values : present .- 1000)
+            for (kept, now) in ((kept, present), (kept0, start))
+                @test Array(kept[1]) == now
+                @test Array(kept[2]) == Array(kept[3])[:, :, 1] == now[:, :, 2]
+                @test Array(kept[4])[4:43, 4:9, 4:8] == now
+            end
+        end
+    end
+end
+
+@testset "Views of a pointer swap array on the GPU" begin
+    if CUDA.functional()
+        u, u0 = Utils.cow_pair(CUDA.CuArray(Float32[1 2; 3 4]), CUDA.zeros(Float32, 2, 2))
+        @test u isa AbstractGPUArray && u isa Utils.CoWPointerSwapArray
+        window = view(u, :, 1)
+        @test Array(window) == Float32[1, 3]
+
+        # a view that is written to does not change the array that shares the buffer
+        Utils.cow_copy_parent!(u0, u)
+        view(u, :, 2) .= 5
+        @test Array(u) == Float32[1 5; 3 5]
+        @test Array(u0) == Float32[1 2; 3 4]
+
+        # fields that share a buffer overlap, and a broadcast then reads from a copy
+        Utils.cow_copy_parent!(u0, u)
+        @test Base.mightalias(u, u0)
+        @test Base.unaliascopy(u) isa typeof(u)
+        @test !Base.mightalias(u, Base.unaliascopy(u))
+
+        # a broadcast into one of its arguments, and a copy of both that still share a buffer
+        u .*= 2
+        @test Array(u) == Float32[2 10; 6 10]
+        @test Array(u0) == Float32[1 5; 3 5]
+        Utils.cow_copy_parent!(u0, u)
+        v, v0 = deepcopy((u, u0))
+        @test v.active === v0.active && v.active !== u.active
+        @test Array(v) == Array(u)
+
+        # an earlier view sees the new contents
+        copyto!(u, Float32[6 7; 8 9])
+        @test Array(window) == Float32[6, 8]
+        @test sum(view(u, 2, :)) == 17
+    end
+    @test !(first(Utils.cow_pair(zeros(2), zeros(2))) isa AbstractGPUArray)
 end
 
 @testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin

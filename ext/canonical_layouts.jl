@@ -154,7 +154,7 @@ end
 Base.size(a::WithShape) = size(a.array)
 Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::WithShape) = shaped_leaf(to, a.array)
 
-shaped_leaf(to, a::UT.StaticStridesOffsetArray) = canonical_leaf(to, a, parent(a); shaped = Val(true))
+shaped_leaf(to, a::UT.StaticStridesOffsetArray) = canonical_leaf(to, a, UT.active_data(parent(a)); shaped = Val(true))
 shaped_leaf(to, a::AlignedPitchedOffsetArray) = canonical_leaf(to, a; shaped = Val(true))
 
 with_shape(field) = field

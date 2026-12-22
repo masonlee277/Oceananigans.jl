@@ -102,13 +102,7 @@ end
 ##### CoWPointerSwapArray CUDA copyto!
 #####
 
-function Base.copyto!(dst::UT.CoWPointerSwapArray, src::CuArray)
-    UT.prepare_write!(dst; overwrite_mode = :full_interior)
-    copyto!(dst.active.data, src)
-    return dst
-end
-
-Base.copyto!(dst::CuArray, src::UT.CoWPointerSwapArray) = copyto!(dst, src.active.data)
+Base.copyto!(dst::CuArray, src::UT.GPUPointerSwapArray) = copyto!(dst, src.active.data)
 
 #####
 ##### Paired dual-scalar fast reciprocal on CUDA

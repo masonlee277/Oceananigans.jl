@@ -1130,17 +1130,18 @@ function allocate_cuda_field_with_layout(::Type{FT}, Tsz::NTuple{3, Int}, offset
                                          layout::Symbol, compressed::Bool) where FT
     eligible_3d = isbitstype(FT) && Tsz[1] > 1 && Tsz[2] > 1
     if eligible_3d && layout === :column_blocked
-        p = column_blocked_params(Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return ColumnBlockedOffsetArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, typeof(buf)}(buf)
+        buf = allocate_cuda_vector(FT, column_blocked_params(Tsz, offsets).total_len; compressed)
+        data = ColumnBlockedOffsetArray(buf, Tsz, offsets)
     elseif eligible_3d && layout === :aligned_pitched
-        p = aligned_pitch_params(FT, Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return AlignedPitchedOffsetArray{FT, p.S, p.SX, p.O, p.PadHead, typeof(buf)}(buf)
+        buf = allocate_cuda_vector(FT, aligned_pitch_params(FT, Tsz, offsets).total_len; compressed)
+        data = AlignedPitchedOffsetArray(buf, Tsz, offsets)
     else
-        buf = allocate_cuda_array(FT, Tsz; compressed)
-        return UT.StaticStridesOffsetArray(buf, offsets...)
+        return UT.StaticStridesOffsetArray(allocate_cuda_array(FT, Tsz; compressed), offsets...)
     end
+    # Only a `StaticStridesOffsetArray` can share its parent with the start state of a time step.
+    # `F16` in the comma-separated list `AEOLUS_INFRA_DISABLE` switches this off.
+    "F16" in eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',') && return data
+    return UT.StaticStridesOffsetArray(parent(data), offsets...)
 end
 
 function GD.allocate_field_data(arch::CUDAGPU, ::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int}) where FT
