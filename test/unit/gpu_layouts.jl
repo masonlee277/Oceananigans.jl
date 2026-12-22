@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: Adapt
 using CUDA: CUDA
-using KernelAbstractions: KernelAbstractions
+using KernelAbstractions: KernelAbstractions, @index, @kernel
 using OffsetArrays: OffsetArrays
 using Test: @test, @test_throws, @testset, detect_ambiguities
 
@@ -461,6 +461,11 @@ end
     @test_throws ArgumentError Utils.prepare_write!(u; overwrite_mode = :invalid)
 end
 
+@kernel function _mark_rows!(mask)
+    i, j = @index(Global, NTuple)
+    Utils.mark_active_warp!(mask, j - 1, true)
+end
+
 @testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin
     # SparseWarpMask CPU roundtrip (1D default and explicit 2D/3D workgroup sizing)
     mask = Utils.allocate_sparse_warp_mask(CPU(), (64, 4, 2); block_size = 256)
@@ -480,6 +485,17 @@ end
     Utils.zero_sparse_warp_mask!(mask)
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
+
+    # Workgroups that run at the same time mark rows in the same word
+    rows = 2^14
+    mask = Utils.allocate_sparse_warp_mask(CPU(), (32, rows, 1); block_size = 32)
+    mark_rows! = _mark_rows!(KernelAbstractions.CPU(), (32, 1), (32, rows))
+    lost_rows = map(1:20) do _
+        Utils.zero_sparse_warp_mask!(mask)
+        mark_rows!(mask)
+        count(row -> !Utils.warp_is_active(mask, row), 0:rows-1)
+    end
+    @test all(iszero, lost_rows)
 
     # PairedFieldView & Float32x2 0-ULP arithmetic (including negative lanes in batch_rcp)
     x = Utils.Float32x2(2f0, -3f0)
