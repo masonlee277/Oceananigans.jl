@@ -690,6 +690,19 @@ function test_lat_lon_areas(FT)
 
     @test sum(grid.Azᶜᶜᵃ[1:grid.Ny]) * grid.Nx ≈ 4π * grid.radius^2
 
+    # Cells centered on a pole extend over it to the first row of cell centers on either side
+    for latitude in ((-90, 90), (-80, 90), (-90, 10), (89, 90)), precompute_metrics in (true, false)
+        grid = LatitudeLongitudeGrid(CPU(), FT; size=(Nλ, Nφ, 1), longitude=(-180, 180), latitude, z=(0, 1), halo=(Hλ, Hφ, 1), precompute_metrics)
+        half_cell = (latitude[2] - latitude[1]) / 2Nφ
+        cap = 2π * grid.radius^2 * 2sind(half_cell / 2)^2 # 1 - cosd(half_cell)
+
+        for (j, φ) in ((1, latitude[1]), (Nφ + 1, latitude[2]))
+            abs(φ) == 90 || continue
+            @test Azᶠᶠᵃ(1, j, 1, grid) * Nλ ≈ 2cap rtol = 1e-2
+            @test Azᶜᶠᵃ(1, j, 1, grid) * Nλ ≈ 2cap rtol = 1e-2
+        end
+    end
+
     return nothing
 end
 
