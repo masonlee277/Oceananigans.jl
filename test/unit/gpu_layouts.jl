@@ -538,3 +538,18 @@ end
     @test Utils.record_graph(() -> 1, body -> throw(DomainError(1)), is_capture_error) === nothing
     @test_throws ArgumentError Utils.record_graph(() -> 1, body -> throw(ArgumentError("")), is_capture_error)
 end
+
+@testset "Lookup-table loads from a single base pointer, $T" for T in (Float32, Float64, NTuple{2, Float32}, NTuple{2, Float64},
+                                                                       NTuple{4, Float32}, NTuple{4, Float64})
+    # The entries of a table on a GPU are aligned to their size
+    bytes = zeros(UInt8, 20 * sizeof(T) + 32)
+    GC.@preserve bytes begin
+        address = cld(UInt(pointer(bytes)), 32) * 32
+        entries = unsafe_wrap(Array, Ptr{T}(address), 20)
+        entries .= (T <: Tuple ? ntuple(m -> eltype(T)(10n + m), fieldcount(T)) : T(n) for n in 1:20)
+        table = Utils.StaticDeviceArray{T, 2, (5, 4)}(Core.LLVMPtr{T, 1}(address))
+        base = Utils.table_base(table, 3)
+        @test base isa Core.LLVMPtr
+        @test all(offset -> Utils.table_load(base, offset) === entries[3 + offset], 0:17)
+    end
+end
