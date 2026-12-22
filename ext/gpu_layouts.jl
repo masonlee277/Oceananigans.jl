@@ -8,7 +8,7 @@ const HAS_CUDA_ALIAS_HOOKS = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACo
 const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :alias_streaming_aligned)
 
 @inline @generated function assume_align_global(ptr::Core.LLVMPtr{T, CUDA.AS.Global}, ::Val{Align}) where {T, Align}
-    ir = @static if Base.libllvm_version >= v"16"
+    ir = @static if VERSION >= v"1.12.0-DEV.225" # opaque pointers
         """
         declare void @llvm.assume(i1)
         define ptr addrspace(1) @entry(ptr addrspace(1) %p) #0 {
@@ -937,7 +937,7 @@ Base.axes(::ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ}) where {T, NMetr
     sname = string(Sym)
     llvm_t = T === Float32 ? "float" : "double"
     al = Base.aligned_sizeof(T)
-    ir = @static if Base.libllvm_version >= v"16"
+    ir = @static if VERSION >= v"1.12.0-DEV.225" # opaque pointers
         """
         @$sname = weak addrspace(4) externally_initialized global [$TotalElems x $llvm_t] zeroinitializer, align 16
         define $llvm_t @entry(i64 %idx) alwaysinline {
