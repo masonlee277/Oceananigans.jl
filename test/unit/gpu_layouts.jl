@@ -8,7 +8,7 @@ using KernelAbstractions: KernelAbstractions, @index, @kernel
 using OffsetArrays: OffsetArrays
 using Test: @test, @test_throws, @testset, detect_ambiguities
 
-using Oceananigans: Oceananigans, CPU, Center, CenterField, Field, Periodic, RectilinearGrid,
+using Oceananigans: Oceananigans, CPU, Center, CenterField, Field, GPU, Periodic, RectilinearGrid,
                     compute!, fill_halo_regions!, interior, set!
 using Oceananigans.AbstractOperations: Average
 using Oceananigans.Architectures: architecture
@@ -575,6 +575,11 @@ end
     @test !(first(Utils.cow_pair(zeros(2), zeros(2))) isa AbstractGPUArray)
 end
 
+@kernel function _mark_active_rows!(mask, active)
+    i, j = @index(Global, NTuple)
+    Utils.mark_active_warp!(mask, (i - 1) ÷ 32 + 2 * (j - 1), @inbounds(active[i, j]))
+end
+
 @testset "SparseWarpMask, PairedFieldView, GreenCtx, and with_kernel_hints" begin
     # SparseWarpMask CPU roundtrip (1D default and explicit 2D/3D workgroup sizing)
     mask = Utils.allocate_sparse_warp_mask(CPU(), (64, 4, 2); block_size = 256)
@@ -594,6 +599,18 @@ end
     Utils.zero_sparse_warp_mask!(mask)
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
+
+    # A warp of a workgroup with 16 x 16 cells holds two rows
+    if CUDA.functional()
+        active = [mod(i * j, 5) == 0 && mod(j, 7) != 0 for i in 1:64, j in 1:32]
+        active_rows = [any(active[32x+1:32x+32, j]) for x in 0:1, j in 1:32]
+        for workgroup in ((32, 4), (16, 16), (8, 32), (64, 4))
+            mask = Utils.allocate_sparse_warp_mask(GPU(), (64, 32, 1); block_size = 32)
+            _mark_active_rows!(CUDA.CUDABackend(), workgroup)(mask, CUDA.CuArray(active); ndrange = size(active))
+            mask = Adapt.adapt(Array, mask)
+            @test [Utils.warp_is_active(mask, x + 2(j - 1)) for x in 0:1, j in 1:32] == active_rows
+        end
+    end
 
     # PairedFieldView & Float32x2 0-ULP arithmetic (including negative lanes in batch_rcp)
     x = Utils.Float32x2(2f0, -3f0)
