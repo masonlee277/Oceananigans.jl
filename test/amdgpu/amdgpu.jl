@@ -1,7 +1,11 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using AMDGPU
+using KernelAbstractions: @kernel, @index
 using SeawaterPolynomials.TEOS10: TEOS10EquationOfState
+
+using Oceananigans.Grids: with_field_layout
+using Oceananigans.Utils: BackendOptimizedDivision, GraphCache, execute_captured!, newton_div
 
 function build_and_timestep_simulation(model)
     FT = eltype(model)
@@ -124,4 +128,51 @@ end
 
         build_and_timestep_simulation(model)
     end
+end
+
+# Rows of at least 64 cells are launched in workgroups of 64 cells along x
+@testset "AMDGPU field layouts with rows of 64 cells and more" begin
+    function smoothed_field(arch)
+        grid = RectilinearGrid(arch, size=(70, 9, 5), halo=(3, 3, 3), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+        c = CenterField(grid)
+        set!(c, (x, y, z) -> sin(2π * x) * cos(2π * y) + z)
+        fill_halo_regions!(c)
+        return Array(interior(compute!(Field(∂x(∂x(c)) + ∂y(∂y(c))))))
+    end
+
+    arch = GPU(AMDGPU.ROCBackend())
+    for layout in (:legacy, :aligned_pitched, :column_blocked)
+        @test with_field_layout(() -> smoothed_field(arch), layout) ≈ smoothed_field(CPU())
+    end
+end
+
+@kernel function _divide!(c, a, b)
+    i = @index(Global)
+    @inbounds c[i] = newton_div(BackendOptimizedDivision, a[i], b[i])
+end
+
+@testset "AMDGPU optimized division" begin
+    for FT in (Float32, Float64)
+        a, b = ROCArray(rand(FT, 10_000)), ROCArray(exp2.(FT(40) .* rand(FT, 10_000) .- FT(20)))
+        c = similar(a)
+        _divide!(AMDGPU.ROCBackend())(c, a, b; ndrange = length(c))
+        @test all(isapprox.(Array(c), Array(a) ./ Array(b); rtol = 4eps(FT)))
+    end
+end
+
+@kernel function _increment!(c)
+    i = @index(Global)
+    @inbounds c[i] += 1
+end
+
+@testset "AMDGPU graphs" begin
+    arch = GPU(AMDGPU.ROCBackend())
+    c = AMDGPU.zeros(Float32, 100)
+    cache = GraphCache()
+    for _ in 1:5
+        execute_captured!(cache, arch, :increment) do
+            _increment!(AMDGPU.ROCBackend())(c; ndrange = length(c))
+        end
+    end
+    @test all(==(5), Array(c))
 end
