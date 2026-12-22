@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index
 using SeawaterPolynomials.TEOS10: TEOS10EquationOfState
 
 using Oceananigans.Grids: with_field_layout
-using Oceananigans.Utils: BackendOptimizedDivision, GraphCache, execute_captured!, newton_div
+using Oceananigans.Utils: BackendOptimizedDivision, GraphCache, execute_captured!, newton_div, supports_graphs
 
 function build_and_timestep_simulation(model)
     FT = eltype(model)
@@ -175,4 +175,5 @@ end
         end
     end
     @test all(==(5), Array(c))
+    @test length(cache) == (supports_graphs(arch) ? 1 : 0)
 end
