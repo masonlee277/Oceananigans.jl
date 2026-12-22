@@ -71,7 +71,11 @@ CUDA.@device_override @inline function UT.mark_active_warp!(mask::UT.SparseWarpM
     wid < mask.nwarps % UInt32 || return nothing
     amask = CUDA.active_mask()
     ballot = CUDA.vote_ballot_sync(amask, active)
-    if ballot != zero(UInt32) && cuda_lane_id() == UInt32(trailing_zeros(ballot))
+    ballot == zero(UInt32) && return nothing
+    # The first active lane marks for all lanes in its row. In workgroups with less than 32 cells along x, a warp holds more rows.
+    leader = trailing_zeros(ballot)
+    leader_wid = CUDA.shfl_sync(amask, wid, leader + 1)
+    if active && (cuda_lane_id() == leader % UInt32 || wid != leader_wid)
         word_index = wid >> UInt32(5)
         bit_mask = one(UInt32) << (wid & UInt32(31))
         cuda_global_red_or_u32!(mask.ptr + Int(word_index) * 4, bit_mask)
