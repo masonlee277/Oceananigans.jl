@@ -493,30 +493,10 @@ end
 
 const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 
-function record_cuda_graph(f)
-    user_error = Ref{Any}(nothing)
-    body = () -> begin
-        try
-            f()
-        catch err
-            is_cuda_capture_error(err) || (user_error[] = err)
-            rethrow()
-        end
-        return nothing
-    end
-    graph = try
-        if CUDA_CAPTURE_HAS_MODE
-            CUDA.capture(body; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
-        else
-            CUDA.capture(body; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL, throw_error = false)
-        end
-    catch err
-        isnothing(user_error[]) && is_cuda_capture_error(err) && return nothing
-        rethrow()
-    end
-    isnothing(user_error[]) || throw(user_error[])
-    return graph
-end
+const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL) :
+                                                    (; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL)
+
+record_cuda_graph(f) = UT.record_graph(f, body -> CUDA.capture(body; CUDA_CAPTURE_OPTIONS..., throw_error = false), is_cuda_capture_error)
 
 function UT.capture_graph(::CUDAGPU, f)
     graph = record_cuda_graph(f)

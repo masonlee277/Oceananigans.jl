@@ -528,3 +528,13 @@ same_elements(a, b) = axes(a) == axes(b) && all(I -> a[Tuple(I)...] === b[Tuple(
         end
     end
 end
+
+@testset "Recording graphs with $name" for (name, capture) in (("a capture that throws the errors of its body", body -> (body(); :graph)),
+                                                               ("a capture that swallows the errors of its body", body -> (try body() catch end; :graph)))
+    is_capture_error(err) = err isa DomainError
+    @test Utils.record_graph(() -> 1, capture, is_capture_error) === :graph
+    @test Utils.record_graph(() -> throw(DomainError(1)), capture, is_capture_error) === nothing
+    @test_throws ArgumentError Utils.record_graph(() -> throw(ArgumentError("")), capture, is_capture_error)
+    @test Utils.record_graph(() -> 1, body -> throw(DomainError(1)), is_capture_error) === nothing
+    @test_throws ArgumentError Utils.record_graph(() -> 1, body -> throw(ArgumentError("")), is_capture_error)
+end
