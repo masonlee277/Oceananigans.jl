@@ -267,6 +267,50 @@ end
     end
 end
 
+# Operations on the 3D parents and on views of them have to agree with the same operations on an `Array`
+function test_layout_operations(Layout, Storage)
+    dims, offs = (26, 14, 10), (-5, -5, -5)
+    values = reshape(Float32.(1:prod(dims)), dims)
+    p = copyto!(parent(Layout(Storage, Float32, dims, offs)), values)
+    ref = copy(values)
+
+    for window in ((:, :, :), (6:21, 6:9, 6:7), (4, 5, :))
+        x, xref = view(p, window...), view(ref, window...)
+        @test Array(x) == collect(x) == copyto!(similar(xref), x) == xref
+        @test Array(x .+ 1) == xref .+ 1
+
+        # GPUArrays' reductions take minutes to compile for the CPU
+        if !(Storage <: Array)
+            @test sum(x) == sum(xref)
+            @test extrema(x) == extrema(xref)
+            @test Array(sum(x; dims = 1)) == sum(xref; dims = 1)
+            @test mapreduce(-, +, x, x) == 0
+            @test x == x
+        end
+
+        # a write through a view changes the elements of the view only
+        for write! in (y -> y .= 3 .* y .+ 1, y -> map!(-, y, y), y -> copyto!(y, Array(y) .+ 1), y -> fill!(y, 2))
+            write!(x)
+            write!(xref)
+            @test Array(p) == ref
+        end
+    end
+    return nothing
+end
+
+@testset "Operations on 3D parents and views of them" begin
+    storages = CUDA.functional() ? (Vector{Float32}, CUDA.CuVector{Float32}) : (Vector{Float32},)
+    for Layout in (CUDAExt.AlignedPitchedOffsetArray, CUDAExt.ColumnBlockedOffsetArray), Storage in storages
+        test_layout_operations(Layout, Storage)
+    end
+end
+
+# LLVM IR that Julia cannot parse compiles to an error
+@testset "Aligned device pointers" begin
+    p = Core.LLVMPtr{Float32, CUDA.AS.Global}(UInt(0x0000_7f00_0100_0000))
+    @test CUDAExt.assume_align_global(p, Val(32)) === p
+end
+
 @testset "AoSoA32z, AoS2ColumnBlocked, and ConstZMetricTable" begin
     dims = (16, 6, 8)
     offs = (-2, -2, -2)
