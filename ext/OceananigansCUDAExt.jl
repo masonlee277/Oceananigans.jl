@@ -35,7 +35,14 @@ using Oceananigans.MultiRegion: MultiRegion as MR
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑyᵃᶠᵃ
 using Oceananigans.Solvers: Solvers as SO
 using Oceananigans.TimeSteppers: TimeSteppers
-using Oceananigans.Utils: Utils as UT, StaticDeviceArray, aligned_sizeof, apply_regionally!, datatype_alignment, launch!
+using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitchedOffsetArray, AlignedPitchedParent3D,
+    AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoS2ColumnBlockedOffsetArray, AoSoA32zDeviceSliceArray,
+    AoSoA32zDeviceTupleArray, AoSoA32zSliceArray, AoSoA32zTupleArray, ColumnBlockedDeviceArray,
+    ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX,
+    StaticDeviceArray, adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem,
+    aligned_parent_index, aligned_pitch_params, aligned_sizeof, aosoa32z_base_index, apply_regionally!,
+    assume_align_global, coarsened_byte_alignment, colblock_linear_index, column_blocked_params, datatype_alignment,
+    launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
@@ -199,7 +206,6 @@ const HAS_KA_LAUNCH_CONV   = isdefined(KernelAbstractions, :supports_launch_conv
 const HAS_KA_SKIP_BOUNDS   = isdefined(KernelAbstractions, :skip_bounds_check)
 const HAS_KA_KERNEL_FN_AS  = isdefined(KernelAbstractions, :kernel_function_as)
 const HAS_KA_EXPECTED_WG   = isdefined(KernelAbstractions, :expected_workgroupsize)
-const HAS_KA_COARSENED_IDX = isdefined(KernelAbstractions, :CoarsenedIndex)
 const HAS_CUDA_POLICY_HOOK = isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :KERNEL_POLICY_HOOK)
 
 struct CUDACompileHintBackend{M <: Union{Nothing, Int}, G <: Union{Nothing, Symbol}, C <: Union{Nothing, Dims{3}}} <: KernelInterface.Backend
@@ -456,7 +462,7 @@ end
 # Other number types (e.g. BFloat16) have no approximate reciprocal instruction
 fast_inv_cuda(a) = inv(a)
 
-include("gpu_layouts.jl")
+include("cuda_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
 const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}

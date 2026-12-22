@@ -68,14 +68,14 @@ end
                              (Float32, (32, 8, 6), (0, 0, 0)),
                              (Float32, (16, 8, 6), (3, 3, 3)),
                              (Float64, (20, 10, 8), (-3, -3, -3)))
-        p = CUDAExt.aligned_pitch_params(FT, dims, offs)
+        p = Utils.aligned_pitch_params(FT, dims, offs)
         @test p.SX % p.align_elems == 0
         @test (p.PadHead - offs[1]) % p.align_elems == 0
 
-        origin_111 = CUDAExt.aligned_origin_111_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
+        origin_111 = Utils.aligned_origin_111_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
         @test origin_111 % p.align_elems == 0
 
-        a = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        a = Utils.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
         pa = parent(a)
         @test pa isa AbstractArray{FT, 3}
         @test size(a) == dims
@@ -84,12 +84,12 @@ end
         @test OffsetArrays.offsets(a) == offs
 
         ref = Array{FT, 3}(undef, dims...)
-        origin_000 = CUDAExt.aligned_origin_000_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
+        origin_000 = Utils.aligned_origin_000_elem(Val(p.S), Val(p.SX), Val(p.O), Val(p.PadHead))
         for k in axes(a, 3), j in axes(a, 2), i in axes(a, 1)
             val = convert(FT, i * 100 + j * 10 + k)
             a[i, j, k] = val
             ref[i - offs[1], j - offs[2], k - offs[3]] = val
-            expected_zero_based = CUDAExt.aligned_storage_index(a, i, j, k) - 1
+            expected_zero_based = Utils.aligned_storage_index(a, i, j, k) - 1
             preoffset_zero_based = origin_000 + (i + p.SX * (j + dims[2] * k))
             @test preoffset_zero_based == expected_zero_based
         end
@@ -114,7 +114,7 @@ end
         copyto!(psim, pa)
         @test Array(psim) == ref
 
-        other = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        other = Utils.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
         copyto!(parent(other), ref)
         @test Array(parent(other)) == ref
 
@@ -131,9 +131,9 @@ end
         es = Base.aligned_sizeof(FT)
         base_addr = UInt(0x0000_7f00_0040_0000)
         ptr_000 = Core.LLVMPtr{FT, CUDA.AS.Global}(base_addr + reinterpret(UInt, origin_000 * es))
-        dev = CUDAExt.AlignedPitchedDeviceArray{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}(ptr_000)
+        dev = Utils.AlignedPitchedDeviceArray{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}(ptr_000)
         pdev = parent(dev)
-        @test pdev isa CUDAExt.AlignedPitchedParent3DDev{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}
+        @test pdev isa Utils.AlignedPitchedParent3DDev{FT, p.S, p.SX, p.O, p.PadHead, CUDA.AS.Global}
         @test UInt(pointer(pdev)) == base_addr
         @test size(pdev) == dims
 
@@ -153,10 +153,10 @@ end
             @test CUDA.CUDACore.alias_streaming_aligned(pdev) == expected_parent_aligned
         end
 
-        @test which(getindex, (typeof(dev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === CUDAExt
-        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(dev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === Utils
+        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === Utils
         if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
             cdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(dev)}(dev)
             cpdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(pdev)}(pdev)
@@ -164,7 +164,7 @@ end
             @test which(getindex, (typeof(cpdev), Int, Int, Int)).module === CUDAExt
         end
 
-        @test CUDAExt.coarsened_byte_alignment(FT, Val(p.SX), Val(p.O[1]), Val(p.PadHead), Val(4)) === Val(4 * es)
+        @test Utils.coarsened_byte_alignment(FT, Val(p.SX), Val(p.O[1]), Val(p.PadHead), Val(4)) === Val(4 * es)
     end
 end
 
@@ -172,13 +172,13 @@ end
     for (FT, dims, offs) in ((Float32, (26, 14, 10), (-5, -5, -5)),
                              (Float32, (32, 8, 6), (0, 0, 0)),
                              (Float32, (16, 8, 6), (3, 3, 3)))
-        p = CUDAExt.column_blocked_params(dims, offs; W = 32)
+        p = Utils.column_blocked_params(dims, offs; W = 32)
         @test ((1 + p.OX) & 31) == 0
         if offs == (0, 0, 0) && dims[1] % 32 == 0
             @test p.total_len == prod(dims)
         end
 
-        cb = CUDAExt.ColumnBlockedOffsetArray(Vector{FT}, FT, dims, offs; W = 32)
+        cb = Utils.ColumnBlockedOffsetArray(Vector{FT}, FT, dims, offs; W = 32)
         pcb = parent(cb)
         @test pcb isa AbstractArray{FT, 3}
         @test size(cb) == dims
@@ -200,7 +200,7 @@ end
         end
 
         # Cross-layout copyto! between AlignedPitchedParent3D and ColumnBlockedParent3D
-        ap = CUDAExt.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
+        ap = Utils.AlignedPitchedOffsetArray(Vector{FT}, FT, dims, offs)
         copyto!(parent(ap), pcb)
         @test Array(parent(ap)) == ref
 
@@ -217,9 +217,9 @@ end
         es = Base.aligned_sizeof(FT)
         base_addr = UInt(0x0000_7f00_0080_0000)
         ptr = Core.LLVMPtr{FT, CUDA.AS.Global}(base_addr)
-        dev = CUDAExt.ColumnBlockedDeviceArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(ptr)
+        dev = Utils.ColumnBlockedDeviceArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(ptr)
         pdev = parent(dev)
-        @test pdev isa CUDAExt.ColumnBlockedParent3DDev{FT, p.W, p.S, p.TZ, p.NBX, p.OX + p.O[1], p.OY + p.O[2], p.OZ + p.O[3], CUDA.AS.Global}
+        @test pdev isa Utils.ColumnBlockedParent3DDev{FT, p.W, p.S, p.TZ, p.NBX, p.OX + p.O[1], p.OY + p.O[2], p.OZ + p.O[3], CUDA.AS.Global}
         @test UInt(pointer(pdev)) == base_addr
 
         if CUDAExt.HAS_CUDA_ALIAS_HOOKS
@@ -236,10 +236,10 @@ end
             @test CUDA.CUDACore.alias_streaming_aligned(pdev) == expected_parent_aligned
         end
 
-        @test which(getindex, (typeof(dev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === CUDAExt
-        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(dev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(dev), FT, Int, Int, Int)).module === Utils
+        @test which(getindex, (typeof(pdev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(pdev), FT, Int, Int, Int)).module === Utils
         if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
             cdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(dev)}(dev)
             cpdev = CUDA.ConstDeviceArray{FT, 3, CUDA.AS.Global, typeof(pdev)}(pdev)
@@ -254,8 +254,8 @@ end
     Tsz = Grids.total_size((Center(), Center(), Center()), Grids.topology(grid), size(grid), Grids.halo_size(grid))
     offs = (-3, -3, -3)
 
-    for data in (CUDAExt.AlignedPitchedOffsetArray(Vector{Float32}, Float32, Tsz, offs),
-                 CUDAExt.ColumnBlockedOffsetArray(Vector{Float32}, Float32, Tsz, offs))
+    for data in (Utils.AlignedPitchedOffsetArray(Vector{Float32}, Float32, Tsz, offs),
+                 Utils.ColumnBlockedOffsetArray(Vector{Float32}, Float32, Tsz, offs))
         f = CenterField(grid; data)
         set!(f, (x, y, z) -> sin(Float32(2π) * x) + cos(Float32(2π) * y) + z)
         fill_halo_regions!(f)
@@ -271,9 +271,9 @@ end
     dims = (16, 6, 8)
     offs = (-2, -2, -2)
 
-    aosoa = CUDAExt.AoSoA32zTupleArray{Float32, 4}(Vector{Float32}, dims, offs; W = 32)
-    s2 = CUDAExt.field_view(aosoa, Val(2))
-    s4 = CUDAExt.field_view(aosoa, Val(4))
+    aosoa = Utils.AoSoA32zTupleArray{Float32, 4}(Vector{Float32}, dims, offs; W = 32)
+    s2 = Utils.field_view(aosoa, Val(2))
+    s4 = Utils.field_view(aosoa, Val(4))
     aosoa[1, 1, 1] = (1f0, 2f0, 3f0, 4f0)
     @test aosoa[1, 1, 1] == (1f0, 2f0, 3f0, 4f0)
     @test s2[1, 1, 1] == 2f0
@@ -283,30 +283,30 @@ end
 
     if CUDAExt.HAS_CUDA_ALIAS_HOOKS
         base_addr = UInt(0x0000_7f00_0100_0000)
-        p = CUDAExt.aosoa32z_params(dims, offs, 4; W = 32)
-        tdev = CUDAExt.AoSoA32zDeviceTupleArray{Float32, 4, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(
+        p = Utils.aosoa32z_params(dims, offs, 4; W = 32)
+        tdev = Utils.AoSoA32zDeviceTupleArray{Float32, 4, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, CUDA.AS.Global}(
             Core.LLVMPtr{Float32, CUDA.AS.Global}(base_addr))
-        sdev = CUDAExt.field_view(tdev, Val(3))
+        sdev = Utils.field_view(tdev, Val(3))
         @test length(tdev) == prod(dims)
         @test length(sdev) == prod(dims)
         @test axes(tdev) == axes(aosoa)
         @test axes(sdev) == axes(s2)
         @test UInt(pointer(tdev)) == base_addr
-        @test which(getindex, (typeof(tdev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(tdev), NTuple{4, Float32}, Int, Int, Int)).module === CUDAExt
-        @test which(getindex, (typeof(sdev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(sdev), Float32, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(tdev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(tdev), NTuple{4, Float32}, Int, Int, Int)).module === Utils
+        @test which(getindex, (typeof(sdev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(sdev), Float32, Int, Int, Int)).module === Utils
         @test CUDA.CUDACore.alias_extent(tdev) == (base_addr, base_addr + UInt(p.total_len * sizeof(Float32)))
         @test CUDA.CUDACore.alias_extent(sdev) == CUDA.CUDACore.alias_extent(tdev)
 
-        p2 = CUDAExt.column_blocked_params(dims, offs; W = 32)
-        a2dev = CUDAExt.AoS2ColumnBlockedDeviceArray{Float32, p2.W, p2.S, p2.TZ, p2.NBX, p2.OX, p2.OY, p2.OZ, p2.O, CUDA.AS.Global}(
+        p2 = Utils.column_blocked_params(dims, offs; W = 32)
+        a2dev = Utils.AoS2ColumnBlockedDeviceArray{Float32, p2.W, p2.S, p2.TZ, p2.NBX, p2.OX, p2.OY, p2.OZ, p2.O, CUDA.AS.Global}(
             Core.LLVMPtr{NTuple{2, VecElement{Float32}}, CUDA.AS.Global}(base_addr))
         @test length(a2dev) == prod(dims)
         @test axes(a2dev) == axes(aosoa)
         @test UInt(pointer(a2dev)) == base_addr
-        @test which(getindex, (typeof(a2dev), Int, Int, Int)).module === CUDAExt
-        @test which(setindex!, (typeof(a2dev), NTuple{2, Float32}, Int, Int, Int)).module === CUDAExt
+        @test which(getindex, (typeof(a2dev), Int, Int, Int)).module === Utils
+        @test which(setindex!, (typeof(a2dev), NTuple{2, Float32}, Int, Int, Int)).module === Utils
 
         if CUDAExt.HAS_CUDA_CONST_DEVICE_ARRAY
             ctdev = CUDA.ConstDeviceArray{NTuple{4, Float32}, 3, CUDA.AS.Global, typeof(tdev)}(tdev)
@@ -320,7 +320,7 @@ end
 
     @test isempty(detect_ambiguities(CUDAExt))
 
-    aos2 = CUDAExt.AoS2ColumnBlockedOffsetArray(Vector, Float32, dims, offs; W = 32)
+    aos2 = Utils.AoS2ColumnBlockedOffsetArray(Vector, Float32, dims, offs; W = 32)
     aos2[2, 1, 3] = (11f0, 22f0)
     @test aos2[2, 1, 3] == (11f0, 22f0)
 
