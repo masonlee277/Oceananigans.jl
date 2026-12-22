@@ -1,7 +1,7 @@
 module OceananigansAMDGPUExt
 
 using Adapt: Adapt
-using AMDGPU: AMDGPU, ROCArray, ROCBackend, ROCDeviceArray
+using AMDGPU: AMDGPU, HIP, ROCArray, ROCBackend, ROCDeviceArray
 using AMDGPU.Device: @device_override
 using AMDGPU.rocSPARSE: ROCSparseMatrixCSC
 using AbstractFFTs: plan_fft!, plan_ifft!
@@ -30,7 +30,7 @@ function __init__()
     end
 end
 
-# `AEOLUS_INFRA_DISABLE=F92` selects the generic workgroups
+# `AEOLUS_INFRA_DISABLE=F92` selects the generic workgroups and launches without HIP graphs
 wavefront_launches_enabled() = "F92" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
 
 const ROCGPU = AC.GPU{ROCBackend}
@@ -178,5 +178,42 @@ end
 
 # Other number types have no approximate reciprocal instruction
 @inline fast_inv_amdgpu(a) = inv(a)
+
+#####
+##### HIP graph capture
+#####
+
+UT.supports_graphs(::ROCGPU) = wavefront_launches_enabled()
+UT.is_capturing_graph(::ROCGPU) = AMDGPU.is_capturing()
+UT.graph_handle_type(::ROCGPU) = HIP.HIPGraphExec
+
+const HIP_CAPTURE_ERROR_CODES = (HIP.hipErrorStreamCaptureUnsupported,
+                                 HIP.hipErrorStreamCaptureInvalidated,
+                                 HIP.hipErrorStreamCaptureImplicit,
+                                 HIP.hipErrorCapturedEvent)
+
+is_hip_capture_error(err) = err isa HIP.HIPError && err.code in HIP_CAPTURE_ERROR_CODES
+
+record_hip_graph(f) =
+    UT.record_graph(f, body -> HIP.capture(body; flags = HIP.hipStreamCaptureModeThreadLocal, throw_error = false), is_hip_capture_error)
+
+function UT.capture_graph(::ROCGPU, f)
+    graph = record_hip_graph(f)
+    return isnothing(graph) ? nothing : HIP.instantiate(graph)
+end
+
+function UT.update_graph(::ROCGPU, exec::HIP.HIPGraphExec, f)
+    graph = record_hip_graph(f)
+    isnothing(graph) && return nothing
+    updated = try
+        HIP.update(exec, graph; throw_error = false)
+    catch err
+        # AMDGPU.jl checks the status of `hipGraphExecUpdate`, which throws even when `throw_error = false`
+        err isa HIP.HIPError && err.code == HIP.hipErrorGraphExecUpdateFailure ? false : rethrow()
+    end
+    return updated ? exec : HIP.instantiate(graph)
+end
+
+UT.launch_graph(::ROCGPU, exec::HIP.HIPGraphExec) = (HIP.launch(exec); nothing)
 
 end # module
