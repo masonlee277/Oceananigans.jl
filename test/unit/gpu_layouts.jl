@@ -275,16 +275,18 @@ function test_layout_operations(Layout, Storage)
     p = copyto!(parent(Layout(Storage, Float32, dims, offs)), values)
     ref = copy(values)
 
+    # GPUArrays' reductions take minutes to compile for the CPU
+    Storage <: Array || @test all(Array(sum(p; dims)) == sum(ref; dims) for dims in 1:3)
+
     for window in ((:, :, :), (6:21, 6:9, 6:7), (4, 5, :))
         x, xref = view(p, window...), view(ref, window...)
         @test Array(x) == collect(x) == copyto!(similar(xref), x) == xref
         @test Array(x .+ 1) == xref .+ 1
 
-        # GPUArrays' reductions take minutes to compile for the CPU
         if !(Storage <: Array)
             @test sum(x) == sum(xref)
             @test extrema(x) == extrema(xref)
-            @test Array(sum(x; dims = 1)) == sum(xref; dims = 1)
+            @test all(Array(sum(x; dims)) == sum(xref; dims) for dims in 1:ndims(x))
             @test mapreduce(-, +, x, x) == 0
             @test x == x
         end
@@ -297,6 +299,17 @@ function test_layout_operations(Layout, Storage)
         end
     end
     return nothing
+end
+
+# Generic code computes addresses from strides, but what these parents wrap starts with padding or is in blocks
+@testset "3D parents have no strides" begin
+    for Layout in (CUDAExt.AlignedPitchedOffsetArray, CUDAExt.ColumnBlockedOffsetArray)
+        p = parent(Layout(Vector{Float32}, Float32, (26, 14, 10), (-5, -5, -5)))
+        for x in (p, view(p, :, :, :), view(p, 6:21, 6:9, 6:7), reshape(p, :))
+            @test_throws MethodError strides(x)
+            @test_throws MethodError stride(x, 1)
+        end
+    end
 end
 
 @testset "Operations on 3D parents and views of them" begin
