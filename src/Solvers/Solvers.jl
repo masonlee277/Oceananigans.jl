@@ -17,7 +17,7 @@ using Oceananigans.Fields: AbstractField, CenterField, OneField, ZeroField, fiel
 using Oceananigans.Grids: AbstractGrid, BoundaryTopology, Bounded, Flat, Periodic,
                           XYRegularRG, XZRegularRG, YZRegularRG, XYZRegularRG,
                           RectilinearGrid, RegularVerticalCoordinate, inactive_cell
-using Oceananigans.Utils: Utils, heuristic_workgroup, launch!, worksize, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, heuristic_workgroup, launch!, switched_off, worksize, SIGNATURES, TYPEDSIGNATURES
 
 """
 $(TYPEDSIGNATURES)

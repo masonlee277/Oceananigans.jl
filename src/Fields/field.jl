@@ -7,7 +7,7 @@ using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, 
                                        validate_boundary_condition_topology
 using Oceananigans.Grids: default_indices, halo_size, index_range_contains, interior_parent_indices, offset_data,
                           parent_index_range, validate_indices
-using Oceananigans.Utils: @apply_regionally, getregion
+using Oceananigans.Utils: @apply_regionally, getregion, switched_off
 
 using Base: @propagate_inbounds
 using GPUArraysCore: @allowscalar, AbstractGPUArray
@@ -841,7 +841,7 @@ const Identity = typeof(Base.identity)
 gpu_interior(c, condition) = nothing
 
 function gpu_interior(c::Field, condition)
-    "F63" in eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',') && return nothing
+    switched_off("F63") && return nothing
     unconditioned = condition_operand(c, condition, zero(eltype(c))) === c
     return architecture(c) isa GPU && unconditioned ? gpu_view(interior(c)) : nothing
 end

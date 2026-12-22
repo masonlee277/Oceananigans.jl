@@ -152,7 +152,7 @@ Return whether many systems with the main diagonal `diagonal` are expected to be
 identity_columns(diagonal) = false
 
 skips_identity_columns(arch) = false
-skips_identity_columns(::Union{CPU, GPU}) = "F36" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
+skips_identity_columns(::Union{CPU, GPU}) = !switched_off("F36")
 
 """
 $(TYPEDSIGNATURES)

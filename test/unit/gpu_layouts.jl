@@ -18,6 +18,10 @@ using Oceananigans.Utils: KernelParameters, Utils, launch!
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
+@testset "Optimizations switched off by the environment" begin
+    withenv(() -> @test(Utils.switched_off.(["F16", "F36", "F3"]) == [true, true, false]), "AEOLUS_INFRA_DISABLE" => " F16, F36 ")
+end
+
 @testset "Scoped field layout and VMM configuration" begin
     @test Grids.current_field_layout() === nothing
 

@@ -1139,8 +1139,7 @@ function allocate_cuda_field_with_layout(::Type{FT}, Tsz::NTuple{3, Int}, offset
         return UT.StaticStridesOffsetArray(allocate_cuda_array(FT, Tsz; compressed), offsets...)
     end
     # Only a `StaticStridesOffsetArray` can share its parent with the start state of a time step.
-    # `F16` in the comma-separated list `AEOLUS_INFRA_DISABLE` switches this off.
-    "F16" in eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',') && return data
+    UT.switched_off("F16") && return data
     return UT.StaticStridesOffsetArray(parent(data), offsets...)
 end
 
