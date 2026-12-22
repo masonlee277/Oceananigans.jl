@@ -442,17 +442,17 @@ end
 
     location = Oceananigans.instantiated_location(first(kernel_args))
 
-    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
-                                       location,
-                                       reduced_dimensions,
-                                       workgroup,
-                                       always_inline,
-                                       fastmath,
-                                       maxregs,
-                                       codegen,
-                                       clustersize)
+    kernel, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(exclude_periphery);
+                                        location,
+                                        reduced_dimensions,
+                                        workgroup,
+                                        always_inline,
+                                        fastmath,
+                                        maxregs,
+                                        codegen,
+                                        clustersize)
 
-    loop! = kernel_versions(loop!, kernel_args)
+    loop! = kernel_versions(kernel, kernel_args)
 
     # Don't launch kernels with no size
     if length(worksize) > 0

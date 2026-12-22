@@ -22,6 +22,12 @@ const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
     withenv(() -> @test(Utils.switched_off.(["F16", "F36", "F3"]) == [true, true, false]), "AEOLUS_INFRA_DISABLE" => " F16, F36 ")
 end
 
+@testset "Launches know the types of their arguments" begin
+    # `Core.Box` holds a variable that a closure captures and that is assigned more than once
+    launch_bodies = Base.bodyfunction.(methods(Utils._launch!))
+    @test !any(code -> occursin("Core.Box", string(code)), mapreduce(code_lowered, vcat, launch_bodies))
+end
+
 @testset "Scoped field layout and VMM configuration" begin
     @test Grids.current_field_layout() === nothing
 
