@@ -272,8 +272,15 @@ Return `systems` as a tuple. Systems that have arguments in common can be of ano
     return nothing
 end
 
+@kernel function solve_tridiagonal_columns_locally!(ϕ, columns, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) (W, Nz, S)
+    solve_column_locally!(i, j, grid, ϕ, columns, memory, lane, Val(Nz), Val(B))
+end
+
 # Every workgroup solves one of the systems
-@kernel function solve_tridiagonal_columns_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+@kernel function solve_batch_of_columns_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
     i, j, n = @index(Global, NTuple)
     lane = @index(Local, Linear)
     memory = @localmem eltype(grid) (W, Nz, S)
@@ -281,19 +288,27 @@ end
 end
 
 """
-    solve_columns_locally!(ϕ::Tuple, systems, grid; compiler_options...)
+    solve_columns_locally!(ϕ::Tuple, systems, grid)
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
-`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. The options are those of `launch!`.
+`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common.
 """
-function solve_columns_locally!(ϕ::Tuple, systems, grid; compiler_options...)
+function solve_columns_locally!(ϕ::Tuple, systems, grid)
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
+    arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
-    width = column_scratch_width(architecture(grid), grid, slots)
+    width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
+
     Nx, Ny, Nz = size(grid)
-    launch!(architecture(grid), grid, (Nx, Ny, length(ϕ)), solve_tridiagonal_columns_locally!, ϕ, systems, grid,
-            Val(width), Val(Nz), Val(slots), Val(levels_per_block(architecture(grid))); workgroup = Val((width, 1, 1)), compiler_options...)
+    sizes = (Val(width), Val(Nz), Val(slots), Val(levels_per_block(arch)))
+    if length(ϕ) == 1
+        launch!(arch, grid, :xy, solve_tridiagonal_columns_locally!,
+                first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((width, 1)))
+    else
+        launch!(arch, grid, (Nx, Ny, length(ϕ)), solve_batch_of_columns_locally!,
+                ϕ, systems, grid, sizes...; workgroup = Val((width, 1, 1)))
+    end
     return true
 end
 

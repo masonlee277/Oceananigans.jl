@@ -332,12 +332,15 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     ϕ = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
     launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
 
-    ϕ_local = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
-    systems = (Solvers.TridiagonalColumns(a, b, c, f, nothing, ()),)
-    launch!(arch, grid, (Nx, Ny, 1), Solvers.solve_tridiagonal_columns_locally!, (ϕ_local,), systems, grid,
-            Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block); workgroup = Val((4, 1, 1)))
+    # Alone, and as both systems of a batch
+    alone, first_of_batch, second_of_batch = ntuple(_ -> ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs), 3)
+    columns = Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
+    sizes = (Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block))
+    launch!(arch, grid, :xy, Solvers.solve_tridiagonal_columns_locally!, alone, columns, grid, sizes...; workgroup = Val((4, 1)))
+    launch!(arch, grid, (Nx, Ny, 2), Solvers.solve_batch_of_columns_locally!, (first_of_batch, second_of_batch), (columns, columns), grid,
+            sizes...; workgroup = Val((4, 1, 1)))
 
-    return all(n -> Array(ϕ_local[n]) == Array(ϕ[n]), 1:num_rhs)
+    return all(solutions -> map(Array, solutions) == map(Array, ϕ), (alone, first_of_batch, second_of_batch))
 end
 
 @testset "Batched tridiagonal solvers" begin
