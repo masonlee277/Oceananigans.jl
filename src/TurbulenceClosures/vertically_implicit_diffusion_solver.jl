@@ -1,9 +1,6 @@
-using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection,
-                              implicit_advection_diagonal,
+using Oceananigans.Advection: implicit_advection_diagonal,
                               implicit_advection_lower_diagonal,
-                              implicit_advection_upper_diagonal,
-                              implicit_vertical_velocity,
-                              vertical_scheme
+                              implicit_advection_upper_diagonal
 using Oceananigans.BoundaryConditions: Bottom, ImmersedFacet, Top, implicit_flux_coefficient, needs_implicit_solver
 using Oceananigans.Fields: location
 using Oceananigans.Forcings: implicit_forcing_coefficient
@@ -194,9 +191,6 @@ struct VerticallyImplicitDiffusionLowerDiagonal end
 struct VerticallyImplicitDiffusionDiagonal end
 struct VerticallyImplicitDiffusionUpperDiagonal end
 
-# Without diffusion, adaptive-implicit advection is explicit wherever the CFL number is small
-Solvers.identity_columns(::VerticallyImplicitDiffusionDiagonal) = true
-
 """
 $(TYPEDSIGNATURES)
 
@@ -262,19 +256,6 @@ end
     dbc = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     dF  = forcing_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, forcing)
     return dκ + dw + dbc + dF
-end
-
-# Advection alone leaves the columns unchanged in which all of the vertical velocity is explicit
-@inline function Solvers.identity_column(i, j, grid, ::VerticallyImplicitDiffusionLowerDiagonal, ::VerticallyImplicitDiffusionDiagonal,
-                                         ::VerticallyImplicitDiffusionUpperDiagonal, p, ::ZDirection, ::Nothing, K, id, ℓx, ℓy, ::Center, Δt, clk, fields,
-                                         advection::AdaptiveImplicitVerticalAdvection, w, density, top_bc, bottom_bc, immersed_bc, ϕ, ::Nothing)
-    scheme = vertical_scheme(advection)
-    td = TimeSteppers.time_discretization(scheme)
-    identity = !(needs_implicit_solver(top_bc) | needs_implicit_solver(bottom_bc) | needs_implicit_solver(immersed_bc))
-    for k = 1:size(grid, 3)
-        identity &= iszero(implicit_vertical_velocity(ℓx, ℓy, i, j, k, grid, scheme, td, w))
-    end
-    return identity
 end
 
 # The known w[Nz+1], nonzero with a free surface or an open top, enters the right hand side of row Nz
