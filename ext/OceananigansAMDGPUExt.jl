@@ -70,8 +70,8 @@ end
     return dst
 end
 
-@inline convert_to_device(::ROCGPU, args) = AMDGPU.rocconvert(args)
-@inline convert_to_device(::ROCGPU, args::Tuple) = map(AMDGPU.rocconvert, args)
+# Converting for a stream records that the stream uses the arrays, so that reading them on the host waits for it
+@inline AC.convert_to_device(::ROCGPU, args) = AMDGPU.rocconvert(args, AMDGPU.stream())
 
 BC.validate_boundary_condition_architecture(::ROCArray, ::AC.GPU, bc, side) = nothing
 
