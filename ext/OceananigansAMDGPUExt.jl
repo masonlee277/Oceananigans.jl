@@ -162,7 +162,10 @@ allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
 wavefront_workgroup(Wx) = UT.heuristic_workgroup(Wx)
 wavefront_workgroup(Wx, Wy, Wz...) = Wx >= 64 && Wy > 1 ? (64, min(4, Wy)) : UT.heuristic_workgroup(Wx, Wy, Wz...)
 
-@device_override @inline UT.warp_ballot(predicate::Bool) = AMDGPU.Device.ballot(predicate)
+# A wavefront of 64 lanes holds two groups of 32 lanes, and each lane gets the mask of its own group
+@inline lane_group_mask(wavefront_mask::UInt64, lane) = (wavefront_mask >> (lane & 0x20)) % UInt32
+
+@device_override @inline UT.warp_ballot(predicate::Bool) = lane_group_mask(AMDGPU.Device.ballot(predicate), AMDGPU.Device.activelane())
 UT.supports_warp_compaction(::ROCGPU) = true
 
 # The division of `BackendOptimizedDivision` without a method for the backend
