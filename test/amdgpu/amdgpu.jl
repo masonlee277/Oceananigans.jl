@@ -5,7 +5,7 @@ using KernelAbstractions: @kernel, @index
 using SeawaterPolynomials.TEOS10: TEOS10EquationOfState
 
 using Oceananigans.Grids: with_field_layout
-using Oceananigans.Utils: BackendOptimizedDivision, GraphCache, execute_captured!, newton_div, supports_graphs
+using Oceananigans.Utils: BackendOptimizedDivision, GraphCache, atomic_increment!, execute_captured!, newton_div, supports_graphs, warp_ballot
 
 function build_and_timestep_simulation(model)
     FT = eltype(model)
@@ -158,6 +158,28 @@ end
         _divide!(AMDGPU.ROCBackend())(c, a, b; ndrange = length(c))
         @test all(isapprox.(Array(c), Array(a) ./ Array(b); rtol = 4eps(FT)))
     end
+end
+
+@kernel function _append_row_masks!(rows, count, active)
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, NTuple)[1]
+    mask = warp_ballot(@inbounds active[i, j])
+    if lane == 1 && mask != 0
+        slot = atomic_increment!(count)
+        @inbounds rows[slot] = (UInt32(j), mask)
+    end
+end
+
+@testset "AMDGPU ballots of rows with 32 cells" begin
+    active = zeros(Bool, 32, 4)
+    active[1:2:32, 1] .= true
+    active[17:32, 2] .= true
+    active[8, 4] = true
+
+    rows, count = ROCArray{Tuple{UInt32, UInt32}}(undef, 4), AMDGPU.zeros(Int32, 1)
+    _append_row_masks!(AMDGPU.ROCBackend(), (32, 4))(rows, count, ROCArray(active); ndrange = size(active))
+    @test Array(count) == [3]
+    @test sort(Array(rows)[1:3]) == [(0x00000001, 0x55555555), (0x00000002, 0xffff0000), (0x00000004, 0x00000080)]
 end
 
 @kernel function _increment!(c)

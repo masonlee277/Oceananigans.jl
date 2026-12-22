@@ -68,7 +68,7 @@ Adapt.adapt_structure(to, mask::SparseWarpMask) =
     if active && 0 <= wid < mask.nwarps
         word_index = (wid >> 5) + 1
         bit_mask = one(UInt32) << (wid & 31)
-        @inbounds mask.bits[word_index] |= bit_mask
+        @inbounds @atomic mask.bits[word_index] |= bit_mask
     end
     return nothing
 end
