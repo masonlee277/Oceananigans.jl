@@ -396,6 +396,14 @@ end
 """
 $(TYPEDSIGNATURES)
 
+Return the kernel argument `arg` in the form for a launch over `worksize` in groups of the static size `workgroup`.
+Defaults to `arg`, for arguments whose device code does not depend on the shape of the launch.
+"""
+@inline specialize_for_launch(arg, workgroup, worksize) = arg
+
+"""
+$(TYPEDSIGNATURES)
+
 Launches `kernel!` with arguments `kernel_args`
 over the `dims` of `grid` on the architecture `arch`.
 Kernels run on the default stream.
@@ -451,7 +459,9 @@ end
             Base.inferencebarrier(autotune_or_replay_launch!)(arch, grid, kernel!, loop!, worksize, kernel_args)
         else
             GC.@preserve kernel_args begin
-                loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+                device_args = Architectures.convert_to_device(arch, kernel_args)
+                launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(loop!), worksize), Val(N))
+                loop!(launch_args...; ndrange = launch_ndrange(worksize))
             end
         end
     end

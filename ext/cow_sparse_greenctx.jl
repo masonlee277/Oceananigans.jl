@@ -65,17 +65,19 @@ end
 
 # `nwarps` is an `Int32`, so 32 bits of an index are enough, and those of a negative one are out of bounds.
 # Without a check for the conversion, the index is computed with 32 bits, too.
-CUDA.@device_override @inline function UT.mark_active_warp!(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}},
-                                                            warp_index::Integer, active::Bool)
+CUDA.@device_override @inline function UT.mark_active_warp!(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}, WholeRows},
+                                                            warp_index::Integer, active::Bool) where WholeRows
     wid = warp_index % UInt32
     wid < mask.nwarps % UInt32 || return nothing
     amask = CUDA.active_mask()
     ballot = CUDA.vote_ballot_sync(amask, active)
-    ballot == zero(UInt32) && return nothing
-    # The first active lane marks for all lanes in its row. In workgroups with less than 32 cells along x, a warp holds more rows.
-    leader = trailing_zeros(ballot)
-    leader_wid = CUDA.shfl_sync(amask, wid, leader + 1)
-    if active && (cuda_lane_id() == leader % UInt32 || wid != leader_wid)
+    marks = ballot != zero(UInt32) && cuda_lane_id() == UInt32(trailing_zeros(ballot))
+    if !WholeRows && ballot != zero(UInt32)
+        # The first active lane marks its own row only
+        first_wid = CUDA.shfl_sync(amask, wid, trailing_zeros(ballot) + 1)
+        marks |= active & (wid != first_wid)
+    end
+    if marks
         word_index = wid >> UInt32(5)
         bit_mask = one(UInt32) << (wid & UInt32(31))
         cuda_global_red_or_u32!(mask.ptr + Int(word_index) * 4, bit_mask)
@@ -94,7 +96,7 @@ CUDA.@device_override @inline function UT.warp_is_active(mask::UT.SparseWarpMask
 end
 
 @static if HAS_CUDA_ALIAS_HOOKS
-    @inline CUDA.CUDACore.alias_pointer_offset(::Type{UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}}}) = 0
+    @inline CUDA.CUDACore.alias_pointer_offset(::Type{<:UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}}}) = 0
     @inline function CUDA.CUDACore.alias_extent(mask::UT.SparseWarpMaskDev{Core.LLVMPtr{UInt32, CUDA.AS.Global}})
         base = UInt(mask.ptr)
         nwords = max(1, cld(Int(mask.nwarps), 32))
