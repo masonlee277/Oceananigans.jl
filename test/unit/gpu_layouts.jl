@@ -5,12 +5,12 @@ using CanonicalDeviceArrays: canonical_arrays_enabled
 using CUDA: CUDA
 using KernelAbstractions: KernelAbstractions, @index, @kernel
 using OffsetArrays: OffsetArrays
-using Test: @test, @test_throws, @testset, detect_ambiguities
+using Test: @inferred, @test, @test_throws, @testset, detect_ambiguities
 
 using Oceananigans: Oceananigans, CPU, Center, CenterField, GPU, Periodic, RectilinearGrid,
                     fill_halo_regions!, interior, set!
 using Oceananigans.Grids: Grids
-using Oceananigans.Utils: Utils
+using Oceananigans.Utils: KernelParameters, Utils
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
@@ -500,6 +500,20 @@ end
     Utils.zero_sparse_warp_mask!(mask)
     @test !Utils.warp_is_active(mask, 0)
     @test !Utils.warp_is_active(mask, 15)
+
+    # One lane can mark for its warp only if the launch is known to give each warp cells of a single row
+    device_mask = Utils.SparseWarpMaskDev(C_NULL, Int32(8), Int32(4))
+    marks_whole_rows(::Utils.SparseWarpMaskDev{<:Any, WholeRows}) where WholeRows = WholeRows
+    grid = RectilinearGrid(CPU(), size = (64, 32, 4), extent = (1, 1, 1))
+    @test !marks_whole_rows(device_mask)
+    for (workspec, workgroup, whole_rows) in ((:xyz, Val((32, 4)), true), (:xyz, Val((64, 2)), true),
+                                              (:xyz, Val((16, 16)), false), (:xyz, Val((48, 4)), false),
+                                              (:yz, Val((32, 4)), false), (KernelParameters(2:63, 1:32, 1:4), Val((32, 4)), false))
+        loop!, worksize = Utils.configure_kernel(CPU(), grid, workspec, _mark_active_rows!; workgroup)
+        mask = @inferred Utils.specialize_for_launch(device_mask, KernelAbstractions.workgroupsize(loop!), worksize)
+        @test marks_whole_rows(mask) == whole_rows
+        @test mask.nwarps == device_mask.nwarps
+    end
 
     # A warp of a workgroup with 16 x 16 cells holds two rows
     if CUDA.functional()

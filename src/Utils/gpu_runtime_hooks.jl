@@ -34,11 +34,21 @@ struct SparseWarpMask{A <: AbstractVector{UInt32}}
     ndrange :: NTuple{3, Int}
 end
 
-struct SparseWarpMaskDev{P}
+# With `WholeRows`, all lanes of a warp mark the same row of 32 cells, so that one of them can mark for the warp
+struct SparseWarpMaskDev{P, WholeRows}
     ptr :: P
     nwarps :: Int32
     warps_per_block :: Int32
 end
+
+SparseWarpMaskDev(ptr::P, nwarps, warps_per_block) where P = SparseWarpMaskDev{P, false}(ptr, nwarps, warps_per_block)
+
+# A launch over all three dimensions from the first cell on, in workgroups whose rows are made of whole warps
+@inline whole_rows(workgroup, worksize) = false
+@inline whole_rows(::Type{StaticSize{W}}, ::StaticSize{S}) where {W, S} = S isa NTuple{3, Int} && W[1] % 32 == 0
+
+@inline specialize_for_launch(mask::SparseWarpMaskDev{P}, workgroup, worksize) where P =
+    SparseWarpMaskDev{P, whole_rows(workgroup, worksize)}(mask.ptr, mask.nwarps, mask.warps_per_block)
 
 function allocate_sparse_warp_mask(arch, ndrange::NTuple{3, Int};
                                    block_size::Int = 256,
