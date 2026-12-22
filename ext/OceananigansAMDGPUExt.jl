@@ -159,4 +159,7 @@ allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
 wavefront_workgroup(Wx) = UT.heuristic_workgroup(Wx)
 wavefront_workgroup(Wx, Wy, Wz...) = Wx >= 64 && Wy > 1 ? (64, min(4, Wy)) : UT.heuristic_workgroup(Wx, Wy, Wz...)
 
+@device_override @inline UT.warp_ballot(predicate::Bool) = AMDGPU.Device.ballot(predicate)
+UT.supports_warp_compaction(::ROCGPU) = true
+
 end # module

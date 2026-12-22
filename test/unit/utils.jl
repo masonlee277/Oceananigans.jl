@@ -250,9 +250,9 @@ end
     lane = @index(Local, NTuple)[1]
     predicate = j == 1 ? isodd(lane) : (j == 2 ? (lane > 16) : false)
     mask = warp_ballot(predicate)
-    if lane == 1 && mask != UInt32(0)
+    if lane == 1 && !iszero(mask)
         slot = atomic_increment!(count)
-        @inbounds masks[slot] = (UInt32(j), mask)
+        @inbounds masks[slot] = (j, mask)
     end
 end
 
@@ -1901,15 +1901,17 @@ end
 
         for arch in archs
             if supports_warp_compaction(arch)
-                masks = on_architecture(arch, Vector{Tuple{UInt32, UInt32}}(undef, 3))
+                lanes = KernelAbstractions.KernelInterface.sub_group_size(device(arch))
+                Mask = lanes == 64 ? UInt64 : UInt32
+                masks = on_architecture(arch, Vector{Tuple{Int, Mask}}(undef, 3))
                 gpu_count = on_architecture(arch, zeros(Int32, 1))
-                kernel! = _test_warp_compact_kernel!(device(arch), (32, 3))
-                kernel!(masks, gpu_count; ndrange = (32, 3))
+                kernel! = _test_warp_compact_kernel!(device(arch), (lanes, 3))
+                kernel!(masks, gpu_count; ndrange = (lanes, 3))
                 Oceananigans.Utils.sync_device!(arch)
 
                 @test Array(gpu_count)[1] === Int32(2)
                 collected = sort(Array(masks)[1:2]; by = first)
-                @test collected == [(UInt32(1), UInt32(0x55555555)), (UInt32(2), UInt32(0xffff0000))]
+                @test collected == [(1, typemax(Mask) ÷ Mask(3)), (2, typemax(Mask) << 16)]
             end
         end
     end
