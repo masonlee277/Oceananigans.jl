@@ -410,6 +410,12 @@ end
 end
 
 function __init__()
+    # Redefining a function recompiles its callers, which packages can't do while they are precompiled
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    if !precompiling && switched_off("F64")
+        @eval @inline atomic_increment!(counter) = @inbounds @atomic counter[1] += one(eltype(counter))
+    end
+
     cache_path = Base.get(ENV, "OCEANANIGANS_AUTOTUNE_CACHE", "")
     isempty(cache_path) && return nothing
     if isfile(cache_path)

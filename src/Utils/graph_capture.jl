@@ -26,6 +26,28 @@ capture_graph(arch, f) = nothing
 update_graph(arch, handle, f) = capture_graph(arch, f)
 function launch_graph end
 
+# Return the graph that `capture` records from `f`, or `nothing` if the device cannot capture the work of `f`.
+# Errors of `f` that are not capture errors are thrown, also if `capture` swallows them.
+function record_graph(f, capture, is_capture_error)
+    failure = Ref{Any}(nothing)
+    body() = try
+        f()
+        nothing
+    catch err
+        failure[] = err
+        rethrow()
+    end
+    graph = try
+        capture(body)
+    catch err
+        isnothing(failure[]) && !is_capture_error(err) && rethrow()
+        nothing
+    end
+    isnothing(failure[]) && return graph
+    is_capture_error(failure[]) && return nothing
+    throw(failure[])
+end
+
 const GRAPH_CACHE_EPOCH = Threads.Atomic{Int}(0)
 const GRAPH_CAPTURE_SUSPENSION_DEPTH = Threads.Atomic{Int}(0)
 

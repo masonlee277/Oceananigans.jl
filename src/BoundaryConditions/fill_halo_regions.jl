@@ -77,11 +77,18 @@ const ArgumentFreeClassification = Union{Value{Nothing}, Gradient, NormalFlow{No
 # Converting `args` for the device can cost more than filling the halos
 @inline halo_fill_args(bcs, args) = needs_halo_fill_args(bcs) ? args : ()
 
+# Whether filling the halo of `bc` depends on the location of the field. Kernels are compiled once for
+# all locations if it doesn't.
+@inline uses_location(bc) = true
+@inline uses_location(::Union{Nothing, Missing, FBC}) = false
+
+@inline halo_fill_location(bcs::Tuple, loc) = canonical_dispatch_enabled() && !any(uses_location, bcs) ? nothing : loc
+
 @inline function fill_halo_event!(c, kernel!, bcs::Tuple{Any, Any}, loc, grid, args...; fill_normal_flow_bcs=true, kwargs...)
     if fills_halo(bcs[1], fill_normal_flow_bcs) | fills_halo(bcs[2], fill_normal_flow_bcs)
         prepare_halo_fill!(bcs[1], c, grid, loc)
         prepare_halo_fill!(bcs[2], c, grid, loc)
-        kernel!(c, bcs[1], bcs[2], loc, grid, halo_fill_args(bcs, args))
+        kernel!(c, bcs[1], bcs[2], halo_fill_location(bcs, loc), grid, halo_fill_args(bcs, args))
     end
     return nothing
 end
@@ -89,7 +96,7 @@ end
 @inline function fill_halo_event!(c, kernel!, bcs::Tuple{Any}, loc, grid, args...; fill_normal_flow_bcs=true, kwargs...)
     if fills_halo(bcs[1], fill_normal_flow_bcs)
         prepare_halo_fill!(bcs[1], c, grid, loc)
-        kernel!(c, bcs[1], loc, grid, halo_fill_args(bcs, args))
+        kernel!(c, bcs[1], halo_fill_location(bcs, loc), grid, halo_fill_args(bcs, args))
     end
     return nothing
 end
@@ -97,7 +104,7 @@ end
 @inline function fill_halo_event!(c, kernel!, bc, loc, grid, args...; fill_normal_flow_bcs=true, kwargs...)
     if fills_halo(bc, fill_normal_flow_bcs)
         prepare_halo_fill!(bc, c, grid, loc)
-        kernel!(c, bc, loc, grid, halo_fill_args(bc, args))
+        kernel!(c, bc, halo_fill_location((bc,), loc), grid, halo_fill_args(bc, args))
     end
     return nothing
 end

@@ -11,13 +11,13 @@ using Adapt: Adapt, adapt
 using FFTW: FFTW
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, on_architecture
+using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, child_architecture, device, on_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Fields: AbstractField, CenterField, field, topology
+using Oceananigans.Fields: AbstractField, CenterField, OneField, ZeroField, field, topology
 using Oceananigans.Grids: AbstractGrid, BoundaryTopology, Bounded, Flat, Periodic,
                           XYRegularRG, XZRegularRG, YZRegularRG, XYZRegularRG,
                           RectilinearGrid, RegularVerticalCoordinate, inactive_cell
-using Oceananigans.Utils: launch!, worksize, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, heuristic_workgroup, launch!, switched_off, worksize, SIGNATURES, TYPEDSIGNATURES
 
 """
 $(TYPEDSIGNATURES)
@@ -30,6 +30,7 @@ reshaped_size(N, dim) = dim == 1 ? (N, 1, 1) :
                         dim == 2 ? (1, N, 1) :
                         dim == 3 ? (1, 1, N) : nothing
 
+include("active_column_array.jl")
 include("batched_tridiagonal_solver.jl")
 include("conjugate_gradient_solver.jl")
 include("poisson_eigenvalues.jl")

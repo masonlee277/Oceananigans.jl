@@ -1,5 +1,5 @@
 using Oceananigans: prognostic_state, restore_prognostic_state!
-using Oceananigans.Architectures: CPU, convert_to_device, on_architecture
+using Oceananigans.Architectures: CPU, GPU, architecture, convert_to_device, on_architecture
 using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, BoundaryCondition,
                                        FieldBoundaryConditions, LeftBoundary, MCBC,
                                        NFBC, RightBoundary, Zipper, construct_boundary_conditions_kernels,
@@ -7,10 +7,10 @@ using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, 
                                        validate_boundary_condition_topology
 using Oceananigans.Grids: default_indices, halo_size, index_range_contains, interior_parent_indices, offset_data,
                           parent_index_range, validate_indices
-using Oceananigans.Utils: @apply_regionally, getregion
+using Oceananigans.Utils: @apply_regionally, getregion, switched_off
 
 using Base: @propagate_inbounds
-using GPUArraysCore: @allowscalar
+using GPUArraysCore: @allowscalar, AbstractGPUArray
 using KernelAbstractions: @index, @kernel
 using LinearAlgebra: LinearAlgebra
 using ReactantCore: ReactantCore
@@ -718,11 +718,8 @@ dot!(r, a::AbstractField, b::AbstractField; condition = nothing) = local_dot!(r,
 
 # The dot product over the cells of `a` and `b` that live on this rank; distributed fields
 # extend `dot!` to reduce it across ranks
-function local_dot!(r, a::AbstractField, b::AbstractField; condition = nothing)
-    fill!(r, 0)
-    Base.mapreducedim!(identity, +, r, reduction_operand(dot_operand(a, b, condition)))
-    return r
-end
+local_dot!(r, a::AbstractField, b::AbstractField; condition = nothing) =
+    sum!(r, reduction_operand(dot_operand(a, b, condition)))
 
 # The lazy operand whose sum is the dot product of `a` and `b` under `condition`: the product of
 # `a` and `b`, each conditioned as by `condition_operand`. `AbstractOperations` extends it to
@@ -735,6 +732,8 @@ function LinearAlgebra.dot(a::AbstractField, b::AbstractField; condition = nothi
 end
 
 function LinearAlgebra.norm(a::AbstractField; condition = nothing)
+    data = gpu_interior(a, condition)
+    isnothing(data) || return convert(eltype(a.grid), sqrt(sum(x -> x * x, data; init = zero(a.grid))))
     r = zeros(a.grid, 1)
     Base.mapreducedim!(x -> x * x, +, r, reduction_operand(condition_operand(a, condition, zero(eltype(a)))))
     return @allowscalar sqrt(r[1])
@@ -836,6 +835,20 @@ const Identity = typeof(Base.identity)
 @inline windowed_reduction_operand(c, ::Tuple) = view(c, axes(c)...)
 @inline windowed_reduction_operand(c, indices) = c
 
+# The interior of `c` where a reduction of `c` to a number under `condition` reduces just that on a
+# GPU, which takes no field for the result; `nothing` for operations, conditions (that of an
+# immersed grid included) and other architectures
+gpu_interior(c, condition) = nothing
+
+function gpu_interior(c::Field, condition)
+    switched_off("F63") && return nothing
+    unconditioned = condition_operand(c, condition, zero(eltype(c))) === c
+    return architecture(c) isa GPU && unconditioned ? gpu_view(interior(c)) : nothing
+end
+
+gpu_view(data) = nothing
+gpu_view(data::SubArray{<:Any, 3, <:AbstractGPUArray}) = data
+
 # The mask stands in for the values of `f` where a condition doesn't hold, so it takes their type
 @inline function mapped_eltype(f, a)
     T = Base.promote_op(f, eltype(a))
@@ -897,9 +910,12 @@ for reduction in (:sum, :maximum, :minimum, :all, :any, :prod)
                                    mask = get_neutral_mask(Base.$(reduction!)),
                                    dims = :)
 
+            T = filltype(Base.$(reduction!), c)
+            data = dims isa Colon ? gpu_interior(c, condition) : nothing
+            isnothing(data) || return convert(T, Base.$(reduction)(f, data))
+
             mask = convert_mask(mapped_eltype(f, c), mask)
             conditioned_c = condition_operand(f, c, condition, mask)
-            T = filltype(Base.$(reduction!), c)
             loc = reduced_location(instantiated_location(c); dims)
             r = Field(loc, c.grid, T; indices=indices(c))
             initialize_reduced_field!(Base.$(reduction!), identity, r, conditioned_c)
@@ -918,9 +934,14 @@ for reduction in (:sum, :maximum, :minimum, :all, :any, :prod)
     end
 end
 
-# Improve me! We can should both the extrema in one single reduction instead of two
-Base.extrema(c::AbstractField; kwargs...) = (minimum(c; kwargs...), maximum(c; kwargs...))
-Base.extrema(f, c::AbstractField; kwargs...) = (minimum(f, c; kwargs...), maximum(f, c; kwargs...))
+Base.extrema(c::AbstractField; kwargs...) = extrema(identity, c; kwargs...)
+
+# Both extrema in a single reduction where a GPU reduces the interior, else in two
+function Base.extrema(f, c::AbstractField; condition = nothing, dims = :, kwargs...)
+    data = dims isa Colon ? gpu_interior(c, condition) : nothing
+    isnothing(data) || return map(Base.Fix1(convert, eltype(c)), extrema(f, data))
+    return minimum(f, c; condition, dims, kwargs...), maximum(f, c; condition, dims, kwargs...)
+end
 
 # Index reductions: locate extrema over `interior(c)`, returning indices in the field's own
 # axes so that `c[argmax(c)] == maximum(c)` — which for default fields coincide with positional

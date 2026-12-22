@@ -21,7 +21,9 @@ export
     DistributedFillHalo
 
 using Adapt: Adapt, adapt
-using KernelAbstractions: @index, @kernel
+using CanonicalDeviceArrays: CanonicalDenseField, canonical_arrays_enabled, canonical_dispatch_enabled, reduced_dims, without_shape
+using KernelAbstractions: @index, @kernel, workgroupsize
+using KernelAbstractions.NDIteration: DynamicSize
 
 using Oceananigans: Oceananigans, defaults
 using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, child_architecture, on_architecture
@@ -29,7 +31,7 @@ using Oceananigans.Grids: Grids, AbstractGrid, Center, CenterFolded, CenterFoldC
                           FaceFoldConnected, Flat, LatitudeLongitudeGrid, Open, TwoSided,
                           connected_range, open_boundary_range, halo_size, left_domain_halo, node, Pole, right_domain_halo, λnode, φnode, λnodes, φnodes, topology
 using Oceananigans.Operators: Ax, Ay, Az, V⁻¹, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ
-using Oceananigans.Utils: ExplicitTimeDiscretization, IMEXTimeDiscretization, StaticStridesOffsetArray, launch!, named_tuple, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: ExplicitTimeDiscretization, IMEXTimeDiscretization, StaticStridesOffsetArray, launch!, named_tuple, switched_off, SIGNATURES, TYPEDSIGNATURES
 
 # All possible fill_halo! kernels
 struct WestAndEast end
@@ -74,5 +76,12 @@ include("open_boundary_schemes/oblique_radiation.jl")
 include("open_boundary_schemes/normal_radiation.jl")
 include("open_boundary_schemes/tracer_reservoir.jl")
 include("open_boundary_schemes/tidal_forcing.jl")
+
+# Redefining a function recompiles its callers, which packages can't do while they are precompiled
+function __init__()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && switched_off("F107") && @eval skip_overwritten_corners() = false
+    return nothing
+end
 
 end # module

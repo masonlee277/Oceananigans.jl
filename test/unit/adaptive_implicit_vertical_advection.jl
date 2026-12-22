@@ -15,7 +15,10 @@ using Oceananigans.Operators: volume, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization,
                                  RungeKutta3TimeStepper, time_discretization, implicit_step!, reset!,
                                  SSPRungeKutta3TimeStepper, SplitRungeKuttaTimeStepper, QuasiAdamsBashforth2TimeStepper
-using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, VerticallyImplicitTimeDiscretization
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
+using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, VerticallyImplicitTimeDiscretization,
+                                       VerticallyImplicitDiffusionLowerDiagonal, VerticallyImplicitDiffusionDiagonal,
+                                       VerticallyImplicitDiffusionUpperDiagonal
 
 @testset "AdaptiveVerticallyImplicitDiscretization construction" begin
     td = AdaptiveVerticallyImplicitDiscretization(cfl=0.3)
@@ -307,6 +310,49 @@ end
         @test all(isfinite, interior(q))
         # The upwind operator is flux-form, so a closed column conserves ∑ V q (uniform V here).
         @test sum(interior(q)) ≈ mass₀ rtol=1e-10
+    end
+end
+
+@testset "Factorized AIVA solve with explicit and implicit columns" begin
+    for arch in archs, FT in float_types
+        A = typeof(arch)
+        grid = RectilinearGrid(arch, FT, size=(37, 29, 8), extent=(1, 1, 1))
+
+        Δt = one(FT)
+        td = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5)
+        td.Δt[] = Δt
+        scheme = WENO(FT; time_discretization=td)
+
+        # α ≤ 0.4 for x < 1/2, and up to 8 in the other columns
+        W = ZFaceField(grid)
+        set!(W, (x, y, z) -> (x < 1/2 ? 0.05 : 1) * sinpi(4x) * cospi(2y) * sinpi(z))
+        fill_halo_regions!(W)
+
+        q = CenterField(grid)
+        set!(q, (x, y, z) -> 1 + x + y * z)
+
+        coefficients = (lower_diagonal = VerticallyImplicitDiffusionLowerDiagonal(),
+                        diagonal = VerticallyImplicitDiffusionDiagonal(),
+                        upper_diagonal = VerticallyImplicitDiffusionUpperDiagonal())
+
+        solver = BatchedTridiagonalSolver(grid; coefficients...)
+        factorized_solver = BatchedTridiagonalSolver(grid; coefficients..., factorized=true)
+
+        bcs = q.boundary_conditions
+        args = (nothing, nothing, nothing, Center(), Center(), Center(), Δt, Clock(grid), (;),
+                scheme, W, nothing, bcs.top, bcs.bottom, bcs.immersed, q, nothing)
+
+        ϕ, ψ = CenterField(grid), CenterField(grid)
+        compute_factorization!(factorized_solver, args...)
+        solve!(ϕ, solver, q, args...)
+        solve!(ψ, factorized_solver, q, args...)
+
+        changed = Array(interior(ϕ)) .!= Array(interior(q))
+
+        @testset "[$A, $FT]" begin
+            @test Array(interior(ϕ)) == Array(interior(ψ))
+            @test any(changed[20:37, :, :]) && !any(changed[1:18, :, :])
+        end
     end
 end
 
