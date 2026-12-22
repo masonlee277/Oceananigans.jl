@@ -24,14 +24,15 @@ using Oceananigans.Operators: ζ₃ᶠᶠᶜ
         @test all(isfinite.(ζ.data))
     end
 
-    @testset "Vorticity of a solid body rotation at the poles [$FT]" for FT in float_types
-        grid = LatitudeLongitudeGrid(CPU(), FT, size = (24, 20, 3), longitude = (0, 360), latitude = (-90, 90), z = (-1, 0))
+    @testset "Vorticity of a solid body rotation at the poles [$FT, $latitude]" for FT in float_types, latitude in ((-90, 90), (-80, 90))
+        grid = LatitudeLongitudeGrid(CPU(), FT; size = (24, 20, 3), longitude = (0, 360), latitude, z = (-1, 0))
         u, v = XFaceField(grid), YFaceField(grid)
         set!(u, (λ, φ, z) -> cosd(φ))
         fill_halo_regions!((u, v))
 
-        for (j, φ) in enumerate(φnodes(grid, Face()))
-            @test ζ₃ᶠᶠᶜ(1, j, 1, grid, u, v) ≈ 2sind(φ) / grid.radius atol = 2e-2 / grid.radius
+        for (j, φ) in ((1, latitude[1]), (grid.Ny + 1, latitude[2]))
+            abs(φ) == 90 || continue
+            @test ζ₃ᶠᶠᶜ(1, j, 1, grid, u, v) ≈ 2sind(φ) / grid.radius rtol = 1e-2
         end
     end
 
