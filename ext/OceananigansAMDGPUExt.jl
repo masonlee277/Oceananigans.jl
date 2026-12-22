@@ -162,4 +162,21 @@ wavefront_workgroup(Wx, Wy, Wz...) = Wx >= 64 && Wy > 1 ? (64, min(4, Wy)) : UT.
 @device_override @inline UT.warp_ballot(predicate::Bool) = AMDGPU.Device.ballot(predicate)
 UT.supports_warp_compaction(::ROCGPU) = true
 
+@device_override @inline UT.newton_div(::Type{UT.BackendOptimizedDivision}, a, b) = a * fast_inv_amdgpu(b)
+@device_override @inline UT.fast_rcp_f32(x::Float32) = fast_inv_amdgpu(x)
+
+# `v_rcp_f64` has a relative error of about 2^-24, which a single cubic iteration reduces to rounding errors
+@inline function fast_inv_amdgpu(a::Float64)
+    inv_a = ccall("llvm.amdgcn.rcp.f64", llvmcall, Float64, (Float64,), a)
+    e = fma(inv_a, -a, one(a))
+    e = fma(e, e, e)
+    return fma(e, inv_a, inv_a)
+end
+
+# `v_rcp_f32` is accurate to 1 ULP
+@inline fast_inv_amdgpu(a::Float32) = ccall("llvm.amdgcn.rcp.f32", llvmcall, Float32, (Float32,), a)
+
+# Other number types have no approximate reciprocal instruction
+@inline fast_inv_amdgpu(a) = inv(a)
+
 end # module
