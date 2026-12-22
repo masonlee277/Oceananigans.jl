@@ -172,8 +172,8 @@ Return `(cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ)` for each of the rows `k` to `k + N -
 if the last one is the top row.
 """
 @inline function next_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
-    a, b, c = map(x -> adapt(LoadLevels{N + 1}(i, j, k - 1), x), (columns.a, columns.b, columns.c))
-    f = adapt(LoadLevels{N + 1}(i, j, k), columns.f)
+    a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
+    b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
     p, args = columns.p, load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
     grid = load_spacings(i, j, k - 1, grid, Val(N + 2))
     rows = ntuple(Val(N)) do n
