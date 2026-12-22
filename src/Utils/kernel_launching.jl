@@ -447,7 +447,8 @@ end
     # Don't launch kernels with no size
     if length(worksize) > 0
         if AUTOTUNE_MODE[] !== :off
-            autotune_or_replay_launch!(arch, grid, kernel!, loop!, worksize, kernel_args)
+            # This contains a launch for each workgroup size, so it is only compiled when it is used
+            Base.inferencebarrier(autotune_or_replay_launch!)(arch, grid, kernel!, loop!, worksize, kernel_args)
         else
             GC.@preserve kernel_args begin
                 loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))

@@ -2,6 +2,7 @@
 ##### GPU-aligned 3D offset array layouts and 3D parent views
 #####
 
+using GPUArraysCore: AbstractGPUArray
 using KernelAbstractions: KernelAbstractions
 using KernelInterface: KernelInterface
 using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
@@ -12,7 +13,7 @@ const HAS_KA_COARSENED_IDX = isdefined(KernelAbstractions, :CoarsenedIndex)
 const GLOBAL_ADDRESS_SPACE = 1
 
 @inline @generated function assume_align_global(ptr::Core.LLVMPtr{T, GLOBAL_ADDRESS_SPACE}, ::Val{Align}) where {T, Align}
-    ir = @static if Base.libllvm_version >= v"16"
+    ir = @static if VERSION >= v"1.12.0-DEV.225" # opaque pointers
         """
         declare void @llvm.assume(i1)
         define ptr addrspace(1) @entry(ptr addrspace(1) %p) #0 {
@@ -44,6 +45,79 @@ end
 end
 
 #####
+##### 3D parents of the GPU layouts
+#####
+
+# As GPU arrays, these parents and the views of them (such as the interior of a field) get
+# fills, copies, reductions and broadcasts from GPUArrays.
+abstract type LayoutParent3D{T, A} <: AbstractGPUArray{T, 3} end
+
+const HostLayoutParent3D{T} = LayoutParent3D{T, <:Array}
+
+const WrappedLayoutParent3D{T, N} = Adapt.WrappedArray{T, N, LayoutParent3D, LayoutParent3D{T}}
+const WrappedHostParent3D{T, N} = Adapt.WrappedArray{T, N, HostLayoutParent3D, HostLayoutParent3D{T}}
+
+Base.parent(p::LayoutParent3D) = p.storage
+Base.IndexStyle(::Type{<:LayoutParent3D}) = IndexCartesian()
+Base.@propagate_inbounds Base.getindex(p::LayoutParent3D, I::CartesianIndex{3}) = p[Tuple(I)...]
+Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, I::CartesianIndex{3}) = setindex!(p, v, Tuple(I)...)
+Base.@propagate_inbounds Base.getindex(p::LayoutParent3D, i::Int) = p[CartesianIndices(p)[i]]
+Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, i::Int) = setindex!(p, v, CartesianIndices(p)[i])
+Base.dataids(p::LayoutParent3D) = Base.dataids(p.storage)
+Base.BroadcastStyle(W::Type{<:WrappedLayoutParent3D{T, N}}) where {T, N} =
+    typeof(Base.Broadcast.BroadcastStyle(Adapt.unwrap_type(W)))(Val(N))
+KernelInterface.get_backend(p::LayoutParent3D) = KernelInterface.get_backend(p.storage)
+Architectures.architecture(p::LayoutParent3D) = Architectures.architecture(p.storage)
+
+# Neighboring elements need not be neighbors in memory, so views and reshapes stay wrappers.
+Base.view(p::LayoutParent3D, I::Vararg{Any, N}) where N = invoke(view, Tuple{AbstractArray, Vararg{Any, N}}, p, I...)
+Base.reshape(p::LayoutParent3D, dims::Dims{N}) where N = invoke(reshape, Tuple{AbstractArray, Dims{N}}, p, dims)
+
+Base.fill!(p::LayoutParent3D, v) = (fill!(p.storage, v); p)
+Base.copy(p::LayoutParent3D) = with_storage(p, copy(p.storage))
+Base.zero(p::LayoutParent3D) = with_storage(p, zero(p.storage))
+
+function Base.similar(p::LayoutParent3D{T}, ::Type{E}, dims::Dims) where {T, E}
+    same_layout = E === T && dims == size(p)
+    return same_layout ? with_storage(p, similar(p.storage)) : similar(p.storage, E, dims)
+end
+
+function Base.copyto!(dst::Array{T}, dstart::Integer, src::LayoutParent3D{T}, sstart::Integer, n::Integer) where T
+    host = with_storage(src, Array(src.storage))
+    for (i, I) in zip(dstart:dstart+n-1, view(CartesianIndices(src), sstart:sstart+n-1))
+        dst[i] = host[I]
+    end
+    return dst
+end
+
+function Base.copyto!(dst::HostLayoutParent3D{T}, dstart::Integer, src::Array{T}, sstart::Integer, n::Integer) where T
+    for (i, I) in zip(sstart:sstart+n-1, view(CartesianIndices(dst), dstart:dstart+n-1))
+        dst[I] = src[i]
+    end
+    return dst
+end
+
+function Base.copyto!(dst::LayoutParent3D{T}, dstart::Integer, src::Array{T}, sstart::Integer, n::Integer) where T
+    staged = copyto!(similar(dst.storage, n), 1, src, sstart, n)
+    return copyto!(dst, dstart, staged, 1, n)
+end
+
+# GPUArrays stages copies between a view and an `Array` in an array like the storage. For storage in
+# host memory that is an `Array` again, so these copies are left to `Base`.
+Base.copyto!(dst::Array, dstart::Integer, src::WrappedHostParent3D, sstart::Integer, n::Integer) =
+    invoke(copyto!, Tuple{AbstractArray, Integer, AbstractArray, Integer, Integer}, dst, dstart, src, sstart, n)
+Base.copyto!(dst::WrappedHostParent3D, dstart::Integer, src::Array, sstart::Integer, n::Integer) =
+    invoke(copyto!, Tuple{AbstractArray, Integer, AbstractArray, Integer, Integer}, dst, dstart, src, sstart, n)
+
+function Adapt.adapt_structure(to, p::LayoutParent3D)
+    storage = Adapt.adapt(to, p.storage)
+    return storage isa Array ? Array(p) : with_storage(p, storage)
+end
+
+Architectures.on_architecture(::Architectures.CPU, p::LayoutParent3D) = Array(p)
+Architectures.on_architecture(arch::Architectures.GPU, p::LayoutParent3D) = with_storage(p, on_architecture(arch, p.storage))
+
+#####
 ##### 1. AlignedPitchedOffsetArray (128B X-pitch + (0,0,0) pre-offset device view + 3D parent)
 #####
 
@@ -51,7 +125,7 @@ struct AlignedPitchedOffsetArray{T, S, SX, O, PadHead, A <: AbstractVector{T}} <
     storage :: A
 end
 
-struct AlignedPitchedParent3D{T, S, SX, O, PadHead, A <: AbstractVector{T}} <: AbstractArray{T, 3}
+struct AlignedPitchedParent3D{T, S, SX, O, PadHead, A <: AbstractVector{T}} <: LayoutParent3D{T, A}
     storage :: A
 end
 
@@ -105,7 +179,6 @@ end
 
 Base.parent(a::AlignedPitchedOffsetArray{T, S, SX, O, PadHead, A}) where {T, S, SX, O, PadHead, A} =
     AlignedPitchedParent3D{T, S, SX, O, PadHead, A}(a.storage)
-Base.parent(p::AlignedPitchedParent3D) = p.storage
 OffsetArrays.offsets(::AlignedPitchedOffsetArray{T, S, SX, O}) where {T, S, SX, O} = O
 OffsetArrays.parenttype(::Type{<:AlignedPitchedOffsetArray{T, S, SX, O, PadHead, A}}) where {T, S, SX, O, PadHead, A} =
     AlignedPitchedParent3D{T, S, SX, O, PadHead, A}
@@ -152,11 +225,10 @@ Architectures.on_architecture(::Architectures.CPU, a::AlignedPitchedOffsetArray{
 # 3D 1-based parent view for AlignedPitchedOffsetArray
 Base.size(::AlignedPitchedParent3D{T, S}) where {T, S} = S
 Base.length(::AlignedPitchedParent3D{T, S}) where {T, S} = prod(S)
-Base.IndexStyle(::Type{<:AlignedPitchedParent3D}) = IndexCartesian()
+with_storage(::AlignedPitchedParent3D{T, S, SX, O, PadHead}, storage) where {T, S, SX, O, PadHead} =
+    AlignedPitchedParent3D{eltype(storage), S, SX, O, PadHead, typeof(storage)}(storage)
 Base.BroadcastStyle(::Type{AlignedPitchedParent3D{T, S, SX, O, PadHead, A}}) where {T, S, SX, O, PadHead, A} =
     typeof(Base.Broadcast.BroadcastStyle(A))(Val(3))
-KernelInterface.get_backend(p::AlignedPitchedParent3D) = KernelInterface.get_backend(p.storage)
-Architectures.architecture(p::AlignedPitchedParent3D) = Architectures.architecture(p.storage)
 
 @inline function Base.getindex(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}, ip::Int, jp::Int, kp::Int) where {T, S, SX, O, PadHead}
     @boundscheck checkbounds(p, ip, jp, kp)
@@ -169,48 +241,11 @@ end
     return p
 end
 
-function Base.similar(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}, ::Type{E}, dims::Dims{3}) where {T, S, SX, O, PadHead, E}
-    if E === T && dims == S
-        buf = similar(p.storage)
-        return AlignedPitchedParent3D{T, S, SX, O, PadHead, typeof(buf)}(buf)
-    end
-    return similar(p.storage, E, dims)
-end
-
-Base.similar(p::AlignedPitchedParent3D, ::Type{E}, dims::Dims) where E = similar(p.storage, E, dims)
-
-function Base.copy(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    buf = copy(p.storage)
-    return AlignedPitchedParent3D{T, S, SX, O, PadHead, typeof(buf)}(buf)
-end
-
-function Base.zero(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    buf = zero(p.storage)
-    return AlignedPitchedParent3D{T, S, SX, O, PadHead, typeof(buf)}(buf)
-end
-
-Base.fill!(p::AlignedPitchedParent3D, v) = (fill!(p.storage, v); p)
-
 function Base.copyto!(dst::AlignedPitchedParent3D{T, S, SX, O, PadHead},
                       src::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
     copyto!(dst.storage, src.storage)
     return dst
 end
-
-function Base.Array(p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    host_buf = Array(p.storage)
-    Tx, Ty, Tz = S
-    out = Array{T, 3}(undef, Tx, Ty, Tz)
-    @inbounds for k in 1:Tz, j in 1:Ty
-        src_base = PadHead + SX * ((j - 1) + Ty * (k - 1))
-        for i in 1:Tx
-            out[i, j, k] = host_buf[src_base + i]
-        end
-    end
-    return out
-end
-
-Architectures.on_architecture(::Architectures.CPU, p::AlignedPitchedParent3D) = Array(p)
 
 # 8-byte GPU device views for AlignedPitchedOffsetArray & AlignedPitchedParent3D
 Base.size(::AlignedPitchedParent3DDev{T, S}) where {T, S} = S
@@ -286,11 +321,6 @@ function Adapt.adapt_structure(to, a::AlignedPitchedOffsetArray{T, S, SX, O, Pad
     return AlignedPitchedOffsetArray{eltype(buf), S, SX, O, PadHead, typeof(buf)}(buf)
 end
 
-function Adapt.adapt_structure(to, p::AlignedPitchedParent3D{T, S, SX, O, PadHead}) where {T, S, SX, O, PadHead}
-    buf = Adapt.adapt(to, p.storage)
-    return AlignedPitchedParent3D{eltype(buf), S, SX, O, PadHead, typeof(buf)}(buf)
-end
-
 #####
 ##### 2. ColumnBlockedOffsetArray (ColBlk32z: physical (W=32, Tz, NBX, Ty) + 3D parent)
 #####
@@ -299,7 +329,7 @@ struct ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, A <: AbstractVe
     storage :: A
 end
 
-struct ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, A <: AbstractVector{T}} <: AbstractArray{T, 3}
+struct ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, A <: AbstractVector{T}} <: LayoutParent3D{T, A}
     storage :: A
 end
 
@@ -352,7 +382,6 @@ end
 
 Base.parent(a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, A}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, A} =
     ColumnBlockedParent3D{T, W, S, TZ, NBX, OX + O[1], OY + O[2], OZ + O[3], A}(a.storage)
-Base.parent(p::ColumnBlockedParent3D) = p.storage
 OffsetArrays.offsets(::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O} = O
 OffsetArrays.parenttype(::Type{<:ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, A}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O, A} =
     ColumnBlockedParent3D{T, W, S, TZ, NBX, OX + O[1], OY + O[2], OZ + O[3], A}
@@ -399,11 +428,10 @@ Architectures.on_architecture(::Architectures.CPU, a::ColumnBlockedOffsetArray{T
 # 3D 1-based parent view for ColumnBlockedOffsetArray
 Base.size(::ColumnBlockedParent3D{T, W, S}) where {T, W, S} = S
 Base.length(::ColumnBlockedParent3D{T, W, S}) where {T, W, S} = prod(S)
-Base.IndexStyle(::Type{<:ColumnBlockedParent3D}) = IndexCartesian()
+with_storage(::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, storage) where {T, W, S, TZ, NBX, OXP, OYP, OZP} =
+    ColumnBlockedParent3D{eltype(storage), W, S, TZ, NBX, OXP, OYP, OZP, typeof(storage)}(storage)
 Base.BroadcastStyle(::Type{ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, A}}) where {T, W, S, TZ, NBX, OXP, OYP, OZP, A} =
     typeof(Base.Broadcast.BroadcastStyle(A))(Val(3))
-KernelInterface.get_backend(p::ColumnBlockedParent3D) = KernelInterface.get_backend(p.storage)
-Architectures.architecture(p::ColumnBlockedParent3D) = Architectures.architecture(p.storage)
 
 @inline function Base.getindex(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, ip::Int, jp::Int, kp::Int) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
     @boundscheck checkbounds(p, ip, jp, kp)
@@ -416,45 +444,11 @@ end
     return p
 end
 
-function Base.similar(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, ::Type{E}, dims::Dims{3}) where {T, W, S, TZ, NBX, OXP, OYP, OZP, E}
-    if E === T && dims == S
-        buf = similar(p.storage)
-        return ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, typeof(buf)}(buf)
-    end
-    return similar(p.storage, E, dims)
-end
-
-Base.similar(p::ColumnBlockedParent3D, ::Type{E}, dims::Dims) where E = similar(p.storage, E, dims)
-
-function Base.copy(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    buf = copy(p.storage)
-    return ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, typeof(buf)}(buf)
-end
-
-function Base.zero(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    buf = zero(p.storage)
-    return ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, typeof(buf)}(buf)
-end
-
-Base.fill!(p::ColumnBlockedParent3D, v) = (fill!(p.storage, v); p)
-
 function Base.copyto!(dst::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP},
                       src::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
     copyto!(dst.storage, src.storage)
     return dst
 end
-
-function Base.Array(p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    host_buf = Array(p.storage)
-    Tx, Ty, Tz = S
-    out = Array{T, 3}(undef, Tx, Ty, Tz)
-    @inbounds for k in 1:Tz, j in 1:Ty, i in 1:Tx
-        out[i, j, k] = host_buf[colblock_linear_index(Val(W), Val(TZ), Val(NBX), Val(OXP), Val(OYP), Val(OZP), i, j, k)]
-    end
-    return out
-end
-
-Architectures.on_architecture(::Architectures.CPU, p::ColumnBlockedParent3D) = Array(p)
 
 # 8-byte GPU device views for ColumnBlockedOffsetArray & ColumnBlockedParent3D
 Base.size(::ColumnBlockedParent3DDev{T, W, S}) where {T, W, S} = S
@@ -505,11 +499,6 @@ end
 function Adapt.adapt_structure(to, a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
     buf = Adapt.adapt(to, a.storage)
     return ColumnBlockedOffsetArray{eltype(buf), W, S, TZ, NBX, OX, OY, OZ, O, typeof(buf)}(buf)
-end
-
-function Adapt.adapt_structure(to, p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
-    buf = Adapt.adapt(to, p.storage)
-    return ColumnBlockedParent3D{eltype(buf), W, S, TZ, NBX, OXP, OYP, OZP, typeof(buf)}(buf)
 end
 
 @inline function adapt_parent_dev_to_offset(p::AlignedPitchedParent3DDev{T, S, SX, O, PadHead, AS}) where {T, S, SX, O, PadHead, AS}
@@ -802,41 +791,11 @@ end
 with_storage(::AlignedPitchedOffsetArray{T, S, SX, O, PadHead}, storage::A) where {T, S, SX, O, PadHead, A} =
     AlignedPitchedOffsetArray{eltype(A), S, SX, O, PadHead, A}(storage)
 
-with_storage(::AlignedPitchedParent3D{T, S, SX, O, PadHead}, storage::A) where {T, S, SX, O, PadHead, A} =
-    AlignedPitchedParent3D{eltype(A), S, SX, O, PadHead, A}(storage)
-
 with_storage(::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O}, storage::A) where {T, W, S, TZ, NBX, OX, OY, OZ, O, A} =
     ColumnBlockedOffsetArray{eltype(A), W, S, TZ, NBX, OX, OY, OZ, O, A}(storage)
 
-with_storage(::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP}, storage::A) where {T, W, S, TZ, NBX, OXP, OYP, OZP, A} =
-    ColumnBlockedParent3D{eltype(A), W, S, TZ, NBX, OXP, OYP, OZP, A}(storage)
-
-for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D)
+for Layout in (:AlignedPitchedOffsetArray, :ColumnBlockedOffsetArray)
     @eval Architectures.on_architecture(arch::Architectures.GPU, a::$Layout) = with_storage(a, on_architecture(arch, a.storage))
-end
-
-function copyto_parent_fallback!(dst::Union{AlignedPitchedParent3D, ColumnBlockedParent3D}, src::AbstractArray)
-    length(dst) == length(src) ||
-        throw(DimensionMismatch("Destination length $(length(dst)) does not match source length $(length(src))"))
-    backend = KernelInterface.get_backend(dst.storage)
-    if backend isa KernelAbstractions.CPU
-        reshaped_src = size(src) == size(dst) ? src : reshape(src, size(dst))
-        @inbounds for k in axes(dst, 3), j in axes(dst, 2), i in axes(dst, 1)
-            dst[i, j, k] = reshaped_src[i, j, k]
-        end
-    else
-        device_src = KernelInterface.get_backend(src) == backend ? src : Adapt.adapt(backend, src)
-        dst .= size(device_src) == size(dst) ? device_src : reshape(device_src, size(dst))
-    end
-    return dst
-end
-
-for Parent in (:AlignedPitchedParent3D, :ColumnBlockedParent3D)
-    @eval begin
-        Base.copyto!(dst::$Parent, src::AbstractArray) = copyto_parent_fallback!(dst, src)
-        Base.copyto!(dst::$Parent, src::CHOLMOD.Dense) = copyto_parent_fallback!(dst, src)
-        Base.copyto!(dst::$Parent{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_parent_fallback!(dst, src)
-    end
 end
 
 # Offset array with a `layout` in memory from `allocate(T, dims...)`, with blocks of `W` columns if it is column blocked

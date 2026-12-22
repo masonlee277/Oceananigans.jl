@@ -189,7 +189,7 @@ Base.axes(::ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ}) where {T, NMetr
     sname = string(Sym)
     llvm_t = T === Float32 ? "float" : "double"
     al = Base.aligned_sizeof(T)
-    ir = @static if Base.libllvm_version >= v"16"
+    ir = @static if VERSION >= v"1.12.0-DEV.225" # opaque pointers
         """
         @$sname = weak addrspace(4) externally_initialized global [$TotalElems x $llvm_t] zeroinitializer, align 16
         define $llvm_t @entry(i64 %idx) alwaysinline {
