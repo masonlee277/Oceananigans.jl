@@ -9,7 +9,10 @@ const HAS_CUDA_STREAMING_ALIGNED = isdefined(CUDA, :CUDACore) && isdefined(CUDA.
 
 for Layout in (:AlignedPitchedOffsetArray, :AlignedPitchedParent3D, :ColumnBlockedOffsetArray, :ColumnBlockedParent3D,
                :AoSoA32zTupleArray, :AoSoA32zSliceArray, :AoS2ColumnBlockedOffsetArray)
-    @eval Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::$Layout) = device_view(a, pointer(Adapt.adapt(to, a.storage)))
+    @eval function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::$Layout)
+        canonical_arrays_enabled() && return canonical_leaf(to, a)
+        return device_view(a, pointer(Adapt.adapt(to, a.storage)))
+    end
 end
 
 #####
@@ -179,11 +182,11 @@ end
 @inline Base.getindex(::ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}, k::Integer) where {T, NMetrics, Slot, TZ, OZ, Sym} =
     const_zmetric_load(T, Val(NMetrics * TZ), Val(Sym), Int64((Slot - 1) * TZ + (Int(k) + OZ)))
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
-    ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, table::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(table) : ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
-    ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, vector::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(vector) : ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
 
 const CONST_ZMETRIC_CACHE = Dict{Tuple{UInt, Symbol}, UInt}()
 const CONST_ZMETRIC_CACHE_LOCK = ReentrantLock()

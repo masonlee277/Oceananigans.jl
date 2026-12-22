@@ -1,6 +1,7 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: Adapt
+using CanonicalDeviceArrays: canonical_arrays_enabled
 using CUDA: CUDA
 using KernelAbstractions: KernelAbstractions
 using OffsetArrays: OffsetArrays
@@ -378,8 +379,9 @@ end
     @test v2[-1] == 1f0
     dtbl = Adapt.adapt(CUDA.KernelAdaptor(), tbl)
     dvec = Adapt.adapt(CUDA.KernelAdaptor(), v2)
-    @test sizeof(dtbl) == 0
-    @test sizeof(dvec) == 0
+    # a canonical array holds the position of a metric in the table, so that the type is the same for all metrics
+    @test sizeof(dtbl) == sizeof(dvec) == (canonical_arrays_enabled() ? sizeof(Int32) : 0)
+    @test (typeof(CUDAExt.metric_view(dtbl, Val(1))) === typeof(dvec)) == canonical_arrays_enabled()
     @test CUDAExt.metric_view(dtbl, Val(2)) === dvec
 end
 

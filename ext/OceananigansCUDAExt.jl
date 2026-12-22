@@ -39,7 +39,7 @@ using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitched
     AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoS2ColumnBlockedOffsetArray, AoSoA32zDeviceSliceArray,
     AoSoA32zDeviceTupleArray, AoSoA32zSliceArray, AoSoA32zTupleArray, ColumnBlockedDeviceArray,
     ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX, StaticDeviceArray,
-    adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_parent_index,
+    adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_origin_111_elem, aligned_parent_index,
     aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global, coarsened_byte_alignment,
     colblock_linear_index, datatype_alignment, device_view, launch!
 
@@ -111,7 +111,9 @@ CUDA.@device_override @inline function UT.static_arrayset(a::StaticDeviceArray{T
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
+    canonical_arrays_enabled() && parent(a) isa PitchedOrBlockedParent{T, S} && return canonical_leaf(to, a, parent(a))
     p = Adapt.adapt(to, parent(a))
+    canonical_arrays_enabled() && p isa CuDeviceArray{T, N} && isbitstype(T) && return canonical_leaf(to, a, p)
     if p isa CuDeviceArray{T, N} && isbitstype(T)
         return UT.rewrap(a, StaticDeviceArray{T, N, S}(p.ptr))
     elseif N == 3 && p isa AlignedPitchedParent3DDev{T, S, <:Any, O}
@@ -462,9 +464,12 @@ end
 fast_inv_cuda(a) = inv(a)
 
 include("cuda_layouts.jl")
+include("canonical_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
-@inline UT.table_base(A::CuDeviceArray{<:UT.CachedTableEntry, <:Any, CUDA.AS.Global}, base::Integer) = UT.packed_table_pointer(pointer(A, base))
+const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, ShapedLeaf{T, N}}
+
+@inline UT.table_base(A::GlobalDeviceArray{<:UT.CachedTableEntry}, base::Integer) = UT.packed_table_pointer(pointer(A, base))
 
 CUDA.@device_override @inline UT.table_pointer_load(ptr::Core.LLVMPtr, index::Integer, alignment::Val) = table_evict_last_load(ptr, index, alignment)
 
@@ -1363,7 +1368,22 @@ end
                                     thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
 end
 
-const AsyncOffsetFieldData{FT} = Union{UT.StaticStridesOffsetArray{FT, 3}, AlignedPitchedDeviceArray{FT}}
+@inline function load_tile_async!(tile, field_data::DenseLeaf{FT, 3, <:ShapedLayout{<:StridedLayout{Strides}, S, O}},
+                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
+                                  thread_count::Val, tile_width::Val, tile_height::Val, tile_stride::Val,
+                                  halo_x::Val, halo_y::Val) where {FT, Strides, S, O}
+    parent_columns, parent_rows, _ = S
+    column_offset, row_offset, plane_offset = O
+    base_pointer = pointer(offset_leaf(field_data, sum(O .* Strides)))
+    plane_stride_offset = (vertical_index - plane_offset - 1) * Strides[3]
+    return load_tile_async_pitched!(tile, base_pointer,
+                                    parent_columns, parent_rows, Strides[2],
+                                    column_offset, row_offset, plane_stride_offset,
+                                    origin_column, origin_row, thread_linear_index, buffer_offset,
+                                    thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
+end
+
+const AsyncOffsetFieldData{FT} = Union{UT.StaticStridesOffsetArray{FT, 3}, AlignedPitchedDeviceArray{FT}, ShapedLeaf{FT, 3}}
 
 @inline tile_direction_stencil(tile, cx, cy, ::Val{1}, buffer...) = @inbounds (tile[cx - 3, cy, buffer...], tile[cx - 2, cy, buffer...], tile[cx - 1, cy, buffer...], tile[cx, cy, buffer...], tile[cx + 1, cy, buffer...], tile[cx + 2, cy, buffer...], tile[cx + 3, cy, buffer...])
 @inline tile_direction_stencil(tile, cx, cy, ::Val{2}, buffer...) = @inbounds (tile[cx, cy - 3, buffer...], tile[cx, cy - 2, buffer...], tile[cx, cy - 1, buffer...], tile[cx, cy, buffer...], tile[cx, cy + 1, buffer...], tile[cx, cy + 2, buffer...], tile[cx, cy + 3, buffer...])
@@ -1473,7 +1493,7 @@ function AD.launch_horizontal_weno_flux_divergence!(arch::CUDAGPU, grid, scheme:
         threads = (ASYNC_BLOCK_WIDTH, ASYNC_BLOCK_HEIGHT)
         blocks = (cld(Nx, ASYNC_BLOCK_WIDTH), cld(Ny, ASYNC_BLOCK_HEIGHT), Nz)
         CUDA.@cuda threads=threads blocks=blocks always_inline=true _cuda_async_horizontal_weno5_flux_divergence!(
-            divergence, grid, scheme, u, v, c, accumulate)
+            divergence, grid, scheme, u, v, with_shape(c), accumulate)
         return nothing
     end
 
@@ -1797,7 +1817,8 @@ function launch_cuda_async_momentum_weno5!(grid, scheme, direction, divergence, 
     threads = (MOMENTUM_ASYNC_BLOCK_WIDTH, MOMENTUM_ASYNC_BLOCK_HEIGHT)
     blocks = (cld(Nx, MOMENTUM_ASYNC_BLOCK_WIDTH), cld(Ny, MOMENTUM_ASYNC_BLOCK_HEIGHT))
     CUDA.@cuda threads=threads blocks=blocks always_inline=true _cuda_async_momentum_weno5_flux_divergence!(
-        divergence, grid, scheme, direction, U, V, W, vertical_velocity, ϕ, offsets, include_vertical, accumulate)
+        divergence, grid, scheme, direction, with_shape(U), with_shape(V), W, vertical_velocity, with_shape(ϕ),
+        offsets, include_vertical, accumulate)
     return nothing
 end
 
