@@ -59,6 +59,13 @@ Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, I::CartesianIndex{
 Base.@propagate_inbounds Base.getindex(p::LayoutParent3D, i::Int) = p[CartesianIndices(p)[i]]
 Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, i::Int) = setindex!(p, v, CartesianIndices(p)[i])
 Base.dataids(p::LayoutParent3D) = Base.dataids(p.storage)
+
+# GPU arrays are dense arrays, for which Base defines the strides of a contiguous array. Those would be wrong here, and the
+# strides of a pitched parent would not do either, because generic code expects the first element at the start of `storage`.
+const ReshapedLayoutParent3D = Base.ReshapedArray{<:Any, <:Any, <:LayoutParent3D}
+Base.strides(p::Union{LayoutParent3D, ReshapedLayoutParent3D}) = throw(MethodError(strides, (p,)))
+Base.stride(p::Union{LayoutParent3D, ReshapedLayoutParent3D}, d::Integer) = invoke(stride, Tuple{AbstractArray, Integer}, p, d)
+
 Base.BroadcastStyle(W::Type{<:WrappedLayoutParent3D{T, N}}) where {T, N} =
     typeof(Base.Broadcast.BroadcastStyle(Adapt.unwrap_type(W)))(Val(N))
 KernelInterface.get_backend(p::LayoutParent3D) = KernelInterface.get_backend(p.storage)
