@@ -3,6 +3,7 @@ using Oceananigans.BoundaryConditions: BoundaryCondition, DiscreteBoundaryFuncti
 using Oceananigans.Fields: Field
 using Oceananigans.Grids: AbstractGrid
 using Oceananigans.Utils: DeviceRuntimeObject
+using KernelAbstractions: Backend
 
 #####
 ##### Compile-time predicate: does a type (recursively) contain a `FieldTimeSeries`?
@@ -15,7 +16,7 @@ function type_contains_field_time_series(T, seen)
                           type_contains_field_time_series(T.b, seen)
     T <: FieldTimeSeries && return true
     T <: GPUAdaptedFieldTimeSeries && return true
-    (T <: Number || T <: AbstractGrid || T <: DeviceRuntimeObject) && return false
+    (T <: Number || T <: AbstractGrid || T <: Backend || T <: DeviceRuntimeObject) && return false
     (T <: AbstractArray && !(T <: AbstractField)) && return false
     isconcretetype(T) || return true # abstract / unresolved: assume an FTS may hide inside
     return any(ft -> type_contains_field_time_series(ft, seen), fieldtypes(T))

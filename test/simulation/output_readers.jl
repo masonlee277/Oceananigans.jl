@@ -9,6 +9,8 @@ using Oceananigans.OutputReaders: Cyclical, Clamp, Linear, SplitFilePath, cpu_in
 
 using Oceananigans.Utils: DeviceRuntimeObject
 
+using KernelAbstractions: Backend, Kernel
+using KernelAbstractions.NDIteration: StaticSize
 using Random
 using NCDatasets
 
@@ -26,6 +28,11 @@ end
 
 struct RuntimeObject <: DeviceRuntimeObject
     handle :: Any
+end
+
+# A back-end whose options have a type that is only known at run time
+struct BackendWithOptions <: Backend
+    options :: NamedTuple
 end
 
 function generate_nonzero_simulation_data(Lx, Δt, FT; architecture=CPU())
@@ -1122,6 +1129,19 @@ end
         @test has_field_time_series(SeriesHoldingCondition{UnresolvedObject})
         @test !has_field_time_series(SeriesHoldingCondition{RuntimeObject})
         @test has_field_time_series(Tuple{RuntimeObject, UnresolvedObject})
+    end
+
+    # A model holds the back-end in its architecture, and in the kernels that fill its halos
+    @testset "Back-ends hold no series" begin
+        architecture = GPU(BackendWithOptions((;)))
+        kernel = Kernel{BackendWithOptions, StaticSize{(4,)}, StaticSize{(4,)}, typeof(identity)}
+        grid = RectilinearGrid(size=(1, 1, 1), extent=(1, 1, 1))
+        fts = FieldTimeSeries{Center, Center, Center}(grid, [0.0, 1.0])
+
+        @test !has_field_time_series(typeof(architecture))
+        @test !has_field_time_series(kernel)
+        @test has_field_time_series(typeof((architecture, fts)))
+        @test has_field_time_series(Tuple{kernel, UnresolvedObject})
     end
 
     # A series captured only as a `KernelFunctionOperation` argument (eg forcing built from a
