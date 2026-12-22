@@ -36,12 +36,11 @@ using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜ�
 using Oceananigans.Solvers: Solvers as SO
 using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitchedOffsetArray, AlignedPitchedParent3D,
-    AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoS2ColumnBlockedOffsetArray, AoSoA32zDeviceSliceArray,
-    AoSoA32zDeviceTupleArray, AoSoA32zSliceArray, AoSoA32zTupleArray, ColumnBlockedDeviceArray,
-    ColumnBlockedOffsetArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX, StaticDeviceArray,
-    adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem, aligned_parent_index,
-    aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global, coarsened_byte_alignment,
-    colblock_linear_index, datatype_alignment, device_view, launch!
+    AlignedPitchedParent3DDev, AoS2ColumnBlockedDeviceArray, AoSoA32zDeviceSliceArray, AoSoA32zDeviceTupleArray,
+    ColumnBlockedDeviceArray, ColumnBlockedParent3D, ColumnBlockedParent3DDev, HAS_KA_COARSENED_IDX,
+    StaticDeviceArray, adapt_colblk_parent_dev_to_offset, adapt_parent_dev_to_offset, aligned_origin_000_elem,
+    aligned_parent_index, aligned_sizeof, aosoa32z_base_index, apply_regionally!, assume_align_global,
+    coarsened_byte_alignment, colblock_linear_index, datatype_alignment, device_view, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
