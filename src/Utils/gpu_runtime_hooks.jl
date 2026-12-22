@@ -2,8 +2,18 @@
 ##### Device runtime hooks: Green contexts, sparse warp masks, CoW pointer swap, and paired views
 #####
 
+using Base.Broadcast: Broadcasted
+using GPUArraysCore: AbstractGPUArray
 using KernelInterface: KernelInterface
 using SparseArrays: AbstractSparseMatrixCSC, CHOLMOD
+
+"""
+    abstract type DeviceRuntimeObject
+
+Supertype of objects through which a model controls its device, such as streams and contexts.
+They never hold fields or other model data.
+"""
+abstract type DeviceRuntimeObject end
 
 #####
 ##### Green context fork-join hooks (extended by GPU extensions)
@@ -113,11 +123,54 @@ function acquire_free_slot!(pool::BufferPool{T, N, A}, template::A) where {T, N,
     return slot
 end
 
-mutable struct CoWPointerSwapArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}
-    active :: BufferSlot{T, N, A}
-    pool :: BufferPool{T, N, A}
-    halo_dirty :: Bool
+# An array that holds a GPU array is a GPU array itself, so that host operations on it and on views of it run as kernels
+for (SwapArray, Supertype) in ((:HostPointerSwapArray, :AbstractArray), (:GPUPointerSwapArray, :AbstractGPUArray))
+    @eval begin
+        mutable struct $SwapArray{T, N, A <: AbstractArray{T, N}} <: $Supertype{T, N}
+            active :: BufferSlot{T, N, A}
+            pool :: BufferPool{T, N, A}
+            halo_dirty :: Bool
+            $SwapArray(active::BufferSlot{T, N, A}, pool::BufferPool{T, N, A}) where {T, N, A} = new{T, N, A}(active, pool, false)
+        end
+
+        Base.size(x::$SwapArray) = size(x.active.data)
+        Base.axes(x::$SwapArray) = axes(x.active.data)
+        Base.IndexStyle(::Type{<:$SwapArray{T, N, A}}) where {T, N, A} = IndexStyle(A)
+        Base.parent(x::$SwapArray) = x.active.data
+        Base.BroadcastStyle(::Type{$SwapArray{T, N, A}}) where {T, N, A} = Base.BroadcastStyle(A)
+        Base.similar(x::$SwapArray, ::Type{E}, dims::Dims) where E = similar(x.active.data, E, dims)
+        Base.copy(x::$SwapArray) = copy(x.active.data)
+        Base.dataids(x::$SwapArray) = Base.dataids(x.active.data)
+        Base.unaliascopy(x::$SwapArray) = CoWPointerSwapArray(copy(x.active.data); allocate_spare = false)
+
+        Base.@propagate_inbounds Base.getindex(x::$SwapArray{T, N}, I::Vararg{Int, N}) where {T, N} = getindex(x.active.data, I...)
+
+        Base.@propagate_inbounds function Base.setindex!(x::$SwapArray{T, N}, v, I::Vararg{Int, N}) where {T, N}
+            prepare_write!(x; overwrite_mode = :partial)
+            setindex!(x.active.data, v, I...)
+            return x
+        end
+
+        function Base.fill!(x::$SwapArray, v)
+            prepare_write!(x; overwrite_mode = :full_interior)
+            fill!(x.active.data, v)
+            return x
+        end
+
+        Base.copyto!(dst::$SwapArray, src::$SwapArray) =
+            typeof(dst) === typeof(src) ? cow_copy_parent!(dst, src) : copyto_cow_fallback!(dst, src.active.data)
+    end
 end
+
+const CoWPointerSwapArray{T, N, A} = Union{HostPointerSwapArray{T, N, A}, GPUPointerSwapArray{T, N, A}}
+
+pointer_swap_array(slot, pool) = HostPointerSwapArray(slot, pool)
+pointer_swap_array(slot::BufferSlot{<:Any, <:Any, <:AbstractGPUArray}, pool) = GPUPointerSwapArray(slot, pool)
+
+"The buffer that holds the elements of `x` now."
+active_data(x) = x
+active_data(x::CoWPointerSwapArray) = x.active.data
+active_data(bc::Broadcasted) = Broadcasted(bc.style, bc.f, map(active_data, bc.args), bc.axes)
 
 function CoWPointerSwapArray(data::A; pool::Union{Nothing, BufferPool{T, N, A}} = nothing,
                              allocate_spare::Bool = true) where {T, N, A <: AbstractArray{T, N}}
@@ -130,7 +183,7 @@ function CoWPointerSwapArray(data::A; pool::Union{Nothing, BufferPool{T, N, A}} 
         push!(pool.slots, slot)
         resolved_pool = pool
     end
-    return CoWPointerSwapArray{T, N, A}(slot, resolved_pool, false)
+    return pointer_swap_array(slot, resolved_pool)
 end
 
 function cow_pair(primary::A, snapshot::A) where {T, N, A <: AbstractArray{T, N}}
@@ -139,16 +192,9 @@ function cow_pair(primary::A, snapshot::A) where {T, N, A <: AbstractArray{T, N}
     primary_slot = BufferSlot(primary, 1)
     snapshot_slot = BufferSlot(snapshot, 1)
     pool = BufferPool{T, N, A}(BufferSlot{T, N, A}[primary_slot, snapshot_slot])
-    return CoWPointerSwapArray{T, N, A}(primary_slot, pool, false),
-           CoWPointerSwapArray{T, N, A}(snapshot_slot, pool, false)
+    return pointer_swap_array(primary_slot, pool), pointer_swap_array(snapshot_slot, pool)
 end
 
-Base.size(x::CoWPointerSwapArray) = size(x.active.data)
-Base.axes(x::CoWPointerSwapArray) = axes(x.active.data)
-Base.IndexStyle(::Type{<:CoWPointerSwapArray{T, N, A}}) where {T, N, A} = IndexStyle(A)
-Base.parent(x::CoWPointerSwapArray) = x.active.data
-Base.BroadcastStyle(::Type{CoWPointerSwapArray{T, N, A}}) where {T, N, A} = Base.BroadcastStyle(A)
-Base.similar(x::CoWPointerSwapArray, ::Type{E}, dims::Dims) where E = similar(x.active.data, E, dims)
 OffsetArrays.offsets(x::CoWPointerSwapArray) = OffsetArrays.offsets(x.active.data)
 KernelInterface.get_backend(x::CoWPointerSwapArray) = KernelInterface.get_backend(x.active.data)
 Architectures.architecture(x::CoWPointerSwapArray) = Architectures.architecture(x.active.data)
@@ -156,20 +202,6 @@ Architectures.on_architecture(arch::Architectures.AbstractSerialArchitecture, x:
     Architectures.on_architecture(arch, x.active.data)
 
 slot_id(x::CoWPointerSwapArray) = x.active.id
-
-Base.@propagate_inbounds Base.getindex(x::CoWPointerSwapArray, I::Vararg{Int, N}) where N = getindex(x.active.data, I...)
-
-Base.@propagate_inbounds function Base.setindex!(x::CoWPointerSwapArray, v, I::Vararg{Int, N}) where N
-    prepare_write!(x; overwrite_mode = :partial)
-    setindex!(x.active.data, v, I...)
-    return x
-end
-
-function Base.fill!(x::CoWPointerSwapArray, v)
-    prepare_write!(x; overwrite_mode = :full_interior)
-    fill!(x.active.data, v)
-    return x
-end
 
 function cow_copy_parent!(dst::CoWPointerSwapArray{T, N, A}, src::CoWPointerSwapArray{T, N, A}) where {T, N, A}
     size(dst) == size(src) ||
@@ -196,20 +228,43 @@ function copyto_cow_fallback!(dst::CoWPointerSwapArray, src::AbstractArray)
     return dst
 end
 
-function Base.copyto!(dst::CoWPointerSwapArray, src::CoWPointerSwapArray)
-    if typeof(dst) === typeof(src)
-        return cow_copy_parent!(dst, src)
-    end
-    return copyto_cow_fallback!(dst, src.active.data)
+Base.copyto!(dst::HostPointerSwapArray, src::AbstractArray) = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::HostPointerSwapArray, src::CHOLMOD.Dense) = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::HostPointerSwapArray{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::HostPointerSwapArray{T, 2}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::HostPointerSwapArray{<:Any, 2}, src::AbstractSparseMatrixCSC) = copyto_cow_fallback!(dst, src)
+
+const GPUArrayOrView = Union{AbstractGPUArray, SubArray{<:Any, <:Any, <:AbstractGPUArray}, Base.ReshapedArray{<:Any, <:Any, <:AbstractGPUArray}}
+
+Base.copyto!(dst::GPUPointerSwapArray, src::GPUArrayOrView) = copyto_cow_fallback!(dst, src)
+Base.copyto!(dst::GPUPointerSwapArray, src::Array) = copyto_cow_fallback!(dst, src)
+
+Base.copyto!(dst::Array{T}, first_dst::Integer, src::GPUPointerSwapArray{T}, first_src::Integer, n::Integer) where T =
+    copyto!(dst, first_dst, src.active.data, first_src, n)
+
+function Base.copyto!(dst::GPUPointerSwapArray{T}, first_dst::Integer, src::Array{T}, first_src::Integer, n::Integer) where T
+    prepare_write!(dst; overwrite_mode = :partial)
+    copyto!(dst.active.data, first_dst, src, first_src, n)
+    return dst
 end
 
-Base.copyto!(dst::CoWPointerSwapArray, src::AbstractArray) = copyto_cow_fallback!(dst, src)
-Base.copyto!(dst::CoWPointerSwapArray, src::CHOLMOD.Dense) = copyto_cow_fallback!(dst, src)
-Base.copyto!(dst::CoWPointerSwapArray{T}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
-Base.copyto!(dst::CoWPointerSwapArray{T, 2}, src::CHOLMOD.Dense{T}) where {T <: CHOLMOD.VTypes} = copyto_cow_fallback!(dst, src)
-Base.copyto!(dst::CoWPointerSwapArray{<:Any, 2}, src::AbstractSparseMatrixCSC) = copyto_cow_fallback!(dst, src)
+# Views and reshapes look up the active buffer when they are used. They may be written to, which must not reach the other
+# arrays that share the buffer.
+function Base.view(x::GPUPointerSwapArray, I::Vararg{Any, N}) where N
+    prepare_write!(x; overwrite_mode = :copy_on_write)
+    return invoke(view, Tuple{AbstractArray, Vararg{Any, N}}, x, I...)
+end
 
-function Base.Broadcast.materialize!(dst::CoWPointerSwapArray, bc::Base.Broadcast.Broadcasted)
+function Base.reshape(x::GPUPointerSwapArray, dims::Dims{N}) where N
+    prepare_write!(x; overwrite_mode = :copy_on_write)
+    return invoke(reshape, Tuple{AbstractArray, Dims{N}}, x, dims)
+end
+
+Base.BroadcastStyle(W::Type{<:Adapt.WrappedArray{T, N, GPUPointerSwapArray, GPUPointerSwapArray{T}}}) where {T, N} =
+    typeof(Base.BroadcastStyle(Adapt.unwrap_type(W)))(Val(N))
+
+function Base.Broadcast.materialize!(dst::CoWPointerSwapArray, bc::Broadcasted)
+    bc = active_data(bc)      # so that a destination that is an argument as well is recognized
     if dst.active.refcount > 1
         old_slot = dst.active
         new_slot = acquire_free_slot!(dst.pool, old_slot.data)
@@ -243,6 +298,9 @@ function prepare_write!(arr::CoWPointerSwapArray; overwrite_mode::Symbol = :full
     end
     return arr.active.data
 end
+
+# Arrays that share a buffer still share one in the copy
+Base.deepcopy_internal(x::GPUPointerSwapArray, stackdict::IdDict) = invoke(Base.deepcopy_internal, Tuple{Any, IdDict}, x, stackdict)
 
 Adapt.adapt_structure(to, x::CoWPointerSwapArray) = Adapt.adapt(to, x.active.data)
 

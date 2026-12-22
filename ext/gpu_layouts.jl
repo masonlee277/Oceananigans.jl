@@ -59,6 +59,13 @@ Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, I::CartesianIndex{
 Base.@propagate_inbounds Base.getindex(p::LayoutParent3D, i::Int) = p[CartesianIndices(p)[i]]
 Base.@propagate_inbounds Base.setindex!(p::LayoutParent3D, v, i::Int) = setindex!(p, v, CartesianIndices(p)[i])
 Base.dataids(p::LayoutParent3D) = Base.dataids(p.storage)
+
+# GPU arrays are dense arrays, for which Base defines the strides of a contiguous array. Those would be wrong here, and the
+# strides of a pitched parent would not do either, because generic code expects the first element at the start of `storage`.
+const ReshapedLayoutParent3D = Base.ReshapedArray{<:Any, <:Any, <:LayoutParent3D}
+Base.strides(p::Union{LayoutParent3D, ReshapedLayoutParent3D}) = throw(MethodError(strides, (p,)))
+Base.stride(p::Union{LayoutParent3D, ReshapedLayoutParent3D}, d::Integer) = invoke(stride, Tuple{AbstractArray, Integer}, p, d)
+
 Base.BroadcastStyle(W::Type{<:WrappedLayoutParent3D{T, N}}) where {T, N} =
     typeof(Base.Broadcast.BroadcastStyle(Adapt.unwrap_type(W)))(Val(N))
 KernelInterface.get_backend(p::LayoutParent3D) = KernelInterface.get_backend(p.storage)
@@ -137,7 +144,7 @@ function aligned_pitch_params(::Type{T}, dims::NTuple{3, Int}, offs::NTuple{3, I
     es = Base.aligned_sizeof(T)
     align_elems = max(1, align_bytes ÷ es)
     Tx, Ty, Tz = dims
-    SX = cld(Tx, align_elems) * align_elems
+    SX = row_stride(T, Tx, offs[1])
     # Guarantee (PadHead - O[1]) % align_elems == 0 so logical (1, 1, 1) lands on align_bytes
     PadHead = mod(offs[1], align_elems)
     total_len = PadHead + SX * Ty * Tz
@@ -350,6 +357,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AlignedPitchedOffsetArray{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     ptr_000 = p.ptr + aligned_origin_000_elem(Val(S), Val(SX), Val(O), Val(PadHead)) * aligned_sizeof(T)
     return AlignedPitchedDeviceArray{T, S, SX, O, PadHead, CUDA.AS.Global}(ptr_000)
@@ -357,6 +365,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                p::AlignedPitchedParent3D{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
+    canonical_arrays_enabled() && return canonical_leaf(to, p)
     dev = Adapt.adapt(to, p.storage)
     return AlignedPitchedParent3DDev{T, S, SX, O, PadHead, CUDA.AS.Global}(dev.ptr)
 end
@@ -564,12 +573,14 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     return ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
+    canonical_arrays_enabled() && return canonical_leaf(to, p)
     dev = Adapt.adapt(to, p.storage)
     return ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP, CUDA.AS.Global}(dev.ptr)
 end
@@ -791,12 +802,14 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoSoA32zTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     return AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoSoA32zSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     ptr_slot = p.ptr + (Slot - 1) * W * aligned_sizeof(T)
     return AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(ptr_slot)
@@ -880,6 +893,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{NTuple{2, T}, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     vptr = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{T}}, CUDA.AS.Global}, p.ptr)
     return AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(vptr)
@@ -967,11 +981,11 @@ end
 @inline Base.getindex(::ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}, k::Integer) where {T, NMetrics, Slot, TZ, OZ, Sym} =
     const_zmetric_load(T, Val(NMetrics * TZ), Val(Sym), Int64((Slot - 1) * TZ + (Int(k) + OZ)))
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
-    ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, table::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(table) : ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
-    ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, vector::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(vector) : ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
 
 const CONST_ZMETRIC_CACHE = Dict{Tuple{UInt, Symbol}, UInt}()
 const CONST_ZMETRIC_CACHE_LOCK = ReentrantLock()
@@ -1116,17 +1130,18 @@ function allocate_cuda_field_with_layout(::Type{FT}, Tsz::NTuple{3, Int}, offset
                                          layout::Symbol, compressed::Bool) where FT
     eligible_3d = isbitstype(FT) && Tsz[1] > 1 && Tsz[2] > 1
     if eligible_3d && layout === :column_blocked
-        p = column_blocked_params(Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return ColumnBlockedOffsetArray{FT, p.W, p.S, p.TZ, p.NBX, p.OX, p.OY, p.OZ, p.O, typeof(buf)}(buf)
+        buf = allocate_cuda_vector(FT, column_blocked_params(Tsz, offsets).total_len; compressed)
+        data = ColumnBlockedOffsetArray(buf, Tsz, offsets)
     elseif eligible_3d && layout === :aligned_pitched
-        p = aligned_pitch_params(FT, Tsz, offsets)
-        buf = allocate_cuda_vector(FT, p.total_len; compressed)
-        return AlignedPitchedOffsetArray{FT, p.S, p.SX, p.O, p.PadHead, typeof(buf)}(buf)
+        buf = allocate_cuda_vector(FT, aligned_pitch_params(FT, Tsz, offsets).total_len; compressed)
+        data = AlignedPitchedOffsetArray(buf, Tsz, offsets)
     else
-        buf = allocate_cuda_array(FT, Tsz; compressed)
-        return UT.StaticStridesOffsetArray(buf, offsets...)
+        return UT.StaticStridesOffsetArray(allocate_cuda_array(FT, Tsz; compressed), offsets...)
     end
+    # Only a `StaticStridesOffsetArray` can share its parent with the start state of a time step.
+    # `F16` in the comma-separated list `AEOLUS_INFRA_DISABLE` switches this off.
+    "F16" in eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',') && return data
+    return UT.StaticStridesOffsetArray(parent(data), offsets...)
 end
 
 function GD.allocate_field_data(arch::CUDAGPU, ::Type{FT}, Tsz::NTuple{3, Int}, offsets::NTuple{3, Int}) where FT
