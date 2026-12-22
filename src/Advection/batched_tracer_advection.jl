@@ -339,6 +339,13 @@ end
                                        x_metrics, y_metrics, z_metrics, offset, sign, accumulate)
 end
 
+@inline Utils.kernel_backend(arch, grid, ::typeof(_xyz_batched_flux_divergence!)) =
+    Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true)
+
+# Nothing spills with 96 registers. With 64, up to 440 bytes do.
+@inline Utils.kernel_backend(arch, grid, ::typeof(_zstream_batched_flux_divergence!)) =
+    Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
+
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
                                                sign::Val, accumulate::Val) where K
@@ -431,6 +438,9 @@ end
     i, j, k = @index(Global, NTuple)
     step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
 end
+
+@inline Utils.kernel_backend(arch, grid, ::typeof(_compute_batched_bounds_preserving_limiter!)) =
+    Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 @inline function launch_limiter_batch!(schemes::NTuple{K, BoundsPreservingWENO}, grid, fields::NTuple{K, Any}) where K
     limiters = map(scheme -> scheme.bounds.limiter, schemes)

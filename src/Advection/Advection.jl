@@ -23,7 +23,7 @@ using Adapt: Adapt
 using MuladdMacro: @muladd
 
 using Oceananigans: Oceananigans, fully_supported_float_types
-using Oceananigans.Architectures: Architectures, architecture, child_architecture, on_architecture, CPU, GPU
+using Oceananigans.Architectures: Architectures, architecture, child_architecture, device, on_architecture, CPU, GPU
 using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, Center, Face, Flat, Periodic, with_halo, horizontally_extended_interior_kernel_parameters,
                           inactive_cell, required_halo_size_x, required_halo_size_y, required_halo_size_z,
                           XFlatGrid, YFlatGrid, ZFlatGrid

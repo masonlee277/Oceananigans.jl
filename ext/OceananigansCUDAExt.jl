@@ -206,6 +206,7 @@ const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
 const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
 const HAS_CUDA_CODEGEN     = hasfield(CUDABackend, :codegen)
 const HAS_CUDA_CLUSTERSIZE = hasfield(CUDABackend, :clustersize)
+const HAS_CUDA_OPTIONS     = hasfield(CUDABackend, :options)
 const HAS_KA_LAUNCH_CONV   = isdefined(KernelAbstractions, :supports_launch_converted)
 const HAS_KA_SKIP_BOUNDS   = isdefined(KernelAbstractions, :skip_bounds_check)
 const HAS_KA_KERNEL_FN_AS  = isdefined(KernelAbstractions, :kernel_function_as)
@@ -221,7 +222,7 @@ struct CUDACompileHintBackend{M <: Union{Nothing, Int}, G <: Union{Nothing, Symb
 end
 
 @inline function rebuild_cuda_backend(dev::CUDABackend, inline::Bool, resolved_fastmath::Bool,
-                                      resolved_maxregs, resolved_codegen, resolved_clustersize)
+                                      resolved_maxregs, resolved_codegen, resolved_clustersize, options)
     kw = (; prefer_blocks = dev.prefer_blocks, always_inline = inline)
     @static if HAS_CUDA_FASTMATH
         kw = merge(kw, (; fastmath = resolved_fastmath))
@@ -237,6 +238,9 @@ end
     end
     @static if HAS_CUDA_CLUSTERSIZE
         kw = merge(kw, (; clustersize = resolved_clustersize))
+    end
+    @static if HAS_CUDA_OPTIONS
+        kw = merge(dev.options, options, kw)
     end
     return CUDABackend(; kw...)
 end
@@ -369,11 +373,12 @@ end
                                       fastmath = nothing,
                                       maxregs = nothing,
                                       codegen = nothing,
-                                      clustersize = nothing)
+                                      clustersize = nothing,
+                                      options...)
     UT.validate_maxregs(maxregs)
     UT.validate_codegen(codegen)
     norm_clustersize = UT.normalize_clustersize(clustersize)
-    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && return dev
+    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && isempty(options) && return dev
     inline = something(always_inline, dev.always_inline)
     default_fastmath = @static HAS_CUDA_FASTMATH ? dev.fastmath : (Base.JLOptions().fast_math == 1)
     resolved_fastmath = something(fastmath, default_fastmath)
@@ -384,7 +389,7 @@ end
     default_clustersize = @static HAS_CUDA_CLUSTERSIZE ? dev.clustersize : nothing
     resolved_clustersize = clustersize === nothing ? default_clustersize : norm_clustersize
 
-    base = rebuild_cuda_backend(dev, inline, resolved_fastmath, resolved_maxregs, resolved_codegen, resolved_clustersize)
+    base = rebuild_cuda_backend(dev, inline, resolved_fastmath, resolved_maxregs, resolved_codegen, resolved_clustersize, values(options))
     needs_wrapper = (!HAS_CUDA_FASTMATH && fastmath !== nothing) ||
                     (!HAS_CUDA_MAXREGS && resolved_maxregs !== nothing) ||
                     (!HAS_CUDA_CODEGEN && resolved_codegen !== nothing) ||
@@ -397,11 +402,12 @@ end
                                       fastmath = nothing,
                                       maxregs = nothing,
                                       codegen = nothing,
-                                      clustersize = nothing)
+                                      clustersize = nothing,
+                                      options...)
     UT.validate_maxregs(maxregs)
     UT.validate_codegen(codegen)
     norm_clustersize = UT.normalize_clustersize(clustersize)
-    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && return dev
+    always_inline === nothing && fastmath === nothing && maxregs === nothing && codegen === nothing && clustersize === nothing && isempty(options) && return dev
     resolved_always_inline = something(always_inline, dev.backend.always_inline)
     resolved_fastmath = something(fastmath, dev.fastmath)
     resolved_maxregs = maxregs === nothing ? dev.maxregs : Int(maxregs)
@@ -412,7 +418,8 @@ end
                                 fastmath = resolved_fastmath,
                                 maxregs = resolved_maxregs,
                                 codegen = resolved_codegen,
-                                clustersize = resolved_clustersize)
+                                clustersize = resolved_clustersize,
+                                options...)
 end
 
 # MPI needs the event's context bound to the thread that posts (for CUDA IPC)

@@ -254,6 +254,9 @@ end
     compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
 end
 
+@inline Utils.kernel_backend(arch, grid, ::typeof(compute_batched_tridiagonal_factorization_kernel!)) =
+    Utils.with_kernel_hints(device(arch); codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
+
 # The forward recurrence of the sweep, without a right-hand side: stores `β`, `t`, and `a`
 @inline function compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args,
                                                             tridiagonal_direction)
