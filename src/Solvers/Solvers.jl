@@ -11,13 +11,13 @@ using Adapt: Adapt, adapt
 using FFTW: FFTW
 using KernelAbstractions: @kernel, @index
 
-using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, on_architecture
+using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, device, on_architecture
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Fields: AbstractField, CenterField, field, topology
 using Oceananigans.Grids: AbstractGrid, BoundaryTopology, Bounded, Flat, Periodic,
                           XYRegularRG, XZRegularRG, YZRegularRG, XYZRegularRG,
                           RectilinearGrid, RegularVerticalCoordinate, inactive_cell
-using Oceananigans.Utils: launch!, worksize, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, launch!, worksize, SIGNATURES, TYPEDSIGNATURES
 
 """
 $(TYPEDSIGNATURES)
