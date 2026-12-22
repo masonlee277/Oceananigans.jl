@@ -350,6 +350,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AlignedPitchedOffsetArray{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     ptr_000 = p.ptr + aligned_origin_000_elem(Val(S), Val(SX), Val(O), Val(PadHead)) * aligned_sizeof(T)
     return AlignedPitchedDeviceArray{T, S, SX, O, PadHead, CUDA.AS.Global}(ptr_000)
@@ -357,6 +358,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                p::AlignedPitchedParent3D{T, S, SX, O, PadHead, <:CuArray{T, 1}}) where {T, S, SX, O, PadHead}
+    canonical_arrays_enabled() && return canonical_leaf(to, p)
     dev = Adapt.adapt(to, p.storage)
     return AlignedPitchedParent3DDev{T, S, SX, O, PadHead, CUDA.AS.Global}(dev.ptr)
 end
@@ -564,12 +566,14 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     return ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                p::ColumnBlockedParent3D{T, W, S, TZ, NBX, OXP, OYP, OZP, <:CuArray{T, 1}}) where {T, W, S, TZ, NBX, OXP, OYP, OZP}
+    canonical_arrays_enabled() && return canonical_leaf(to, p)
     dev = Adapt.adapt(to, p.storage)
     return ColumnBlockedParent3DDev{T, W, S, TZ, NBX, OXP, OYP, OZP, CUDA.AS.Global}(dev.ptr)
 end
@@ -791,12 +795,14 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoSoA32zTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     return AoSoA32zDeviceTupleArray{T, K, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(p.ptr)
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoSoA32zSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{T, 1}}) where {T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     ptr_slot = p.ptr + (Slot - 1) * W * aligned_sizeof(T)
     return AoSoA32zDeviceSliceArray{T, K, Slot, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(ptr_slot)
@@ -880,6 +886,7 @@ end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor,
                                a::AoS2ColumnBlockedOffsetArray{T, W, S, TZ, NBX, OX, OY, OZ, O, <:CuArray{NTuple{2, T}, 1}}) where {T, W, S, TZ, NBX, OX, OY, OZ, O}
+    canonical_arrays_enabled() && return canonical_leaf(to, a)
     p = Adapt.adapt(to, a.storage)
     vptr = reinterpret(Core.LLVMPtr{NTuple{2, VecElement{T}}, CUDA.AS.Global}, p.ptr)
     return AoS2ColumnBlockedDeviceArray{T, W, S, TZ, NBX, OX, OY, OZ, O, CUDA.AS.Global}(vptr)
@@ -967,11 +974,11 @@ end
 @inline Base.getindex(::ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}, k::Integer) where {T, NMetrics, Slot, TZ, OZ, Sym} =
     const_zmetric_load(T, Val(NMetrics * TZ), Val(Sym), Int64((Slot - 1) * TZ + (Int(k) + OZ)))
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
-    ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, table::ConstZMetricTable{T, NMetrics, TZ, OZ, Sym}) where {T, NMetrics, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(table) : ConstZMetricDeviceTable{T, NMetrics, TZ, OZ, Sym}()
 
-Adapt.adapt_structure(::CUDA.KernelAdaptor, ::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
-    ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
+Adapt.adapt_structure(::CUDA.KernelAdaptor, vector::ConstZMetricVector{T, NMetrics, Slot, TZ, OZ, Sym}) where {T, NMetrics, Slot, TZ, OZ, Sym} =
+    canonical_arrays_enabled() ? canonical_leaf(vector) : ConstZMetricDeviceVector{T, NMetrics, Slot, TZ, OZ, Sym}()
 
 const CONST_ZMETRIC_CACHE = Dict{Tuple{UInt, Symbol}, UInt}()
 const CONST_ZMETRIC_CACHE_LOCK = ReentrantLock()

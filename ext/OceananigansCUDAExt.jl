@@ -137,7 +137,9 @@ Base.@propagate_inbounds function Base.setindex!(a::StaticDeviceArray{T}, v, i::
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
+    canonical_arrays_enabled() && parent(a) isa PitchedOrBlockedParent{T, S} && return canonical_leaf(to, a, parent(a))
     p = Adapt.adapt(to, parent(a))
+    canonical_arrays_enabled() && p isa CuDeviceArray{T, N} && isbitstype(T) && return canonical_leaf(to, a, p)
     if p isa CuDeviceArray{T, N} && isbitstype(T)
         return UT.rewrap(a, StaticDeviceArray{T, N, S}(p.ptr))
     elseif N == 3 && p isa AlignedPitchedParent3DDev{T, S, <:Any, O}
@@ -489,6 +491,7 @@ end
 fast_inv_cuda(a) = inv(a)
 
 include("gpu_layouts.jl")
+include("canonical_layouts.jl")
 include("cow_sparse_greenctx.jl")
 
 const GlobalDeviceArray{T, N} = Union{CuDeviceArray{T, N, CUDA.AS.Global}, StaticDeviceArray{T, N, <:Any, CUDA.AS.Global}}
@@ -1445,7 +1448,22 @@ end
                                     thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
 end
 
-const AsyncOffsetFieldData{FT} = Union{UT.StaticStridesOffsetArray{FT, 3}, AlignedPitchedDeviceArray{FT}}
+@inline function load_tile_async!(tile, field_data::DenseLeaf{FT, 3, <:ShapedLayout{<:StridedLayout{Strides}, S, O}},
+                                  origin_column, origin_row, vertical_index, thread_linear_index, buffer_offset,
+                                  thread_count::Val, tile_width::Val, tile_height::Val, tile_stride::Val,
+                                  halo_x::Val, halo_y::Val) where {FT, Strides, S, O}
+    parent_columns, parent_rows, _ = S
+    column_offset, row_offset, plane_offset = O
+    base_pointer = pointer(offset_leaf(field_data, sum(O .* Strides)))
+    plane_stride_offset = (vertical_index - plane_offset - 1) * Strides[3]
+    return load_tile_async_pitched!(tile, base_pointer,
+                                    parent_columns, parent_rows, Strides[2],
+                                    column_offset, row_offset, plane_stride_offset,
+                                    origin_column, origin_row, thread_linear_index, buffer_offset,
+                                    thread_count, tile_width, tile_height, tile_stride, halo_x, halo_y)
+end
+
+const AsyncOffsetFieldData{FT} = Union{UT.StaticStridesOffsetArray{FT, 3}, AlignedPitchedDeviceArray{FT}, ShapedLeaf{FT, 3}}
 
 @inline tile_direction_stencil(tile, cx, cy, ::Val{1}, buffer...) = @inbounds (tile[cx - 3, cy, buffer...], tile[cx - 2, cy, buffer...], tile[cx - 1, cy, buffer...], tile[cx, cy, buffer...], tile[cx + 1, cy, buffer...], tile[cx + 2, cy, buffer...], tile[cx + 3, cy, buffer...])
 @inline tile_direction_stencil(tile, cx, cy, ::Val{2}, buffer...) = @inbounds (tile[cx, cy - 3, buffer...], tile[cx, cy - 2, buffer...], tile[cx, cy - 1, buffer...], tile[cx, cy, buffer...], tile[cx, cy + 1, buffer...], tile[cx, cy + 2, buffer...], tile[cx, cy + 3, buffer...])
@@ -1555,7 +1573,7 @@ function AD.launch_horizontal_weno_flux_divergence!(arch::CUDAGPU, grid, scheme:
         threads = (ASYNC_BLOCK_WIDTH, ASYNC_BLOCK_HEIGHT)
         blocks = (cld(Nx, ASYNC_BLOCK_WIDTH), cld(Ny, ASYNC_BLOCK_HEIGHT), Nz)
         CUDA.@cuda threads=threads blocks=blocks always_inline=true _cuda_async_horizontal_weno5_flux_divergence!(
-            divergence, grid, scheme, u, v, c, accumulate)
+            divergence, grid, scheme, u, v, with_shape(c), accumulate)
         return nothing
     end
 
@@ -1879,7 +1897,8 @@ function launch_cuda_async_momentum_weno5!(grid, scheme, direction, divergence, 
     threads = (MOMENTUM_ASYNC_BLOCK_WIDTH, MOMENTUM_ASYNC_BLOCK_HEIGHT)
     blocks = (cld(Nx, MOMENTUM_ASYNC_BLOCK_WIDTH), cld(Ny, MOMENTUM_ASYNC_BLOCK_HEIGHT))
     CUDA.@cuda threads=threads blocks=blocks always_inline=true _cuda_async_momentum_weno5_flux_divergence!(
-        divergence, grid, scheme, direction, U, V, W, vertical_velocity, ϕ, offsets, include_vertical, accumulate)
+        divergence, grid, scheme, direction, with_shape(U), with_shape(V), W, vertical_velocity, with_shape(ϕ),
+        offsets, include_vertical, accumulate)
     return nothing
 end
 

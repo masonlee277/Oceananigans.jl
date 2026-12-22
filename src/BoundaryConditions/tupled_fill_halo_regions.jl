@@ -15,8 +15,7 @@ end
 
 @inline tupled_fill_halo_event!(c, ::Nothing, bcs, loc, grid; kwargs...) = nothing
 
-@inline tupled_fill_halo_event!(c, pfh::PeriodicFillHalo{K, N, H}, bcs, loc, grid; kwargs...) where {K, N, H} =
-    pfh.kernel(c, Val(N), Val(H))
+@inline tupled_fill_halo_event!(c, pfh::PeriodicFillHalo, bcs, loc, grid; kwargs...) = fill_periodic_halos!(c, pfh)
 
 @inline function tupled_fill_halo_event!(c, kernel!, bcs, loc, grid; fill_normal_flow_bcs=true, kwargs...)
     if fill_normal_flow_bcs
@@ -31,8 +30,10 @@ end
 @inline without_normal_flow(bcs::Tuple{Any, Any}) = fills_halo(bcs[1], false) | fills_halo(bcs[2], false) ? bcs : (nothing, nothing)
 @inline without_normal_flow(bcs::Tuple{Any}) = fills_halo(bcs[1], false) ? bcs : (nothing,)
 
-@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any, Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), map(last, bcs), loc, grid, ())
-@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), loc, grid, ())
+@inline tupled_halo_fill_location(bcs, loc) = all(isnothing, map(bc -> halo_fill_location(bc, loc), bcs)) ? nothing : loc
+
+@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any, Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), map(last, bcs), tupled_halo_fill_location(bcs, loc), grid, ())
+@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), tupled_halo_fill_location(bcs, loc), grid, ())
 
 #####
 ##### Unrolled fills of tuples of data arrays, called by the fill kernels
@@ -46,13 +47,13 @@ for fill_halo! in (:_fill_west_halo!, :_fill_east_halo!, :_fill_south_halo!, :_f
 end
 
 for fill_periodic_halo! in (:fill_periodic_west_and_east_halo!, :fill_periodic_south_and_north_halo!, :fill_periodic_bottom_and_top_halo!)
-    @eval @inline function $fill_periodic_halo!(i, j, c::Tuple, ::Val{N}, ::Val{H}) where {N, H}
-        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, c[n], Val(N), Val(H))), Val(length(c)))
+    @eval @inline function $fill_periodic_halo!(i, j, c::Tuple, offsets, ::Val{N}, ::Val{H}) where {N, H}
+        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, c[n], offsets, Val(N), Val(H))), Val(length(c)))
         return nothing
     end
 
-    @eval @inline function $fill_periodic_halo!(i, j, k, c::Tuple, ::Val{N}, ::Val{H}) where {N, H}
-        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], Val(N), Val(H))), Val(length(c)))
+    @eval @inline function $fill_periodic_halo!(i, j, k, c::Tuple, offsets, ::Val{N}, ::Val{H}) where {N, H}
+        ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], offsets, Val(N), Val(H))), Val(length(c)))
         return nothing
     end
 end
