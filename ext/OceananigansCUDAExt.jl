@@ -35,7 +35,7 @@ using Oceananigans.MultiRegion: MultiRegion as MR
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ, V⁻¹ᶜᶜᶜ, ℑyᵃᶠᵃ
 using Oceananigans.Solvers: Solvers as SO
 using Oceananigans.TimeSteppers: TimeSteppers
-using Oceananigans.Utils: Utils as UT, apply_regionally!, launch!
+using Oceananigans.Utils: Utils as UT, StaticDeviceArray, aligned_sizeof, apply_regionally!, datatype_alignment, launch!
 
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
@@ -94,46 +94,14 @@ AC.architecture(::Type{CuDeviceArray}) = CUDAGPU()
 AC.architecture(::CuSparseMatrixCSC) = CUDAGPU()
 AC.array_type(::AC.GPU{CUDABackend}) = CuArray
 
-# Device array storing only a pointer; dimensions live in the type parameter S.
-struct StaticDeviceArray{T, N, S, AS} <: DenseArray{T, N}
-    ptr :: Core.LLVMPtr{T, AS}
-end
-
-StaticDeviceArray{T, N, S}(ptr::Core.LLVMPtr{T, AS}) where {T, N, S, AS} = StaticDeviceArray{T, N, S, AS}(ptr)
-
 AC.architecture(::StaticDeviceArray) = CUDAGPU()
 AC.architecture(::Type{StaticDeviceArray}) = CUDAGPU()
 
-Base.size(::StaticDeviceArray{T, N, S}) where {T, N, S} = S
-Base.IndexStyle(::Type{<:StaticDeviceArray}) = IndexLinear()
-Base.elsize(::Type{<:StaticDeviceArray{T}}) where {T} = aligned_sizeof(T)
-Base.pointer(a::StaticDeviceArray) = a.ptr
-@inline Base.pointer(a::StaticDeviceArray{T}, i::Integer) where {T} = a.ptr + (Int(i) - 1) * aligned_sizeof(T)
-Base.unsafe_convert(::Type{Core.LLVMPtr{T, AS}}, a::StaticDeviceArray{T, <:Any, <:Any, AS}) where {T, AS} = a.ptr
-Base.show(io::IO, a::StaticDeviceArray{T, N, S}) where {T, N, S} = print(io, join(S, '×'), " StaticDeviceArray{", T, "} at ", repr(UInt(a.ptr)))
-Base.show(io::IO, ::MIME"text/plain", a::StaticDeviceArray) = show(io, a)
+CUDA.@device_override @inline UT.static_arrayref(a::StaticDeviceArray{T}, i::Integer) where {T} = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
 
-@generated aligned_sizeof(::Type{T}) where {T} = Base.aligned_sizeof(T)
-@generated datatype_alignment(::Type{T}) where {T} = :(Val($(Base.datatype_alignment(T))))
-
-static_arrayref(::StaticDeviceArray, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
-static_arrayset(::StaticDeviceArray, _, ::Integer) = error("StaticDeviceArray indexing is only supported on CUDA GPUs")
-
-CUDA.@device_override @inline static_arrayref(a::StaticDeviceArray{T}, i::Integer) where {T} = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
-
-CUDA.@device_override @inline function static_arrayset(a::StaticDeviceArray{T}, v::T, i::Integer) where {T}
+CUDA.@device_override @inline function UT.static_arrayset(a::StaticDeviceArray{T}, v::T, i::Integer) where {T}
     Base.unsafe_store!(a.ptr, v, i, datatype_alignment(T))
     return a
-end
-
-Base.@propagate_inbounds function Base.getindex(a::StaticDeviceArray, i::Integer)
-    @boundscheck ((one(i) <= i) & (i <= length(a))) || Base.throw_boundserror(a, i)
-    return static_arrayref(a, i)
-end
-
-Base.@propagate_inbounds function Base.setindex!(a::StaticDeviceArray{T}, v, i::Integer) where {T}
-    @boundscheck ((one(i) <= i) & (i <= length(a))) || Base.throw_boundserror(a, i)
-    return static_arrayset(a, convert(T, v)::T, i)
 end
 
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor, a::UT.StaticStridesOffsetArray{T, N, S, O}) where {T, N, S, O}
