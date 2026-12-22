@@ -198,14 +198,20 @@ end
 @inline divide(f::Tuple, β) = map(f -> divide(f, β), f)
 
 # As in the sweep in global memory, the right-hand side is kept where the system isn't diagonally dominant
-@inline eliminate(f::Number, a, ϕ⁻, β) = ifelse(abs(β) > 10 * eps(typeof(f)), (f - masked_multiply(a, ϕ⁻)) / β, f)
+@inline eliminate(f::Number, a, ϕ⁻, β) = ifelse(abs(β) > 10 * eps(typeof(ϕ⁻)), (f - masked_multiply(a, ϕ⁻)) / β, f)
 @inline eliminate(f::Tuple, a, ϕ⁻::Tuple, β) = map((f, ϕ⁻) -> eliminate(f, a, ϕ⁻, β), f, ϕ⁻)
 
 @inline substitute(ϕ★::Number, t, ϕ⁺) = ϕ★ - masked_multiply(t, ϕ⁺)
 @inline substitute(ϕ★::Tuple, t, ϕ⁺::Tuple) = map((ϕ★, ϕ⁺) -> substitute(ϕ★, t, ϕ⁺), ϕ★, ϕ⁺)
 
-@inline store_level!(i, j, k, ϕ, ϕᵏ) = (@inbounds ϕ[i, j, k] = ϕᵏ; nothing)
-@inline store_level!(i, j, k, ϕ::Tuple, ϕᵏ::Tuple) = (map((ϕ, ϕᵏ) -> store_level!(i, j, k, ϕ, ϕᵏ), ϕ, ϕᵏ); nothing)
+# Return what is stored, which has the type of the array
+@inline function store_level!(i, j, k, ϕ, ϕᵏ)
+    ϕᵏ = convert(eltype(ϕ), ϕᵏ)
+    @inbounds ϕ[i, j, k] = ϕᵏ
+    return ϕᵏ
+end
+
+@inline store_level!(i, j, k, ϕ::Tuple, ϕᵏ::Tuple) = map((ϕ, ϕᵏ) -> store_level!(i, j, k, ϕ, ϕᵏ), ϕ, ϕᵏ)
 
 @inline read_level(i, j, k, ϕ) = @inbounds ϕ[i, j, k]
 @inline read_level(i, j, k, ϕ::Tuple) = map(ϕ -> read_level(i, j, k, ϕ), ϕ)
@@ -214,11 +220,9 @@ end
 
 @inline function eliminate_levels!(i, j, k, t, ϕ★, rows::Tuple, β, ϕ⁻)
     cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ = first(rows)
-    tᵏ = cᵏ⁻¹ / β
+    tᵏ = store_level!(i, j, k, t, cᵏ⁻¹ / β)
     β = bᵏ - masked_multiply(aᵏ⁻¹, tᵏ)
-    ϕ⁻ = eliminate(fᵏ, aᵏ⁻¹, ϕ⁻, β)
-    store_level!(i, j, k, t, tᵏ)
-    store_level!(i, j, k, ϕ★, ϕ⁻)
+    ϕ⁻ = store_level!(i, j, k, ϕ★, eliminate(fᵏ, aᵏ⁻¹, ϕ⁻, β))
     return eliminate_levels!(i, j, k + 1, t, ϕ★, Base.tail(rows), β, ϕ⁻)
 end
 
@@ -228,8 +232,7 @@ end
     ϕ★ = ϕ isa Tuple ? ntuple(n -> ColumnScratch(memory, lane, n + 1), Val(length(ϕ))) : ColumnScratch(memory, lane, 2)
 
     (β, f¹), state = first_row(i, j, grid, columns, Val(Nz))
-    ϕ⁻ = divide(f¹, β)
-    store_level!(i, j, 1, ϕ★, ϕ⁻)
+    ϕ⁻ = store_level!(i, j, 1, ϕ★, divide(f¹, β))
 
     top_levels = mod1(Nz - 1, B)
     for k = 2:B:(Nz - top_levels)
@@ -242,8 +245,7 @@ end
     store_level!(i, j, Nz, ϕ, ϕ⁺)
 
     for k = (size(grid, 3) - 1):-1:1 # not the constant `Nz`, with which the compiler would unroll the whole column
-        ϕ⁺ = substitute(read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺)
-        store_level!(i, j, k, ϕ, ϕ⁺)
+        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
     end
     return nothing
 end
