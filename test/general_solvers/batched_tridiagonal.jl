@@ -5,6 +5,7 @@ using LinearAlgebra
 using Oceananigans.Architectures: array_type
 using Oceananigans.Grids: XDirection, YDirection, ZDirection
 using Oceananigans.Solvers: Solvers
+using Oceananigans.Utils: launch!
 
 struct LinearCombinationRHS{U, G, T}
     u⁰ :: U
@@ -318,6 +319,27 @@ function multi_rhs_lazy_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_r
     return mixed_ok && all(n -> Array(solutions[n]) == references[n] && Array(aliased[n]) == references[n], 1:num_rhs)
 end
 
+# Launch both sweeps, with the scratch in local and in global memory, whichever of them `solve!` takes on `arch`
+function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_block = 4, coefficient_type = FT)
+    ArrayType = array_type(arch)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
+    b = ArrayType(3 .+ rand(coefficient_type, Nx, Ny, Nz))
+    c = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
+    f = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz)), num_rhs)
+    t = zeros(arch, FT, Nx, Ny, Nz)
+
+    ϕ = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
+    launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+
+    ϕ_local = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
+    systems = (Solvers.TridiagonalColumns(a, b, c, f, nothing, ()),)
+    launch!(arch, grid, (Nx, Ny, 1), Solvers.solve_tridiagonal_columns_locally!, (ϕ_local,), systems, grid,
+            Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block); workgroup = Val((4, 1, 1)))
+
+    return all(n -> Array(ϕ_local[n]) == Array(ϕ[n]), 1:num_rhs)
+end
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -353,6 +375,12 @@ end
             @test multi_rhs_tuple_solve_reproduces_solve(arch, FT, 5, 6, 7, num_rhs; tridiagonal_direction, factorized)
             @test multi_rhs_lazy_tuple_solve_reproduces_solve(arch, FT, 5, 6, 7, num_rhs; tridiagonal_direction, factorized)
         end
+
+        for FT in float_types, Nz in (2, 5, 6, 11), num_rhs in (1, 3)
+            @test local_sweep_reproduces_solve(arch, FT, 9, 5, Nz, num_rhs)
+        end
+        @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
+        @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
 
         let grid = RectilinearGrid(arch, size=(2, 2, 3), extent=(1, 1, 1)),
             FT = eltype(grid),
