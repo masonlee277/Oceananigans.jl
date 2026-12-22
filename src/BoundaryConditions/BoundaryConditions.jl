@@ -77,4 +77,12 @@ include("open_boundary_schemes/normal_radiation.jl")
 include("open_boundary_schemes/tracer_reservoir.jl")
 include("open_boundary_schemes/tidal_forcing.jl")
 
+# Redefining a function recompiles its callers, which packages can't do while they are precompiled
+function __init__()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    disabled = eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
+    !precompiling && any(==("F107") ∘ strip, disabled) && @eval skip_overwritten_corners() = false
+    return nothing
+end
+
 end # module

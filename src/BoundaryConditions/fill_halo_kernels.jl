@@ -40,12 +40,28 @@ construct_boundary_conditions_kernels(::Missing, data, grid, loc, indices) = mis
         size    = fill_halo_size(data, side, indices, bc, loc, grid)
         offset  = fill_halo_offset(size, side, indices)
         size, offset = connected_fill_extent(side, bc, size, offset, indices, loc, grid)
-        fill_halo_kernel(side, bc, grid, size, offset, data, reduced_dims)
+        if side isa SouthAndNorth && bc isa PBC && overwrites_corners(last(sides), last(ordered_bcs), indices)
+            periodic_south_and_north_fill_without_corners(grid, size, data)
+        else
+            fill_halo_kernel(side, bc, grid, size, offset, data, reduced_dims)
+        end
     end
 
     ordered_halo_bcs = map(side_bcs -> map(halo_fill_bc, side_bcs), ordered_bcs)
     return NamedTuple{names}(kernels!), NamedTuple{names}(ordered_halo_bcs)
 end
+
+# Whether the fill of `side` with `bcs` writes all cells of the west and east halos, corners included
+@inline overwrites_corners(side, bcs, indices) = false
+@inline overwrites_corners(::WestAndEast, ::Tuple{PBC, PBC}, ::Tuple{Colon, Colon, Colon}) = skip_overwritten_corners()
+
+"""
+    skip_overwritten_corners()
+
+Whether periodic south and north fills leave out the corners that a later west and east fill overwrites.
+Listing `F107` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+"""
+skip_overwritten_corners() = true
 
 # Flux halo filling reflects the boundary cell and never reads the flux condition
 @inline halo_fill_bc(bc) = bc
@@ -206,14 +222,22 @@ end
     yz_offset = periodic_offset(data, 2, 3, offset)
     arch, N, H = architecture(grid), Base.size(grid, 1), halo_size(grid, 1)
     width = yz_offset == (0, 0) ? periodic_fill_width(child_architecture(arch), data, N, H) : H
-    return periodic_fill_halo(side, arch, grid, data, yz_size, yz_offset, N, width,
+    offsets = OffsetArrays.offsets(data) .- (width - H, 0, 0)
+    return periodic_fill_halo(side, arch, grid, data, offsets, yz_size, yz_offset, N, width,
                               _fill_periodic_west_and_east_halo!, _fill_periodic_west_and_east_halo_linear!)
 end
 
 @inline function fill_halo_kernel(side::SouthAndNorth, bc::PBC, grid, size, offset, data, reduced_dimensions)
     xz_size = periodic_size(data, 1, 3, size)
     xz_offset = periodic_offset(data, 1, 3, offset)
-    return periodic_fill_halo(side, architecture(grid), grid, data, xz_size, xz_offset,
+    return periodic_fill_halo(side, architecture(grid), grid, data, OffsetArrays.offsets(data), xz_size, xz_offset,
+                              Base.size(grid, 2), halo_size(grid, 2),
+                              _fill_periodic_south_and_north_halo!, _fill_periodic_south_and_north_halo_expanded!)
+end
+
+@inline function periodic_south_and_north_fill_without_corners(grid, size, data)
+    offsets = (0, Base.tail(OffsetArrays.offsets(data))...)
+    return periodic_fill_halo(SouthAndNorth(), architecture(grid), grid, data, offsets, (Base.size(grid, 1), size[2]), (0, 0),
                               Base.size(grid, 2), halo_size(grid, 2),
                               _fill_periodic_south_and_north_halo!, _fill_periodic_south_and_north_halo_expanded!)
 end
@@ -221,16 +245,16 @@ end
 @inline function fill_halo_kernel(side::BottomAndTop, bc::PBC, grid, size, offset, data, reduced_dimensions)
     xy_size = periodic_size(data, 1, 2, size)
     xy_offset = periodic_offset(data, 1, 2, offset)
-    return periodic_fill_halo(side, architecture(grid), grid, data, xy_size, xy_offset,
+    return periodic_fill_halo(side, architecture(grid), grid, data, OffsetArrays.offsets(data), xy_size, xy_offset,
                               Base.size(grid, 3), halo_size(grid, 3),
                               _fill_periodic_bottom_and_top_halo!, _fill_periodic_bottom_and_top_halo_expanded!)
 end
 
-@inline function periodic_fill_halo(side, arch, grid, data, plane_size, plane_offset, N, H, plane_kernel!, gpu_kernel!)
+@inline function periodic_fill_halo(side, arch, grid, data, offsets, plane_size, plane_offset, N, H, plane_kernel!, gpu_kernel!)
     on_gpu = child_architecture(arch) isa GPU
-    padding = side isa WestAndEast ? H - halo_size(grid, 1) : 0
-    offsets = OffsetArrays.offsets(data) .- (padding, 0, 0)
-    shape = on_gpu && canonical_arrays_enabled() ? (offsets, Val(size(data, 2)), Val(padding > 0)) : nothing
+    other_cells = offsets != OffsetArrays.offsets(data)
+    writes_padding = first(offsets) < first(OffsetArrays.offsets(data))
+    shape = other_cells || on_gpu && canonical_arrays_enabled() ? (offsets, Val(size(data, 2)), Val(writes_padding)) : nothing
     if on_gpu && plane_offset == (0, 0) && H <= N
         # H <= N keeps interior reads disjoint from halo writes across parallel halo threads
         worksize = side isa WestAndEast ? (H * plane_size[1] * plane_size[2],) : (plane_size[1], H * plane_size[2])
