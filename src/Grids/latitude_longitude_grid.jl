@@ -303,12 +303,12 @@ function with_precomputed_metrics(grid)
     dev = Architectures.device(arch)
     workgroup, worksize  = metric_workgroup(grid), metric_worksize(grid)
     loop! = compute_Δx_Az!(dev, workgroup, worksize)
-    loop!(grid, Δxᶜᶜᵃ, Δxᶠᶜᵃ, Δxᶜᶠᵃ, Δxᶠᶠᵃ, Azᶜᶜᵃ, Azᶠᶜᵃ, Azᶜᶠᵃ, Azᶠᶠᵃ)
+    loop!(grid, Val(metric_offsets(grid)), Δxᶜᶜᵃ, Δxᶠᶜᵃ, Δxᶜᶠᵃ, Δxᶠᶠᵃ, Azᶜᶜᵃ, Azᶠᶜᵃ, Azᶜᶠᵃ, Azᶠᶠᵃ)
 
     # Compute Δy spacings if needed
     if !(grid isa YRegularLLG)
         loop! = compute_Δy!(dev, 16, length(grid.Δφᵃᶜᵃ) - 1)
-        loop!(grid, Δyᶠᶜᵃ, Δyᶜᶠᵃ)
+        loop!(grid, Val(OffsetArrays.offsets(grid.Δφᵃᶜᵃ)), Δyᶠᶜᵃ, Δyᶜᶠᵃ)
     end
 
     Nλ, Nφ, Nz = size(grid)
@@ -573,18 +573,21 @@ end
 ##### Kernels that precompute the z- and x-metric
 #####
 
+@inline metric_offsets(grid::LatitudeLongitudeGrid) = (OffsetArrays.offsets(grid.Δλᶜᵃᵃ)[1], OffsetArrays.offsets(grid.φᵃᶜᵃ)[1])
+@inline metric_offsets(grid::XRegularLLG) = OffsetArrays.offsets(grid.φᵃᶜᵃ)
+
 @inline metric_worksize(grid::LatitudeLongitudeGrid)  = (length(grid.Δλᶜᵃᵃ), length(grid.φᵃᶠᵃ) - 2)
 @inline metric_workgroup(grid::LatitudeLongitudeGrid) = (16, 16)
 
 @inline metric_worksize(grid::XRegularLLG)  = length(grid.φᵃᶠᵃ) - 2
 @inline metric_workgroup(grid::XRegularLLG) = 16
 
-@kernel function compute_Δx_Az!(grid::LatitudeLongitudeGrid, Δxᶜᶜ, Δxᶠᶜ, Δxᶜᶠ, Δxᶠᶠ, Azᶜᶜ, Azᶠᶜ, Azᶜᶠ, Azᶠᶠ)
+@kernel function compute_Δx_Az!(grid::LatitudeLongitudeGrid, ::Val{offsets}, Δxᶜᶜ, Δxᶠᶜ, Δxᶜᶠ, Δxᶠᶠ, Azᶜᶜ, Azᶠᶜ, Azᶜᶠ, Azᶠᶠ) where offsets
     i, j = @index(Global, NTuple)
 
     # Manually offset x- and y-index
-    i′ = i + OffsetArrays.offsets(grid.Δλᶜᵃᵃ)[1]
-    j′ = j + OffsetArrays.offsets(grid.φᵃᶜᵃ)[1] + 1
+    i′ = i + offsets[1]
+    j′ = j + offsets[2] + 1
 
     @inbounds begin
         Δxᶠᶜ[i′, j′] = Δxᶠᶜᵃ(i′, j′, 1, grid)
@@ -598,11 +601,11 @@ end
     end
 end
 
-@kernel function compute_Δx_Az!(grid::XRegularLLG, Δxᶜᶜ, Δxᶠᶜ, Δxᶜᶠ, Δxᶠᶠ, Azᶜᶜ, Azᶠᶜ, Azᶜᶠ, Azᶠᶠ)
+@kernel function compute_Δx_Az!(grid::XRegularLLG, ::Val{offsets}, Δxᶜᶜ, Δxᶠᶜ, Δxᶜᶠ, Δxᶠᶠ, Azᶜᶜ, Azᶠᶜ, Azᶜᶠ, Azᶠᶠ) where offsets
     j = @index(Global, Linear)
 
     # Manually offset y-index
-    j′ = j + OffsetArrays.offsets(grid.φᵃᶜᵃ)[1] + 1
+    j′ = j + offsets[1] + 1
 
     @inbounds begin
         Δxᶠᶜ[j′] = Δxᶠᶜᵃ(1, j′, 1, grid)
@@ -620,11 +623,11 @@ end
 ##### Kernels that precompute the y-metric
 #####
 
-@kernel function compute_Δy!(grid, Δyᶠᶜ, Δyᶜᶠ)
+@kernel function compute_Δy!(grid, ::Val{offsets}, Δyᶠᶜ, Δyᶜᶠ) where offsets
     j = @index(Global, Linear)
 
     # Manually offset y-index
-    j′ = j + OffsetArrays.offsets(grid.Δφᵃᶜᵃ)[1] + 1
+    j′ = j + offsets[1] + 1
 
     @inbounds begin
         Δyᶜᶠ[j′] = Δyᶜᶠᵃ(1, j′, 1, grid)
@@ -639,12 +642,11 @@ end
 function allocate_metrics(grid::LatitudeLongitudeGrid)
     FT = eltype(grid)
     arch = grid.architecture
+    offsets = metric_offsets(grid)
 
     if grid isa XRegularLLG
-        offsets     = OffsetArrays.offsets(grid.φᵃᶜᵃ)[1]
         metric_size = length(grid.φᵃᶜᵃ)
     else
-        offsets     = (OffsetArrays.offsets(grid.Δλᶜᵃᵃ)[1], OffsetArrays.offsets(grid.φᵃᶜᵃ)[1])
         metric_size = (length(grid.Δλᶜᵃᵃ), length(grid.φᵃᶜᵃ))
     end
 

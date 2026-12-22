@@ -213,6 +213,14 @@ const NumberRef = Base.RefValue{<:Number}
 @inline getbc(condition::Number, args...) = condition
 @inline getbc(condition::AbstractArray, i::Integer, j::Integer, grid::AbstractGrid, args...) = @inbounds condition[i, j, 1]
 
+# On the device a reduced `Field` is an array that is constant along the reduced dimensions. As for a
+# reduced `Field`, the indices `i, j` along the boundary are those of the dimensions that are not reduced.
+@inline getbc(condition::CanonicalDenseField{<:Any, 3}, i::Integer, j::Integer, grid::AbstractGrid, args...) =
+    @inbounds condition[reduced_boundary_index(reduced_dims(condition), i, j, grid)...]
+
+@inline reduced_boundary_index(::Val{Reduced}, i, j, grid) where Reduced = Reduced[1] ? (1, i, j) : Reduced[2] ? (i, 1, j) : (i, j, 1)
+@inline reduced_boundary_index(::Val{(true, false, true)}, i, j, grid) = (1, ifelse(size(grid, 3) == 1, i, j), 1)
+
 # Tuple and NamedTuple conditions: apply getbc element-wise.
 @inline getbc(condition::Tuple{},             i::Integer, j::Integer, grid::AbstractGrid, args...) = ()
 @inline getbc(condition::Tuple{<:Any},        i::Integer, j::Integer, grid::AbstractGrid, args...) = @inbounds (getbc(condition[1], i, j, grid, args...),)
@@ -237,6 +245,8 @@ end
 XZReducedCondition{D}(condition::C) where {D, C} = XZReducedCondition{D, C}(condition)
 
 function xz_reduced_getbc end
+
+@inline xz_reduced_getbc(condition::CanonicalDenseField{<:Any, 3}, j, grid, args...) = @inbounds condition[1, j, 1]
 
 xz_reduced_condition(condition, dim) = condition
 xz_reduced_condition(condition, ::Val{1}) = XZReducedCondition{1}(condition)

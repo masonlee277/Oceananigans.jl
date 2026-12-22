@@ -3,10 +3,11 @@ using Oceananigans.DistributedComputations: maybe_distributed_fill_halo_regions!
 
 @inline build_halo_fill_args(arch, f, grid, args...) = convert_to_device(arch, (f.data, f.boundary_conditions, f.indices, instantiated_location(f), grid, args...))
 
-# Include buffers for distributed grids, unconverted since MPI sends and receives them on the host
+# Include buffers for distributed grids, unconverted since MPI sends and receives them on the host.
+# The data is unconverted since the buffers are filled from its parent.
 @inline function build_halo_fill_args(arch, f, grid::DistributedGrid, args...)
-    field_args = convert_to_device(arch, (f.data, f.boundary_conditions, f.indices, instantiated_location(f), grid))
-    return (field_args..., f.communication_buffers, convert_to_device(arch, args)...)
+    field_args = convert_to_device(arch, (f.boundary_conditions, f.indices, instantiated_location(f), grid))
+    return (f.data, field_args..., f.communication_buffers, convert_to_device(arch, args)...)
 end
 
 # Fill-halos counterparts of `∂xᵣTᶠᶜᶠ`, `∂yᵣTᶜᶠᶠ`, `δxTᶜᵃᵃ` and `δyTᵃᶜᵃ`, with the same immersed-boundary masking

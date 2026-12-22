@@ -15,8 +15,7 @@ end
 
 @inline tupled_fill_halo_event!(c, ::Nothing, bcs, loc, grid; kwargs...) = nothing
 
-@inline tupled_fill_halo_event!(c, pfh::PeriodicFillHalo{K, N, H}, bcs, loc, grid; kwargs...) where {K, N, H} =
-    pfh.kernel(c, Val(N), Val(H))
+@inline tupled_fill_halo_event!(c, pfh::PeriodicFillHalo, bcs, loc, grid; kwargs...) = fill_periodic_halos!(c, pfh)
 
 @inline function tupled_fill_halo_event!(c, kernel!, bcs, loc, grid; fill_normal_flow_bcs=true, kwargs...)
     if fill_normal_flow_bcs
@@ -31,8 +30,10 @@ end
 @inline without_normal_flow(bcs::Tuple{Any, Any}) = fills_halo(bcs[1], false) | fills_halo(bcs[2], false) ? bcs : (nothing, nothing)
 @inline without_normal_flow(bcs::Tuple{Any}) = fills_halo(bcs[1], false) ? bcs : (nothing,)
 
-@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any, Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), map(last, bcs), loc, grid, ())
-@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), loc, grid, ())
+@inline tupled_halo_fill_location(bcs, loc) = all(isnothing, map(bc -> halo_fill_location(bc, loc), bcs)) ? nothing : loc
+
+@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any, Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), map(last, bcs), tupled_halo_fill_location(bcs, loc), grid, ())
+@inline launch_tupled_fill_halo!(c, kernel!, bcs::Tuple{Tuple{Any}, Vararg}, loc, grid) = kernel!(c, map(first, bcs), tupled_halo_fill_location(bcs, loc), grid, ())
 
 #####
 ##### Unrolled fills of tuples of data arrays, called by the fill kernels
@@ -55,4 +56,13 @@ for fill_periodic_halo! in (:fill_periodic_west_and_east_halo!, :fill_periodic_s
         ntuple(n -> (@inline; $fill_periodic_halo!(i, j, k, c[n], Val(N), Val(H))), Val(length(c)))
         return nothing
     end
+
+    @eval @inline $fill_periodic_halo!(i, j, c::ParentIndices{<:Any, <:Tuple}, ::Val{N}, ::Val{H}) where {N, H} =
+        $fill_periodic_halo!(i, j, each_with_offsets(c), Val(N), Val(H))
+
+    @eval @inline $fill_periodic_halo!(i, j, k, c::ParentIndices{<:Any, <:Tuple}, ::Val{N}, ::Val{H}) where {N, H} =
+        $fill_periodic_halo!(i, j, k, each_with_offsets(c), Val(N), Val(H))
 end
+
+@inline each_with_offsets(c::ParentIndices{Ny, C}) where {Ny, C <: Tuple} =
+    ntuple(n -> (@inline; ParentIndices(c.data[n], c.offsets, Val(Ny))), Val(fieldcount(C)))

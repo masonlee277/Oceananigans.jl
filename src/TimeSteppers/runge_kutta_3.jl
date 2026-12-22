@@ -1,5 +1,5 @@
 using Oceananigans: prognostic_state, restore_prognostic_state!
-using Oceananigans.Utils: time_difference_in_seconds
+using Oceananigans.Utils: switched_off, time_difference_in_seconds
 
 """
     RungeKutta3TimeStepper{FT, TG} <: AbstractTimeStepper
@@ -93,7 +93,7 @@ Each stage performs the following:
    - Computes tendencies for all prognostic fields
    - Advances fields: `U += Δt * (γⁿ * Gⁿ + ζⁿ * G⁻)`
    - Applies model-specific corrections (e.g., pressure correction for `NonhydrostaticModel`)
-2. Cache the current tendencies in `G⁻`.
+2. Cache the current tendencies in `G⁻`, except in the last stage: the first stage of the next step reads no `G⁻`.
 3. Update the model state (fill halos, compute diagnostics).
 
 Lagrangian particles are advanced at the beginning of each stage, before `rk3_substep!`,
@@ -169,7 +169,7 @@ function time_step!(model::AbstractModel{<:RungeKutta3TimeStepper}, Δt; callbac
     cache_boundary_conditions!(model)
     substep_lagrangian_particles!(model, kernel_Δt, 3)
     rk3_substep!(model, kernel_Δt, γ³, ζ³, callbacks)
-    cache_previous_tendencies!(model)
+    switched_off("F29c") && cache_previous_tendencies!(model)
 
     # Correct the third stage Δt to reduce floating point error accumulation.
     # This matters especially for Float32 (e.g., Metal GPU).

@@ -166,6 +166,7 @@ const f = Face()
 @inline diffusivity_location(::FlavorOfRBVD) = (c, c, f)
 
 @inline viscosity(::FlavorOfRBVD, closure_fields) = closure_fields.κu
+may_read_solution(::FlavorOfRBVD) = false # its closure fields are computed before the implicit step
 @inline diffusivity(::FlavorOfRBVD, closure_fields, id) = closure_fields.κc
 
 Utils.with_tracers(tracers, closure::FlavorOfRBVD) = closure

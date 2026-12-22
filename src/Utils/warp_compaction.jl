@@ -39,6 +39,8 @@ warp_ballot(true), warp_ballot(false)
 $(TYPEDSIGNATURES)
 
 Atomically increment `counter[1]` by one and return the incremented 1-based value.
+Other memory accesses are not ordered relative to the increment. A thread that uses the value to read what
+another one wrote before its increment, in the same launch, needs `@atomic` with the default ordering instead.
 
 ```jldoctest
 using Oceananigans.Utils: atomic_increment!
@@ -50,4 +52,4 @@ atomic_increment!(counter), counter[1]
 (1, 1)
 ```
 """
-@inline atomic_increment!(counter) = @inbounds @atomic counter[1] += one(eltype(counter))
+@inline atomic_increment!(counter) = @inbounds @atomic :monotonic counter[1] += one(eltype(counter))

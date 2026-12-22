@@ -1069,6 +1069,16 @@ end
             @test Array(interior(out_ibg_hinted)) == Array(interior(out_ibg_default))
 
             if arch isa GPU && device(arch) isa CUDA.CUDABackend && CUDA.functional()
+                # Options of the compiler that aren't hints of their own
+                options_dev = with_kernel_hints(with_kernel_hints(dev; prec_div = 1, lsr = false); prec_div = 0)
+                @test options_dev.options == (; prec_div = 0, lsr = false)
+                ptx_options = sprint(io -> CUDA.@device_code_ptx io=io _hint_div_kernel!(options_dev)(out_hinted, a, b; ndrange = (4, 4, 4)))
+                @test occursin("div.approx.f32", ptx_options) || occursin("rcp.approx.f32", ptx_options)
+
+                limiter! = Oceananigans.Advection._compute_batched_bounds_preserving_limiter!
+                @test kernel_backend(arch, grid, limiter!).options == (; prec_div = nothing, math_diet = :exact_0ulp)
+                @test_throws ArgumentError Oceananigans.Utils.approximate_math!()
+
                 noinline_dev = with_kernel_hints(dev; always_inline = false)
                 @test noinline_dev isa CUDA.CUDABackend
                 @test noinline_dev.always_inline === false

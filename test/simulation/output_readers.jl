@@ -7,6 +7,8 @@ using Oceananigans.OutputReaders: Cyclical, Clamp, Linear, SplitFilePath, cpu_in
                                   extract_field_time_series, has_field_time_series,
                                   update_field_time_series!, time_indices
 
+using Oceananigans.Utils: DeviceRuntimeObject
+
 using Random
 using NCDatasets
 
@@ -16,6 +18,15 @@ struct SeriesHoldingCondition{S}
 end
 
 @inline (c::SeriesHoldingCondition)(args...) = @inbounds c.series[1, 1, 1, 1]
+
+# Two objects whose field could be anything, of which one controls a device.
+struct UnresolvedObject
+    handle :: Any
+end
+
+struct RuntimeObject <: DeviceRuntimeObject
+    handle :: Any
+end
 
 function generate_nonzero_simulation_data(Lx, Δt, FT; architecture=CPU())
     grid = RectilinearGrid(architecture, size=10, x=(0, Lx), topology=(Periodic, Flat, Flat))
@@ -1105,6 +1116,12 @@ end
         @test extract_field_time_series(CenterField(grid)) == ()
         @test Base.return_types(extract_field_time_series, (typeof(CenterField(grid)),))[1] === Tuple{}
     end
+    end
+
+    @testset "Objects of the device runtime hold no series" begin
+        @test has_field_time_series(SeriesHoldingCondition{UnresolvedObject})
+        @test !has_field_time_series(SeriesHoldingCondition{RuntimeObject})
+        @test has_field_time_series(Tuple{RuntimeObject, UnresolvedObject})
     end
 
     # A series captured only as a `KernelFunctionOperation` argument (eg forcing built from a

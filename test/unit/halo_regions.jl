@@ -42,6 +42,22 @@ function halo_regions_correctly_filled(arch, FT, Nx, Ny, Nz)
                          all(data[1:Nx,     1:Ny,  Nz+1:Nz+1] .== data[1:Nx,        1:Ny,     Nz:Nz]))
 end
 
+# The interior index whose value belongs at index `i`
+source_index(::Type{Periodic}, i, N) = mod1(i, N)
+source_index(::Type{Bounded}, i, N) = i
+
+# Every cell of the parent array, corners included, holds the value of its periodic image in the interior
+function periodic_halos_and_corners_filled(field)
+    grid = field.grid
+    TX, TY, TZ = topology(grid)
+    Nx, Ny, Nz = size(grid)
+    data = on_architecture(CPU(), field.data)
+    return all(CartesianIndices(data)) do I
+        i, j, k = Tuple(I)
+        data[i, j, k] === data[source_index(TX, i, Nx), source_index(TY, j, Ny), source_index(TZ, k, Nz)]
+    end
+end
+
 @testset "Halo regions" begin
     Ns = [(8, 8, 8), (8, 8, 4), (10, 7, 5),
           (1, 8, 8), (1, 9, 5),
@@ -55,5 +71,23 @@ end
 
     @testset "Filling halo regions [$(arch), $(FT), $(N)]" for arch in archs, FT in float_types, N in Ns
         @test halo_regions_correctly_filled(arch, FT, N...)
+    end
+
+    @testset "Filling periodic halos and their corners [$(typeof(arch)), $topology, $N]" for arch in archs,
+            topology in ((Periodic, Periodic, Bounded), (Periodic, Bounded, Bounded), (Bounded, Periodic, Bounded), (Periodic, Periodic, Periodic)),
+            N in ((9, 7, 5), (4, 4, 4))
+
+        grid = RectilinearGrid(arch; size=N, halo=(4, 3, 2), extent=(1, 1, 1), topology)
+        a, b = CenterField(grid), CenterField(grid)
+        for field in (a, b)
+            copyto!(parent(field), rand(eltype(grid), size(parent(field))...))
+        end
+
+        fill_halo_regions!(a)
+        @test periodic_halos_and_corners_filled(a)
+
+        fill_halo_regions!((a, b))
+        @test periodic_halos_and_corners_filled(a)
+        @test periodic_halos_and_corners_filled(b)
     end
 end
