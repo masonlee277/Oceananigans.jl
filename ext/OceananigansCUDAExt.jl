@@ -15,14 +15,14 @@ if isdefined(CUDA, :cuFFT)
 else
     const cuFFT = CUDA.CUFFT
 end
-using GPUArraysCore: allowscalar
+using GPUArraysCore: AbstractGPUArray, allowscalar
 using MPI: MPI
 using Base.Libc.Libdl: dllist, dlopen, dlsym
 using KernelAbstractions: KernelAbstractions, Kernel, backend, workgroupsize
 using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using KernelInterface: KernelInterface
 using OffsetArrays: OffsetArrays, AbstractOffsetArray, IdOffsetRange
-using SparseArrays: CHOLMOD, SparseMatrixCSC
+using SparseArrays: SparseMatrixCSC
 using Statistics: median
 
 using Oceananigans.Advection: Advection as AD
