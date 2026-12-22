@@ -27,7 +27,7 @@ const GPUVar = Union{ROCArray, Ptr}
 const amd_kernels_enabled = Ref(true)
 
 function __init__()
-    amd_kernels_enabled[] = "F92" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
+    amd_kernels_enabled[] = !UT.switched_off("F92")
     if AMDGPU.functional()
         @debug "ROCm-enabled GPU(s) detected:"
         for (gpu, dev) in enumerate(AMDGPU.devices())

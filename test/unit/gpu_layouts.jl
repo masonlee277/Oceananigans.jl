@@ -18,8 +18,11 @@ using Oceananigans.Utils: KernelParameters, Utils, launch!
 
 const CUDAExt = Base.get_extension(Oceananigans, :OceananigansCUDAExt)
 
-@testset "Optimizations switched off by the environment" begin
-    withenv(() -> @test(Utils.switched_off.(["F16", "F36", "F3"]) == [true, true, false]), "AEOLUS_INFRA_DISABLE" => " F16, F36 ")
+@testset "Optimizations switched on and off by the environment" begin
+    withenv("AEOLUS_INFRA_DISABLE" => " F16, F36 ", "AEOLUS_INFRA_ENABLE" => "F1, F11") do
+        @test Utils.switched_off.(["F16", "F36", "F3", "F11"]) == [true, true, false, false]
+        @test Utils.switched_on.(["F1", "F11", "F3", "F16"]) == [true, true, false, false]
+    end
 end
 
 @testset "Launches know the types of their arguments" begin

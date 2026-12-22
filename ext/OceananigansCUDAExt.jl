@@ -75,8 +75,7 @@ end
 function SO.local_scratch_size(::CUDAGPU)
     UT.switched_off("F11") && return 0
     capability = CUDA.capability(CUDA.device())
-    forced = "F11" in eachsplit(get(ENV, "AEOLUS_INFRA_ENABLE", ""), ',')
-    capability == v"7.5" || forced || return 0
+    capability == v"7.5" || UT.switched_on("F11") || return 0
     limit = capability in (v"9.0", v"10.0") ? CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN :
                                               CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK
     return Int(CUDA.attribute(CUDA.device(), limit))

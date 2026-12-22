@@ -7,8 +7,10 @@ using GPUArraysCore: AbstractGPUArray
 using KernelInterface: KernelInterface
 using SparseArrays: AbstractSparseMatrixCSC, CHOLMOD
 
-# Whether the environment variable `AEOLUS_INFRA_DISABLE`, a list separated by commas, contains `optimization`
-switched_off(optimization) = any(==(optimization) ∘ strip, eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ','))
+# Whether the environment variable `variable`, a list separated by commas, contains `optimization`
+lists(variable, optimization) = any(==(optimization) ∘ strip, eachsplit(get(ENV, variable, ""), ','))
+switched_off(optimization) = lists("AEOLUS_INFRA_DISABLE", optimization)
+switched_on(optimization) = lists("AEOLUS_INFRA_ENABLE", optimization)
 
 """
     abstract type DeviceRuntimeObject
