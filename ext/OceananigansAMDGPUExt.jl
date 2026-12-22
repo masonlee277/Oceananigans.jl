@@ -6,6 +6,7 @@ using AMDGPU.Device: @device_override
 using AMDGPU.rocSPARSE: ROCSparseMatrixCSC
 using AbstractFFTs: plan_fft!, plan_ifft!
 using KernelAbstractions: KernelAbstractions
+using KernelAbstractions.NDIteration: StaticSize
 using KernelInterface: KernelInterface
 using SparseArrays: SparseMatrixCSC
 
@@ -28,6 +29,9 @@ function __init__()
         end
     end
 end
+
+# `AEOLUS_INFRA_DISABLE=F92` selects the generic workgroups
+wavefront_launches_enabled() = "F92" ∉ eachsplit(get(ENV, "AEOLUS_INFRA_DISABLE", ""), ',')
 
 const ROCGPU = AC.GPU{ROCBackend}
 ROCGPU() = AC.GPU(AMDGPU.ROCBackend())
@@ -143,5 +147,16 @@ GD.allocate_column_blocked_data(arch::ROCGPU, ::Type{FT}, Tsz::NTuple{3, Int}, o
 # Column blocks are as wide as a wavefront
 allocate_roc_layout(arch, ::Type{FT}, Tsz, offsets, layout) where FT =
     UT.allocate_layout((T, dims...) -> zeros(arch, T, dims...), FT, Tsz, offsets, layout; W = KernelInterface.sub_group_size(arch.device))
+
+#####
+##### Kernels for wavefronts of 64 work items
+#####
+
+# Each wavefront covers 64 consecutive cells along x
+@inline UT.workgroup_layout(::ROCBackend, grid_size) =
+    StaticSize(wavefront_launches_enabled() ? wavefront_workgroup(grid_size...) : UT.heuristic_workgroup(grid_size...))
+
+wavefront_workgroup(Wx) = UT.heuristic_workgroup(Wx)
+wavefront_workgroup(Wx, Wy, Wz...) = Wx >= 64 && Wy > 1 ? (64, min(4, Wy)) : UT.heuristic_workgroup(Wx, Wy, Wz...)
 
 end # module
