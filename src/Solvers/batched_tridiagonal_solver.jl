@@ -188,6 +188,11 @@ function solve!(ϕ, solver::BatchedTridiagonalSolver, rhs, args...)
         isempty(ϕ) && return nothing
     end
 
+    if solver.tridiagonal_direction isa ZDirection && isnothing(solver.factors)
+        columns = TridiagonalColumns(solver.a, solver.b, solver.c, rhs, solver.parameters, Tuple(args))
+        solve_columns_locally!((ϕ,), (columns,), solver.grid) && return nothing
+    end
+
     launch_config = main_diagonal_launch_configuration(solver.tridiagonal_direction)
 
     launch!(architecture(solver), solver.grid, launch_config,
