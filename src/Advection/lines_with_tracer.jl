@@ -384,6 +384,23 @@ end
     limit_halo_cell!(i, j, k, grid, limiters, schemes, fields)
 end
 
+# In periodic directions the limiter of a halo cell is that of the cell at the other end, whose stencil has the same values
+@inline copy_halo_cell!(i, j, i′, j′, k, ::Tuple{}) = nothing
+@inline function copy_halo_cell!(i, j, i′, j′, k, limiters::Tuple)
+    @inbounds first(limiters)[i, j, k] = first(limiters)[i′, j′, k]
+    return copy_halo_cell!(i, j, i′, j′, k, Base.tail(limiters))
+end
+
+@kernel function _copy_limiter_to_halo_cells!(limiters, grid)
+    n, side, k = @index(Global, NTuple)
+    i, j = rim_column(n, side, grid)
+    copy_halo_cell!(i, j, first(beside(i, size(grid, 1), Periodic)), first(beside(j, size(grid, 2), Periodic)), k, limiters)
+end
+
+# (what a cell on an immersed boundary extrapolates from depends on the boundary, too)
+is_periodic_horizontally(grid) = false
+is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where FT = true
+
 #####
 ##### Launches
 #####
@@ -473,6 +490,11 @@ end
 limit_halo_cells!(::Tuple{}, grid, schemes, fields) = nothing
 function limit_halo_cells!(limiters::Tuple, grid, schemes, fields)
     Nx, Ny, Nz = size(grid)
-    launch!(architecture(grid), grid, KernelParameters((Nx + 2 + Ny, 2, Nz), (0, 0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields)
+    halo_cells = KernelParameters((Nx + 2 + Ny, 2, Nz), (0, 0, 0))
+    if is_periodic_horizontally(grid)
+        launch!(architecture(grid), grid, halo_cells, _copy_limiter_to_halo_cells!, limiters, grid)
+    else
+        launch!(architecture(grid), grid, halo_cells, _limit_halo_cells!, limiters, grid, schemes, fields)
+    end
     return nothing
 end
