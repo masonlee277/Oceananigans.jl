@@ -106,11 +106,10 @@ for arch in archs, FT in (Float32,)
     with_first_halo(θ) = vcat(vec(Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:Nz+6))),
                               vec(Array(view(parent(θ), 7:Nx+6, 7:Ny+6, 6:6))), vec(Array(view(parent(θ), 7:Nx+6, 7:Ny+6, Nz+7:Nz+7))))
 
-    function limiter_and_tendency(c, scheme, plain; counts = 0)
+    function limiter_and_tendency(c, scheme, plain)
         lines, θ, G = scheme.bounds.lines, scheme.bounds.limiter, CenterField(grid)
         fill!(parent(θ), NaN); fill!(parent(G), NaN)
         limit!(scheme, grid, c)
-        copyto!(lines.counts, UInt32[counts])         # which choose whether the fluxes visit lines or go in a batch
         launch_visits_or_batch!(arch, grid, (G,), (scheme,), U, (c,), ρ, wˢ, (lines,), Val(-1), Val(false))
 
         G₀ = CenterField(grid)
@@ -142,18 +141,26 @@ for arch in archs, FT in (Float32,)
     end
 
     @testset "One of the two forms runs [$(typeof(arch)), $FT]" begin
-        c = tracer(grid, somewhere["the seams"])
+        cs = (tracer(grid, somewhere["the seams"]), tracer(grid, somewhere["one line wide"]))
         all_lines = 3Ny * Nz
-        for counts in (0, 75all_lines ÷ 100, 75all_lines ÷ 100 + 1, all_lines)
-            θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain; counts)
-            @test !any(isnan, θ) && !any(isnan, G)
-            @test same(θ, θ₀) && same(G, G₀)
+        for counts in ((0, 0), (all_lines, 0), (75all_lines ÷ 100, 75all_lines ÷ 100), (all_lines, all_lines ÷ 2 + 1), (all_lines, all_lines))
+            schemes, plains = map(_ -> scheme_with_lines(grid), cs), map(_ -> plain_scheme(grid), cs)
+            foreach((s, c) -> limit!(s, grid, c), schemes, cs)
+            fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(plains, grid, cs))
+            all_of_them = map(s -> s.bounds.lines, schemes)
+            foreach((lines, n) -> copyto!(lines.counts, UInt32[n]), all_of_them, counts)
+            Gs, G₀s = map(_ -> CenterField(grid), cs), map(_ -> CenterField(grid), cs)
+            foreach(G -> fill!(parent(G), NaN), Gs)
+            launch_visits_or_batch!(arch, grid, Gs, schemes, U, cs, ρ, wˢ, all_of_them, Val(-1), Val(false))
+            batched_tracer_flux_divergence!(G₀s, grid, plains, U, cs; density = ρ, vertical_velocity_offset = wˢ)
+            @test all(same(Array(interior(G)), Array(interior(G₀))) for (G, G₀) in zip(Gs, G₀s))
         end
-        @test visit_lines((UInt32[75all_lines ÷ 100],), grid)
-        @test !visit_lines((UInt32[75all_lines ÷ 100 + 1],), grid)
         # Two tracers are visited alone only if both together have few lines
-        @test !visit_lines((UInt32[all_lines], UInt32[all_lines]), grid)
+        @test visit_lines((UInt32[75all_lines ÷ 100], UInt32[75all_lines ÷ 100]), grid)
+        @test !visit_lines((UInt32[75all_lines ÷ 100 + 1], UInt32[75all_lines ÷ 100 + 1]), grid)
         @test visit_lines((UInt32[all_lines], UInt32[0]), grid)
+        @test !visit_lines((UInt32[all_lines], UInt32[all_lines]), grid)
+        @test visit_lines((UInt32[all_lines],), grid)               # one always is
     end
 
     @testset "A line that dries out keeps nothing of the last stage [$(typeof(arch)), $FT]" begin

@@ -212,10 +212,12 @@ end
 #####
 
 # Of each launch, one form runs and the other one returns at once. Visiting takes less time as long as no more than this
-# share of the lines can be reached
+# share of the lines can be reached. (On an H100 a batch of 2 to 4 costs 2.6 to 2.9 per tracer, a batch of one 3.5, and a
+# visit 0.4 + 2.8 times the share.) So a tracer that is alone always visits its lines
 const MOST_LINES = 75        # percent
 @inline total_count(::Tuple{}) = 0
 @inline total_count(counts::Tuple) = Int(@inbounds first(counts)[1]) + total_count(Base.tail(counts))
+@inline visit_lines(counts::NTuple{1, Any}, grid) = true
 @inline visit_lines(counts::NTuple{K, Any}, grid) where K = 100 * total_count(counts) <= MOST_LINES * K * counted_lines(grid)
 
 #####
@@ -447,8 +449,8 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
         launch!(arch, grid, :xy, _visit_flux_divergence!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
                 offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
     end
-    launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
-            offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
+    K > 1 && launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
+                     offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
     foreach(forget_lines!, lines)
     return nothing
 end
