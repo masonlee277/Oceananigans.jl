@@ -80,15 +80,27 @@ Adapt.adapt_structure(to, lines::TracerLines) =
 ##### Which lines hold something
 #####
 
-@inline function note_line!(notes, value, i, j, k, ::Val{true})
-    cells = Utils.warp_ballot(holds_something(value))
-    note = ifelse(cells != 0, ANYTHING, 0x00) | ifelse(cells & 1 != 0, IN_FIRST_CELL, 0x00) | ifelse(cells >> 31 != 0, IN_LAST_CELL, 0x00)
-    (i - 1) % LINE_LENGTH == 0 && (@inbounds notes[k + 1, line_index(i), j] = note)
-    return nothing
+# A warp can only take notes if it has the cells of one line: its first thread the first cell, and its last thread the last one.
+# In groups of another shape no thread might write for some lines, and a tracer that is only there would stand still
+@inline function has_one_line(i, ::Val{true})
+    cell = (i - 1) % LINE_LENGTH
+    return (Utils.warp_ballot(cell == 0) == 1) & (Utils.warp_ballot(cell == LINE_LENGTH - 1) == one(UInt32) << (LINE_LENGTH - 1))
 end
 
 # Without warps each thread only knows its own cell, and `_note_lines_without_warps!` asks the lines
-@inline note_line!(notes, value, i, j, k, ::Val{false}) = nothing
+@inline has_one_line(i, ::Val{false}) = nothing
+@inline note_line!(notes, value, i, j, k, ::Nothing) = nothing
+
+@inline function note_line!(notes, value, i, j, k, one_line::Bool)
+    cells = Utils.warp_ballot(holds_something(value))
+    note = ifelse(cells != 0, ANYTHING, 0x00) | ifelse(cells & 1 != 0, IN_FIRST_CELL, 0x00) | ifelse(cells >> 31 != 0, IN_LAST_CELL, 0x00)
+    if !one_line                   # then each thread writes that something is everywhere in its line
+        @inbounds notes[k + 1, line_index(i), j] = ANYTHING | IN_FIRST_CELL | IN_LAST_CELL
+    elseif (i - 1) % LINE_LENGTH == 0
+        @inbounds notes[k + 1, line_index(i), j] = note
+    end
+    return nothing
+end
 
 @kernel function _note_lines_without_warps!(notes, c)
     n, line, j = @index(Global, NTuple)
@@ -324,19 +336,19 @@ end
 ##### In the levels below the first and above the last one it only takes the note.
 #####
 
-@inline limit_and_note!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, warps) = nothing
-@inline function limit_and_note!(i, j, k, grid, limiters::Tuple, schemes::Tuple, fields::Tuple, notes::Tuple, warps)
+@inline limit_and_note!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, one_line) = nothing
+@inline function limit_and_note!(i, j, k, grid, limiters::Tuple, schemes::Tuple, fields::Tuple, notes::Tuple, one_line)
     c = first(fields)
-    note_line!(first(notes), @inbounds(c[i, j, k]), i, j, k, warps)
+    note_line!(first(notes), @inbounds(c[i, j, k]), i, j, k, one_line)
     if 1 <= k <= size(grid, 3)
         @inbounds first(limiters)[i, j, k] = bounds_preserving_limiter(i, j, k, grid, first(schemes), c)
     end
-    return limit_and_note!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields), Base.tail(notes), warps)
+    return limit_and_note!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields), Base.tail(notes), one_line)
 end
 
 @kernel function _limit_and_note!(limiters, grid, schemes, fields, notes, warps)
     i, j, k = @index(Global, NTuple)
-    limit_and_note!(i, j, k, grid, limiters, schemes, fields, notes, warps)
+    limit_and_note!(i, j, k, grid, limiters, schemes, fields, notes, has_one_line(i, warps))
 end
 
 # The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column
@@ -428,14 +440,16 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
     return nothing
 end
 
-function limit_and_note_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, lines) where K
+const GROUP_OF_LINES = Val((LINE_LENGTH, 8, 1))
+
+function limit_and_note_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, lines; workgroup = GROUP_OF_LINES) where K
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     warps = supports_warp_compaction(child_architecture(arch))
     notes = map(l -> l.notes, lines)
-    # The shape of the group gives each warp the cells of one line. Without that the notes would be wrong
+    # The shape of the group gives each warp the cells of one line
     launch!(arch, grid, KernelParameters((Nx, Ny, Nz + 2), (0, 0, -1)), _limit_and_note!, limiters, grid, schemes, fields, notes, Val(warps);
-            workgroup = Val((LINE_LENGTH, 8, 1)))
+            workgroup)
     launch!(arch, grid, KernelParameters((Nx + 2 + Ny, 2, Nz), (0, 0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields)
     ntuple(Val(K)) do n
         warps || launch!(arch, grid, KernelParameters(size(notes[n]), (0, 0, 0)), _note_lines_without_warps!, notes[n], fields[n])
