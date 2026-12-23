@@ -345,6 +345,15 @@ for arch in archs, FT in (Float32,)
         @test !any(unpacked(lines.occupied))
     end
 
+    # A halo can end three levels above the column, and a block of levels must not be read beyond it. (The larger halo of these
+    # tests would hide that, because nobody uses what is read there)
+    @testset "No level above the last one is loaded [$FT]" begin
+        levels = reshape(FT.(1:30), 1, 1, :)      # each holds its own number
+        for last in 9:22, k in 1:last
+            @test Advection.load_levels(levels, 1, 1, Int32(k), Int32(last), Val(8)) == ntuple(n -> FT(min(k + n - 1, last)), 8)
+        end
+    end
+
     # Dry and wet blocks of 8 levels in any order, in columns that end inside of a block, at its end or at the end of a word of
     # bits. All bits above the last level have to be zero, or the counts are wrong
     @testset "A column of $height levels [$(typeof(arch)), $FT]" for height in (4, 7, 8, 9, 16, 31, 32, 33, 40, 63, 64, 65, 100)
