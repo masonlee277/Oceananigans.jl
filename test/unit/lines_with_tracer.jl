@@ -2,8 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Oceananigans.Advection: materialize_advection, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!, update_bounds_preserving_limiter!,
                               BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, visit_lines,
-                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_note_lines!, find_reached_lines!
-using Oceananigans.Utils: KernelParameters, configure_kernel
+                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_mark_lines!, limit_halo_cells!, find_reached_lines!
+using Oceananigans.Utils: configure_kernel
 using KernelAbstractions: KernelAbstractions
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
@@ -26,7 +26,7 @@ function scheme_with_lines(grid)
     return WENO{N, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
 end
 
-# The kernel that computes the limiter takes notes about the lines
+# The kernel that computes the limiter finds the lines
 function limit!(scheme, grid, c)
     compute_bounds_preserving_limiters!((scheme,), grid, (c,))
     fill_bottom_and_top_halo!((scheme.bounds.limiter,))
@@ -211,23 +211,23 @@ for arch in archs, FT in (Float32,)
     end
 
     @testset "Each warp has one line [$(typeof(arch)), $FT]" begin
-        levels = KernelParameters((Nx, Ny, Nz + 2), (0, 0, -1))
-        loop, _ = configure_kernel(arch, grid, levels, Advection._limit_and_note!; workgroup = Advection.GROUP_OF_LINES)
-        @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == (LINE_LENGTH, 8, 1)
+        loop, _ = configure_kernel(arch, grid, Val(:xy), Advection._limit_and_mark!; workgroup = Advection.GROUP_OF_LINES)
+        @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == (LINE_LENGTH, 8)
 
-        # Two tracers in a batch, with old notes and words before each launch. If a warp doesn't have one line, it says that
+        # Two tracers in a batch, with old bits before each launch. If a warp doesn't have one line, it says that
         # something is everywhere. (In groups of 48 x 5 some warps have one, and some don't.) Without warps the shape doesn't matter
         values = (1.0f-3, -1.0f-6, -0.0f0, 1.0f-45, 1.0f2)
         scattered = Tuple((rand(1:Nx), rand(1:Ny), rand(1:Nz)) => rand(values) for _ in 1:200)
         cs = (tracer(grid, scattered), tracer(grid, somewhere["the seams"]))
-        for shape in ((LINE_LENGTH, 8, 1), (64, 4, 1), (16, 8, 1), (48, 5, 1))
+        for shape in ((LINE_LENGTH, 8), (64, 4), (16, 8), (48, 5))
             schemes, plains = map(_ -> scheme_with_lines(grid), cs), map(_ -> plain_scheme(grid), cs)
             all_lines, θs = map(s -> s.bounds.lines, schemes), map(s -> s.bounds.limiter, schemes)
-            for lines in all_lines, name in (:notes, :occupied, :reached, :first_cells, :last_cells, :beyond)
+            for lines in all_lines, name in (:occupied, :reached, :first_cells, :last_cells, :beyond)
                 bits = getfield(lines, name)
                 copyto!(bits, rand(eltype(bits), size(bits)))
             end
-            limit_and_note_lines!(θs, grid, schemes, cs, all_lines; workgroup = Val(shape))
+            limit_and_mark_lines!(θs, grid, schemes, cs, all_lines; workgroup = Val(shape))
+            limit_halo_cells!(θs, grid, schemes, cs)
             find_reached_lines!(all_lines, grid)
             compute_bounds_preserving_limiters!(plains, grid, cs)
             for (c, lines, θ, plain) in zip(cs, all_lines, θs, plains)

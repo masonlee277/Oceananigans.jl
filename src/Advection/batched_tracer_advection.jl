@@ -558,7 +558,7 @@ end
     limiters = map(scheme -> scheme.bounds.limiter, schemes)
     lines = map(tracer_lines, schemes)
     if all(!isnothing, lines)
-        limit_and_note_lines!(limiters, grid, schemes, fields, lines)
+        limit_and_mark_lines!(limiters, grid, schemes, fields, lines)
     else
         parameters = horizontally_extended_interior_kernel_parameters(grid)
         launch!(architecture(grid), grid, parameters, _compute_batched_bounds_preserving_limiter!, limiters, grid, schemes, fields)
@@ -588,10 +588,11 @@ function compute_bounds_preserving_limiters!(schemes::NTuple{K, BoundsPreserving
                                              batch_size::Val{B} = Val(2)) where {K, B}
     B > 0 || throw(ArgumentError("batch_size must be positive"))
     K == 0 && return ()
-    # Only the launch for tracers that leave out lines takes notes about them, so they get batches of their own
+    # Only the launches for tracers that leave out lines find these lines, so the others get batches of their own
     with, without = split_by_lines(schemes, schemes, fields)
     launch_limiter_chunks!(without[1], grid, without[2], batch_size)
     launch_limiter_chunks!(with[1], grid, with[2], batch_size)
+    limit_halo_cells!(map(scheme -> scheme.bounds.limiter, with[1]), grid, with...)
     find_reached_lines!(map(tracer_lines, with[1]), grid)
     return map(scheme -> scheme.bounds.limiter, schemes)
 end
