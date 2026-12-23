@@ -405,7 +405,7 @@ end
 @noinline function autotune_or_replay_launch!(@nospecialize(arch), @nospecialize(grid),
                                               @nospecialize(kernel!), @nospecialize(loop!),
                                               @nospecialize(worksize), @nospecialize(kernel_args::Tuple))
-    loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(worksize))
+    loop!(Architectures.convert_to_device(arch, kernel_args)...; ndrange = launch_ndrange(loop!, worksize))
     return nothing
 end
 

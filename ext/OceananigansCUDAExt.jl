@@ -48,6 +48,8 @@ const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 function __init__()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
+    !precompiling && (UT.switched_off("F99") || UT.switched_off("F116") || GD.gpu_layout_mode() !== :aligned_pitched) &&
+        @eval @inline UT.line_start(::CUDABackend) = nothing
     if CUDA.functional()
         @debug "CUDA-enabled GPU(s) detected:"
         for (gpu, dev) in enumerate(CUDA.devices())
@@ -236,6 +238,10 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 
 @inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(row_workgroup((32,), grid_size...))
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:yz}) = StaticSize(UT.heuristic_workgroup(grid_size...))
+
+# Aligned arrays begin a cache line with the first cell of the interior in each row (see `aligned_pitch_params`), and so do groups of threads
+# in launches over halos. Listing `F99` or `F116` in `AEOLUS_INFRA_DISABLE` when Julia starts turns it off, and so do arrays of other layouts.
+@inline UT.line_start(::CUDABackend) = 1
 
 # Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
@@ -697,7 +703,7 @@ end
     tuned_loop = Kernel{typeof(device_backend), StaticSize{W},
                         KernelAbstractions.ndrange(loop), typeof(raw_function)}(device_backend, raw_function)
     sizes_loop = KernelAbstractions.sizes_only(tuned_loop)
-    skip, ndrange_value, workgroupsize_value, iterspace = KernelAbstractions.launch_setup(sizes_loop, UT.launch_ndrange(worksize), nothing)
+    skip, ndrange_value, workgroupsize_value, iterspace = KernelAbstractions.launch_setup(sizes_loop, UT.launch_ndrange(tuned_loop, worksize), nothing)
     skip && return nothing
 
     launch_mode = KernelAbstractions.select_launch(sizes_loop, workgroupsize_value, iterspace)
@@ -764,7 +770,7 @@ end
     tuned_loop = Kernel{typeof(device_backend), StaticSize{W},
                         KernelAbstractions.ndrange(loop), typeof(raw_function)}(device_backend, raw_function)
     sizes_loop = KernelAbstractions.sizes_only(tuned_loop)
-    skip, ndrange_value, workgroupsize_value, iterspace = KernelAbstractions.launch_setup(sizes_loop, UT.launch_ndrange(worksize), nothing)
+    skip, ndrange_value, workgroupsize_value, iterspace = KernelAbstractions.launch_setup(sizes_loop, UT.launch_ndrange(tuned_loop, worksize), nothing)
     skip && return nothing
 
     launch_mode = KernelAbstractions.select_launch(sizes_loop, workgroupsize_value, iterspace)
@@ -1056,7 +1062,7 @@ end
     end
     if skip_autotune
         GC.@preserve kernel_arguments begin
-            loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(worksize))
+            loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(loop, worksize))
         end
         return nothing
     end
@@ -1076,7 +1082,7 @@ end
     end
 
     GC.@preserve kernel_arguments begin
-        loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(worksize))
+        loop(AC.convert_to_device(arch, kernel_arguments)...; ndrange = UT.launch_ndrange(loop, worksize))
     end
     return nothing
 end
