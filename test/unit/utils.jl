@@ -11,7 +11,7 @@ using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_inte
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, atomic_increment!, count_active_warps, list_active_warps!, list_workgroup_size
+                          supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -267,10 +267,7 @@ end
     lane == 1 && (@inbounds masks[row] = mask)
     @synchronize()
     if lane == 1 && row == 1
-        rows_in_bounds = 1:min(rows, length(works) - j + 1)
-        active = count_active_warps(masks, rows_in_bounds)
-        last_slot = active > 0 ? atomic_increment!(count, active) : zero(Int32)
-        list_active_warps!(row_and_mask, list, last_slot, masks, rows_in_bounds, j)
+        list_active_warps!(row_and_mask, list, count, masks, 1:min(rows, length(works) - j + 1), j)
     end
 end
 
@@ -1929,13 +1926,11 @@ end
 
         # The warps of a group get their entries with one addition. The fourth lies outside of the grid.
         masks, counter, list = UInt32[0x1, 0x0, 0x3, 0x7], Int32[2], zeros(UInt32, 6)
-        @test count_active_warps(masks, 1:4) == 3
-        last_slot = atomic_increment!(counter, count_active_warps(masks, 1:3))
-        @test last_slot === counter[1] === Int32(4)
-        list_active_warps!((warp, mask) -> UInt32(16warp) | mask, list, last_slot, masks, 1:3)
+        list_active_warps!((warp, mask, factor) -> UInt32(factor * warp) | mask, list, counter, masks, 1:3, 16)
+        @test counter[1] == 4
         @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
-        list_active_warps!((warp, mask) -> error("No warp has work"), list, Int32(4), zeros(UInt32, 4), 1:4)
-        @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
+        list_active_warps!((warp, mask) -> error("No warp has work"), list, counter, zeros(UInt32, 4), 1:4)
+        @test counter[1] == 4
         @test list_workgroup_size(device(CPU())) == 256
         # As many as an SM has registers for, at most 512
         for (maxregs, threads) in (64 => 512, 128 => 512, 160 => 256, 255 => 256)
