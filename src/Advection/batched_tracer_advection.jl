@@ -599,8 +599,9 @@ function compute_bounds_preserving_limiters!(schemes::NTuple{K, BoundsPreserving
                                              batch_size::Val{B} = Val(2)) where {K, B}
     B > 0 || throw(ArgumentError("batch_size must be positive"))
     K == 0 && return ()
-    find_lines_of_schemes!(schemes, grid, fields)
-    return launch_limiter_chunks!(schemes, grid, fields, batch_size)
+    limiters = launch_limiter_chunks!(schemes, grid, fields, batch_size)
+    find_reached_lines!(lines_of_schemes(schemes), grid)
+    return limiters
 end
 
 @inline unwrap_limiter_scheme(scheme) = scheme

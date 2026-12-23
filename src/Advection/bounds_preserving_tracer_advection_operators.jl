@@ -89,10 +89,15 @@ end
 # With `loads_first` the values along all directions are loaded before the first one is looked at. That takes one wait for
 # memory and not three, but also loads values for nothing where a stencil doesn't fit into the domain
 @inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{false}) = (nothing, nothing, nothing)
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ψz::Tuple) =        # the vertical values are there already
+    (centered_stencil_values(i, j, k, grid, scheme, Val(1), c, cᵢ), centered_stencil_values(i, j, k, grid, scheme, Val(2), c, cᵢ), ψz)
 @inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{true}) =
     (centered_stencil_values(i, j, k, grid, scheme, Val(1), c, cᵢ),
      centered_stencil_values(i, j, k, grid, scheme, Val(2), c, cᵢ),
      centered_stencil_values(i, j, k, grid, scheme, Val(3), c, cᵢ))
+
+@inline center_value(i, j, k, c, loads_first) = @inbounds c[i, j, k]
+@inline center_value(i, j, k, c, ψz::NTuple{5, Any}) = @inbounds ψz[3]
 
 @inline loaded_stencil(ψₛ::Tuple, i, j, k, grid, scheme, dir, c, cᵢ) = ψₛ
 @inline loaded_stencil(::Nothing, i, j, k, grid, scheme, dir, c, cᵢ) = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
@@ -125,7 +130,7 @@ end
     ω̂₁ = scheme.bounds.maximum_courant_number
     α = one(FT) / (one(FT) - 2ω̂₁)
 
-    cᵢ = @inbounds c[i, j, k]
+    cᵢ = center_value(i, j, k, c, loads_first)
 
     ψx, ψy, ψz = centered_stencils(i, j, k, grid, scheme, c, cᵢ, loads_first)
     m, M = cᵢ, cᵢ
@@ -157,10 +162,13 @@ only its bottom and top halos are filled afterwards and no halo is communicated.
 """
 function update_bounds_preserving_limiter!(scheme::BoundsPreservingWENO, grid, c)
     isnothing(c) && return nothing # the `momentum` entry has no tracer to limit
-    find_lines_of_schemes!((scheme,), grid, (c,)) # the fluxes trust them as they trust the limiter
     θ = scheme.bounds.limiter
-    parameters = horizontally_extended_interior_kernel_parameters(grid)
-    launch!(architecture(grid), grid, parameters, _compute_bounds_preserving_limiter!, θ, grid, scheme, c)
+    if isnothing(tracer_lines(scheme))
+        parameters = horizontally_extended_interior_kernel_parameters(grid)
+        launch!(architecture(grid), grid, parameters, _compute_bounds_preserving_limiter!, θ, grid, scheme, c)
+    else # the fluxes rely on the lines as they rely on the limiter
+        compute_bounds_preserving_limiters!((scheme,), grid, (c,))
+    end
     fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
     return nothing
 end
