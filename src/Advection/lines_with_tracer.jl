@@ -97,10 +97,6 @@ end
 const NO_BITS = (zero(LevelBits), zero(LevelBits), zero(LevelBits))
 @inline set_bits(words, answers, n) = map(@inline((word, yes) -> word | LevelBits(yes) << n), words, answers)
 
-# The bits of several levels, the first one in bit `n`
-@inline bits_of_levels(words, ::Tuple{}, n) = words
-@inline bits_of_levels(words, answers::Tuple, n) = bits_of_levels(set_bits(words, first(answers), n), Base.tail(answers), n + 1)
-
 @inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
 
 @inline function store_words!(lines, (occupied, first_cell, last_cell), word, line, row)
@@ -324,46 +320,79 @@ end
 ##### The limiter, which finds the empty lines
 #####
 ##### A warp goes up its line of columns. It loads the values of `LOADED_AHEAD` levels at once, waits for them once, and learns
-##### from each which of these lines are empty. There the limiter is zero, and no neighbor is loaded.
+##### from one vote whether all of these lines are empty. There the limiter is zero, and no neighbor is loaded. Only if they
+##### aren't, it asks each of them. The bits of a line's first and last cell are known to the threads that have these cells.
 #####
 
-# (functions and no closures in the kernel, because it assigns `values` again)
-@inline first_values(values, ::Val{N}) where N = ntuple(n -> @inbounds(values[n]), Val(N))
-@inline load_levels(c, i, j, k, last, ::Val{N}) where N = ntuple(n -> @inbounds(c[i, j, min(k + n - 1, last)]), Val(N))
-@inline ask_lines(values, warps, ::Val{N}) where N = ntuple(n -> ask_line(@inbounds(values[n + 2]), warps), Val(N))
+@inline bit(yes, n) = ifelse(yes, one(LevelBits) << n, zero(LevelBits))
+
+# What the levels of a block hold in the cell of this thread, and in any cell of its line. (`values` begin two levels lower)
+@inline bits_of_cell(values, ::Val{N}) where N = reduce(|, ntuple(@inline(n -> bit(holds_something(@inbounds(values[n + 2])), n - 1)), Val(N)))
+@inline bits_of_line(own, ::Val{N}) where N = Utils.warp_ballot(own != 0) == 0 ? zero(LevelBits) :
+    reduce(|, ntuple(@inline(n -> bit(Utils.warp_ballot(own & bit(true, n - 1) != 0) != 0, n - 1)), Val(N)))
+
+# Only the last blocks of a column can reach beyond the `last` level that there is
+@inline load_levels(c, i, j, k, last, ::Val{N}) where N = k + oftype(k, N - 1) <= last ?
+    ntuple(@inline(n -> @inbounds(c[i, j, k + oftype(k, n - 1)])), Val(N)) :
+    ntuple(@inline(n -> @inbounds(c[i, j, min(k + oftype(k, n - 1), last)])), Val(N))
+
+@inline values_from(values, first, ::Val{N}) where N = ntuple(@inline(n -> @inbounds(values[first + n - 1])), Val(N))
+@inline store_zeros!(θ, i, j, k, grid, ::Val{N}) where N = (ntuple(@inline(n -> (@inbounds θ[i, j, k + oftype(k, n - 1)] = zero(grid); nothing)), Val(N)); nothing)
 
 @kernel function _limit_and_mark!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
     i, j = @index(Global, NTuple)
-    Nz = size(grid, 3)
-    line = line_index(i)
-    # In groups of another shape no thread might store bits for some lines. Then each one says that something is everywhere
+    # (levels and blocks are counted in 32 bits, which takes half of the instructions)
+    Nz, W, N = Int32(size(grid, 3)), Int32(LEVELS_PER_WORD), Int32(ahead)
+    line, cell = line_index(i), (i - 1) % LINE_LENGTH
+
+    # In groups of another shape no thread might store bits for some lines. Then each one says that something is everywhere.
+    # Without warps `_mark_lines_without_warps!` stores them
     one_line = has_one_line(i, warps)
-    stores = warps === Val(true) && ((i - 1) % LINE_LENGTH == 0 || !one_line)
     everywhere = ifelse(one_line, zero(LevelBits), ~zero(LevelBits))
+    has_first_cell = warps === Val(true) && ((cell == 0) | !one_line)
+    has_last_cell = warps === Val(true) && ((cell == LINE_LENGTH - 1) | !one_line)
 
     ψ = @inbounds (c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2])       # two levels below the next block, and its first two
     below = first(ask_line(ψ[2], warps))
 
-    for word in 1:cld(Nz, LEVELS_PER_WORD)
-        k₁, k₂ = first_and_last_level(word, Nz)
-        words = NO_BITS
-        for block in 0:(k₂ - k₁) ÷ ahead
-            k₀ = k₁ + ahead * block
-            values = (ψ..., load_levels(c, i, j, k₀ + 2, Nz + 3, Val(ahead))...)      # of the levels k₀ - 2 to k₀ + ahead + 1
-            words = bits_of_levels(words, ask_lines(values, warps, Val(ahead)), k₀ - k₁)
-            occupied = first(words) >> (k₀ - k₁)
-            for k in k₀:min(k₀ + ahead - 1, k₂)
-                @inbounds θ[i, j, k] = occupied & 1 != 0 ? bounds_preserving_limiter(i, j, k, grid, scheme, c, first_values(values, Val(5))) : zero(grid)
-                occupied >>= 1
-                values = (Base.tail(values)..., zero(grid))
+    for word in Int32(1):cld(Nz, W)
+        k₁, k₂ = W * (word - Int32(1)) + Int32(1), min(W * word, Nz)
+        occupied = own = zero(LevelBits)
+
+        for block in Int32(0):(k₂ - k₁) ÷ N
+            k₀ = k₁ + N * block
+            values = (ψ..., load_levels(c, i, j, k₀ + Int32(2), Nz + Int32(3), Val(ahead))...)      # of the levels k₀ - 2 to k₀ + ahead + 1
+            own_here = bits_of_cell(values, Val(ahead))
+            here = bits_of_line(own_here, Val(ahead))
+            shift = (N * block) & Int32(LEVELS_PER_WORD - 1)      # (which it is anyway, but the compiler doesn't know)
+            occupied |= here << shift
+            own |= own_here << shift
+
+            if here == 0 && k₀ + N - Int32(1) <= Nz
+                store_zeros!(θ, i, j, k₀, grid, Val(ahead))
+                ψ = values_from(values, ahead + 1, Val(4))
+            else
+                for k in k₀:min(k₀ + N - Int32(1), k₂)
+                    @inbounds θ[i, j, k] = here & 1 != 0 ? bounds_preserving_limiter(i, j, Int(k), grid, scheme, c, values_from(values, 1, Val(5))) : zero(grid)
+                    here >>= 1
+                    values = (Base.tail(values)..., zero(grid))
+                end
+                ψ = values_from(values, 1, Val(4))
             end
-            ψ = first_values(values, Val(4))
         end
-        inside = ~zero(LevelBits) >> (LEVELS_PER_WORD - 1 - (k₂ - k₁))      # the last block can end above the last level
-        stores && store_words!(lines, map(bits -> (bits | everywhere) & inside, words), word, line, j)
+
+        inside = ~zero(LevelBits) >> ((W - Int32(1) - (k₂ - k₁)) & Int32(LEVELS_PER_WORD - 1))      # the last block can end above the last level
+        if has_first_cell
+            @inbounds lines.occupied[word, line, j] = (occupied | everywhere) & inside
+            @inbounds lines.first_cells[word, line, j] = (own | everywhere) & inside
+        end
+        if has_last_cell
+            @inbounds lines.last_cells[word, line, j] = (own | everywhere) & inside
+        end
     end
+
     above = first(ask_line(ψ[3], warps))
-    stores && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
+    has_first_cell && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
 end
 
 # The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column

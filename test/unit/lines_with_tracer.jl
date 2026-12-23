@@ -83,14 +83,15 @@ somewhere = Dict("nowhere" => (), "one cell" => ((50, 4, 30) => 1,), "a negative
 function lines_by_definition(grid, c)
     a = Array(parent(c))
     Hx, Hy, Hz = halo_size(grid)
-    held(i, j, k) = 1 <= k <= size(grid, 3) && holds_something(a[i + Hx, j + Hy, k + Hz])
+    Nz = size(grid, 3)
+    held(i, j, k) = 1 <= k <= Nz && holds_something(a[i + Hx, j + Hy, k + Hz])
     occupied = [any(held(i, j, k) for i in L*(line-1)+1:L*line) for k in 1:Nz, line in 1:Nx÷L, j in 1:Ny]
     beside(i, j, k) = any(held(i + s, j, k) | held(i, j + s, k) | held(i, j, k + s) for s in (-1, 1))
     reached = [any(held(i, j, k) || beside(i, j, k) for i in L*(line-1)+1:L*line) for k in 1:Nz, line in 1:Nx÷L, j in 1:Ny]
     return occupied, reached
 end
 
-unpacked(bits) = (b = Array(bits); [(b[(k - 1) ÷ 32 + 1, line, j] >> ((k - 1) % 32)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
+unpacked(bits, Nz = Nz) = (b = Array(bits); [(b[(k - 1) ÷ 32 + 1, line, j] >> ((k - 1) % 32)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
 
 for arch in archs, FT in (Float32,)
     grid = test_grid(arch, FT)
@@ -342,6 +343,33 @@ for arch in archs, FT in (Float32,)
         reached = unpacked(lines.reached)
         @test all(reached[:, [1, 3], :]) && all(reached[:, :, [1, Ny]]) && !any(reached[:, 2, 2:Ny-1])
         @test !any(unpacked(lines.occupied))
+    end
+
+    # Dry and wet blocks of 8 levels in any order, in columns that end inside of a block, at its end or at the end of a word of
+    # bits. All bits above the last level have to be zero, or the counts are wrong
+    @testset "A column of $height levels [$(typeof(arch)), $FT]" for height in (4, 7, 8, 9, 16, 31, 32, 33, 40, 63, 64, 65, 100)
+        column_grid = test_grid(arch, FT; Nz = height)
+        for wet_blocks in (0.0, 0.2, 0.6, 1.0), wet_levels in (0.2, 1.0)
+            values = [(i, j, k) => rand((1, -2, 1.0f-30, -0.0f0)) for line in 0:Nx÷L-1, j in 1:Ny for block in 0:(height - 1)÷8 if rand() < wet_blocks
+                      for k in 8block+1:min(8block + 8, height) if rand() < wet_levels for i in L * line .+ (rand(1:L), rand((1, L)))]
+            c, s, p = tracer(column_grid, values), scheme_with_lines(column_grid), plain_scheme(column_grid)
+            lines = s.bounds.lines
+            for name in (:occupied, :reached, :first_cells, :last_cells, :beyond)
+                bits = getfield(lines, name)
+                copyto!(bits, rand(eltype(bits), size(bits)))
+            end
+            foreach(scheme -> fill!(parent(scheme.bounds.limiter), NaN), (s, p))
+            foreach(scheme -> compute_bounds_preserving_limiters!((scheme,), column_grid, (c,)), (s, p))
+            with_rim(θ) = Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:height+6))
+            @test same(with_rim(s.bounds.limiter), with_rim(p.bounds.limiter))
+
+            occupied, reached = lines_by_definition(column_grid, c)
+            @test unpacked(lines.occupied, height) == occupied && unpacked(lines.reached, height) == reached
+            a = holds_something.(Array(interior(c)))
+            @test unpacked(lines.first_cells, height) == [a[L*(line-1)+1, j, k] for k in 1:height, line in 1:Nx÷L, j in 1:Ny]
+            @test unpacked(lines.last_cells, height) == [a[L*line, j, k] for k in 1:height, line in 1:Nx÷L, j in 1:Ny]
+            @test sum(count_ones, Array(lines.occupied)) == count(occupied)
+        end
     end
 
     # The rim is copied where both directions are periodic, and computed elsewhere
