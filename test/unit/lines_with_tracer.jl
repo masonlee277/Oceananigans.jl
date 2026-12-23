@@ -29,7 +29,7 @@ end
 function scheme_with_lines(grid)
     FT, scheme = eltype(grid), plain_scheme(grid)
     b = scheme.bounds
-    bounds = BoundsPreservation(b.minimum_value, b.maximum_value, b.maximum_courant_number, b.limiter, TracerLines(grid))
+    bounds = BoundsPreservation(b.minimum_value, b.maximum_value, b.maximum_courant_number; b.limiter, lines=TracerLines(grid))
     N, WCT = 3, typeof(scheme).parameters[3]
     return WENO{N, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
 end

@@ -440,9 +440,9 @@ end
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
 
 # With fewer registers more warps fit, but a thread waits more often on each level, because `ptxas` spreads its loads. On an H100
-# with 96 registers, 3 scalars have 6 waits per level and 20 warps, and 4 scalars 10 waits. 4 scalars with 112 have 6 waits and 16 warps.
+# with 96 registers, 3 scalars have 8 waits per level and 20 warps, and 4 scalars 13 waits. 4 scalars with 128 have 8 waits and 16 warps.
 # Listing `F112` in the environment variable `AEOLUS_INFRA_DISABLE` gives all of them 96.
-zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112 : 96
+zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 128 : 96
 
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
