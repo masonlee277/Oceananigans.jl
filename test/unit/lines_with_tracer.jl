@@ -187,11 +187,14 @@ for arch in archs, FT in (Float32,)
     function tendencies_of_a_model(schemes, rounds; offsets = wˢ, after_limiters = () -> nothing)
         Advection.ZSTREAM_ON_EVERY_GRID[] = true
         Gs = map(_ -> CenterField(grid), schemes)
+        states() = [s.bounds.lines.owner.state for s in schemes if !isnothing(s.bounds.lines)]
         try
             for cs in rounds
                 fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, cs))
+                @test all(==(Advection.CURRENT), states())
                 after_limiters()
                 batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = offsets)
+                @test all(==(Advection.OLD), states())              # so the launch that visits lines was made
             end
         finally
             Advection.ZSTREAM_ON_EVERY_GRID[] = false
@@ -216,18 +219,18 @@ for arch in archs, FT in (Float32,)
         lines = s.bounds.lines
         first_round, second_round = first(rounds)[1:1], last(rounds)[1:1]
         @test all(map(same, tendencies_of_a_model((s,), (first_round, second_round)), expected))
-        @test lines.state[] === Advection.OLD                       # the fluxes have used them
         compute_bounds_preserving_limiters!((s,), grid, first_round)
-        @test lines.state[] === Advection.CURRENT
+        @test Advection.are_current(lines, first(first_round))
+        @test !Advection.are_current(lines, first(second_round))    # they are of another field
         @allowscalar Advection.launch_limiter_batch!((s, plain_scheme(grid)), grid, (first(second_round), first(second_round)))
-        @test lines.state[] === Advection.OLD                       # and this batch marks nothing
+        @test lines.owner.state === Advection.OLD                   # this batch marks nothing
 
         # The fault: somebody computes the limiter without marking. The bits are those of the first round then
         tendencies_of_a_model((s,), (first_round,))
         old_bits = map(copy, (lines.reached, lines.counts))
         bits_of_the_first_round() = foreach(copyto!, (lines.reached, lines.counts), old_bits)
-        forget() = (bits_of_the_first_round(); lines.state[] = Advection.OLD)
-        believe() = (bits_of_the_first_round(); lines.state[] = Advection.CURRENT)
+        forget() = (bits_of_the_first_round(); Advection.forget_lines!(lines))
+        believe() = (bits_of_the_first_round(); lines.owner.state = Advection.CURRENT)
         @test all(map(same, tendencies_of_a_model((s,), (second_round,); after_limiters = forget), expected))
         @test !all(map(same, tendencies_of_a_model((s,), (second_round,); after_limiters = believe), expected))
     end

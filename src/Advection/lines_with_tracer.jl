@@ -42,24 +42,31 @@ struct TracerLines{B, H, C, S}
     beyond :: H        # (line, row): bit 1, does the halo below the first level hold something? Bit 2, the one above the last?
     reached :: B
     counts :: C
-    state :: S         # on the host: OLD, MARKED or CURRENT, see below
+    owner :: S         # on the host: what the bits are of, see below
 end
 
-# Lines are only left out if the launches before this one have found them for the same limiter. The launch that marks the
-# occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used them they are
-# OLD. A limiter that is computed without marking makes them OLD, too. With OLD ones the fluxes go in batches and read no
-# bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides about its launches when it is recorded.
+# Lines are only left out if the launches before this one have found them for the same limiter of the same field. The launch
+# that marks the occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
+# them they are OLD. A limiter that is computed without marking makes them OLD, too. With OLD ones the fluxes go in batches
+# and read no bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides
+# about its launches when it is recorded. (The values must not change between limiter and fluxes, with or without lines.)
 @enum LinesState OLD MARKED CURRENT
+
+mutable struct LinesOwner
+    state :: LinesState
+    field :: Any
+end
+
 @inline forget_lines!(::Nothing) = nothing
-@inline forget_lines!(lines) = (lines.state[] = OLD; nothing)
-@inline are_current(::Nothing) = false
-@inline are_current(lines) = lines.state[] === CURRENT
+@inline forget_lines!(lines) = (lines.owner.state = OLD; lines.owner.field = nothing)
+@inline are_current(::Nothing, field) = false
+@inline are_current(lines, field) = lines.owner.state === CURRENT && lines.owner.field === field
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
     zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
     bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
-    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), Ref(OLD))
+    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), LinesOwner(OLD, nothing))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
@@ -175,12 +182,12 @@ Find out which lines the advection of each tracer can reach, from the ones that 
 """
 function find_reached_lines!(lines::Tuple, grid)
     isempty(lines) && return nothing
-    all(l -> l.state[] === MARKED, lines) || return foreach(forget_lines!, lines)
+    all(l -> l.owner.state === MARKED, lines) || return foreach(forget_lines!, lines)
     arch = architecture(grid)
     launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
     stride = counted_rows(grid)
     launch!(arch, grid, KernelParameters((cld(size(grid, 2), stride),), (0,)), _count_lines!, lines, stride)
-    foreach(l -> l.state[] = CURRENT, lines)
+    foreach(l -> l.owner.state = CURRENT, lines)
     return nothing
 end
 
@@ -436,7 +443,7 @@ function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, g
                 workgroup = Val((LINE_LENGTH, 8)))
         warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
                          _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
-        lines[n].state[] = MARKED
+        lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
     end
     launch!(arch, grid, KernelParameters((size(grid, 1) + 2, 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:rows))
     launch!(arch, grid, KernelParameters((size(grid, 2), 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:columns))

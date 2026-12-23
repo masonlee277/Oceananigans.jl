@@ -456,7 +456,7 @@ zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112
     maxregs = zstream_registers(Val(K))
     x_faces = zstream ? shared_x_faces(arch, grid, workgroup, schemes, fields) : nothing
 
-    if zstream && all(are_current, lines)
+    if zstream && all(map(are_current, lines, fields))
         offsets = offset isa Tuple || shared ? offset : ntuple(_ -> offset, Val(K))
         launch_visits_or_batch!(arch, grid, Gs, schemes, U, fields, density, offsets, lines, sign, accumulate; x_faces, maxregs)
     elseif shared
