@@ -1937,6 +1937,18 @@ function AD.launch_streaming_momentum_weno_flux_divergence!(arch::CUDAGPU, grid,
 end
 
 UT.supports_warp_compaction(::CUDAGPU) = true
+
+const REGISTERS_PER_SM = 65536      # for one lane each, on every GPU from the Volta generation to Blackwell
+
+# As many threads as fit on an SM with the register limit of the kernel, up to 512 (measured on an H100 with a kernel whose code is
+# twice as long as the instruction cache: 256 threads 1.04 times as fast as 128, 512 threads 1.05 times). 256 always fit.
+# Listing `F49` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+function UT.list_workgroup_size(dev::CUDABackend)
+    UT.switched_off("F49") && return 128
+    maxregs = @static HAS_CUDA_MAXREGS ? dev.maxregs : nothing
+    return isnothing(maxregs) ? 256 : prevpow(2, clamp(REGISTERS_PER_SM ÷ maxregs, 256, 512))
+end
+
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
 end # module OceananigansCUDAExt
