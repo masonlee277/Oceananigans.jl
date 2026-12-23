@@ -4,7 +4,8 @@ using Adapt: Adapt
 using CanonicalDeviceArrays: canonical_arrays_enabled, fills_whole_sectors, rows_begin_at_lines
 using CUDA: CUDA
 using GPUArraysCore: AbstractGPUArray
-using KernelAbstractions: KernelAbstractions, @index, @kernel
+using KernelAbstractions: KernelAbstractions, @atomic, @index, @kernel
+using KernelAbstractions.NDIteration: NDIteration, StaticSize
 using OffsetArrays: OffsetArrays
 using Test: @inferred, @test, @test_throws, @testset, detect_ambiguities
 
@@ -803,4 +804,94 @@ end
         @test base isa Core.LLVMPtr
         @test all(offset -> Utils.table_load(base, offset) === entries[3 + offset], 0:17)
     end
+end
+
+# The workgroup of a launch over `workdims` of a grid with this size, or `nothing` for launches that aren't over a `Symbol`
+cuda_workgroup(size) = NDIteration.get(Utils.workgroup_layout(CUDA.CUDABackend(), size))
+cuda_workgroup(size, workdims) = NDIteration.get(Utils.workgroup_layout(CUDA.CUDABackend(), size, workdims))
+
+static_work_layout(grid, workdims) = Utils.work_layout(CUDA.CUDABackend(), grid, workdims, ())
+
+@testset "Workgroups of CUDA launches are made of rows of 32" begin
+    # launches over :xyz, and over :xy
+    for (Nx, xyz, xy) in ((16, (16, 16), (16, 16)), (17, (32, 8), (32, 8)), (32, (32, 8), (32, 8)), (48, (16, 16), (16, 16)),
+                          (64, (32, 8), (64, 4)), (100, (16, 16), (16, 16)), (128, (32, 8), (128, 2)), (130, (16, 16), (16, 16)),
+                          (256, (32, 8), (256, 1)), (257, (16, 16), (16, 16)), (384, (32, 8), (128, 2)),
+                          (768, (32, 8), (256, 1)), (769, (32, 8), (32, 8)), (778, (32, 8), (32, 8)))
+        @test cuda_workgroup((Nx, 40, 10)) == cuda_workgroup((Nx, 40, 10), Val(:xyz)) == cuda_workgroup((Nx, 40, 10), Val(:xz)) == xyz
+        @test cuda_workgroup((Nx, 40, 10), Val(:xy)) == xy
+        @test cuda_workgroup((Nx, 40)) == xyz # `KernelParameters` with two dimensions
+
+        # Nothing is known about rows in `x` if a launch doesn't go along `x`
+        @test cuda_workgroup((Nx, 40, 10), Val(:yz)) == (16, 16)
+    end
+
+    # Flat dimensions, and launches with one dimension
+    for workdims in (Val(:xyz), Val(:xy))
+        @test cuda_workgroup((1, 64, 8), workdims) == (1, 64)
+        @test cuda_workgroup((64, 1, 8), workdims) == (64, 1)
+        @test cuda_workgroup((1, 1, 8), workdims) == (1, 1)
+    end
+    @test cuda_workgroup((100,)) == (100,)
+    @test cuda_workgroup((1000,)) == (256,)
+
+    # Other devices keep their own rule
+    @test Utils.workgroup_layout(KernelAbstractions.CPU(), (64, 64, 8), Val(:xy)) isa NDIteration.DynamicSize
+
+    # A launch whose workgroup isn't inferred is dispatched at runtime
+    grid = RectilinearGrid(CPU(), Float32; size = (128, 64, 8), extent = (1, 1, 1))
+    for workdims in (Val(:xyz), Val(:xy), Val(:xz), Val(:yz))
+        workgroup, _ = @inferred static_work_layout(grid, workdims)
+        @test workgroup isa StaticSize
+    end
+end
+
+@kernel function _visit_cells!(cells, visits, Hx, Hy)
+    i, j, k = @index(Global, NTuple)
+    @inbounds cells[i, j, k] = i + 1000j + 100000k
+    @inbounds @atomic visits[i + Hx, j + Hy, k] += 1
+end
+
+@kernel function _visit_columns!(cells, visits, Nz, Hx, Hy)
+    i, j = @index(Global, NTuple)
+    for k in 1:Nz
+        @inbounds cells[i, j, k] = i + 1000j + 100000k
+        @inbounds @atomic visits[i + Hx, j + Hy, k] += 1
+    end
+end
+
+@testset "Launches over rows visit every cell once [$FT, $Nx x $Ny cells]" for FT in (Float32, Float64), (Nx, Ny) in ((31, 9), (32, 8), (33, 5), (64, 7), (97, 3), (256, 2), (257, 1))
+    if CUDA.functional()
+        Nz, H = 3, 3
+        grid = RectilinearGrid(GPU(), FT; size = (Nx, Ny, Nz), halo = (H, 1, 1), extent = (1, 1, 1), topology = (Periodic, Periodic, Bounded))
+        Hy = 1
+        for (workspec, kernel!, ranges) in ((:xyz, _visit_cells!, (1:Nx, 1:Ny, 1:Nz)),
+                                            (:xy, _visit_columns!, (1:Nx, 1:Ny, 1:Nz)),
+                                            (KernelParameters(0:Nx+1, 1:Ny, 2:Nz), _visit_cells!, (0:Nx+1, 1:Ny, 2:Nz)),
+                                            (KernelParameters(-2:Nx+3, 0:Ny+1, 1:Nz), _visit_cells!, (-2:Nx+3, 0:Ny+1, 1:Nz)),
+                                            (KernelParameters(-1:Nx, 0:Ny), _visit_columns!, (-1:Nx, 0:Ny, 1:Nz)))
+            c = Grids.with_field_layout(() -> CenterField(grid), :aligned_pitched)
+            storage = Utils.active_data(parent(c)).storage
+            fill!(storage, -1)
+            visits = CUDA.zeros(Int32, Nx + 2H, Ny + 2Hy, Nz)
+            launch!(GPU(), grid, workspec, kernel!, c, visits, (kernel! === _visit_columns! ? (Nz,) : ())..., H, Hy)
+
+            visited = [i in ranges[1] && j in ranges[2] && k in ranges[3] for i in 1-H:Nx+H, j in 1-Hy:Ny+Hy, k in 1:Nz]
+            @test Array(visits) == visited
+            expected = [i in ranges[1] && j in ranges[2] && k in ranges[3] ? i + 1000j + 100000k : -1 for i in 1-H:Nx+H, j in 1-Hy:Ny+Hy, k in 0:Nz+1]
+            @test Array(parent(c)) == expected
+            @test count(!=(-1), Array(storage)) == prod(length, ranges) # nothing was written between the rows
+        end
+    end
+end
+
+@testset "Rows of 32 are switched off by the environment" begin
+    code = """
+        using CUDA, Oceananigans
+        size(workdims...) = typeof(Oceananigans.Utils.workgroup_layout(CUDA.CUDABackend(), (768, 768, 100), workdims...)).parameters[1]
+        print((size(), size(Val(:xy)), Oceananigans.Utils.aligned_pitch_params(Float32, (778, 778, 110), (-5, -5, -5)).SX))
+        """
+    run_with(value) = readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $code`, "AEOLUS_INFRA_DISABLE" => value))
+    @test run_with("F116") == "((16, 16), (16, 16), 784)"
+    @test run_with("F108") == "((32, 8), (256, 1), 800)"
 end
