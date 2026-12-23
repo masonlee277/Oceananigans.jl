@@ -117,7 +117,10 @@ for arch in archs, FT in (Float32,)
         fill!(parent(plain.bounds.limiter), NaN)
         compute_bounds_preserving_limiters!((plain,), grid, (c,))
         fill_bottom_and_top_halo!((plain.bounds.limiter,))
+        # (against the kernel for whole columns, as on a large grid. The one that goes cell by cell rounds other last digits)
+        Advection.ZSTREAM_ON_EVERY_GRID[] = true
         batched_tracer_flux_divergence!((G₀,), grid, (plain,), U, (c,); density = ρ, vertical_velocity_offset = wˢ)
+        Advection.ZSTREAM_ON_EVERY_GRID[] = false
         return with_first_halo(θ), with_first_halo(plain.bounds.limiter), Array(interior(G)), Array(interior(G₀))
     end
     # On a CPU the two forms are free to fuse other products, so there the last digit may differ. Where nothing comes, both have to be zero
