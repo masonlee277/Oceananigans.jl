@@ -346,6 +346,11 @@ end
 @inline Utils.kernel_backend(arch, grid, ::typeof(_zstream_batched_flux_divergence!)) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
 
+# With fewer registers more warps fit, but a thread waits more often on each level, because `ptxas` spreads its loads. On an H100
+# with 96 registers, 3 scalars have 6 waits per level and 20 warps, and 4 scalars 10 waits. 4 scalars with 112 have 6 waits and 16 warps.
+# Listing `F112` in the environment variable `AEOLUS_INFRA_DISABLE` gives all of them 96.
+zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112 : 96
+
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
                                                sign::Val, accumulate::Val) where K
@@ -354,11 +359,12 @@ end
     shared = !(offset isa Tuple) &&
              all_same_vertical_time_discretization(time_discretization(first(schemes)), Base.tail(schemes))
     zstream = use_zstream_advection(grid, schemes) && (shared ? K <= 4 : K <= 3)
+    maxregs = zstream_registers(Val(K))
 
     if shared
         if zstream
             launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
@@ -367,7 +373,7 @@ end
         offsets = offset isa Tuple ? offset : ntuple(_ -> offset, Val(K))
         if zstream
             launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
