@@ -83,6 +83,14 @@ function SO.local_scratch_size(::CUDAGPU)
     return Int(CUDA.attribute(CUDA.device(), limit))
 end
 
+# Sweeps in round trips are measured on compute capability 9.0 only. All GPUs since Volta have 256 KiB of registers per processor.
+function SO.processor_storage(::CUDAGPU)
+    UT.switched_off("F124") && return nothing
+    CUDA.capability(CUDA.device()) == v"9.0" || UT.switched_on("F124") || return nothing
+    local_memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+    return (; local_memory, reserved = 1024, registers = 2^16)
+end
+
 function UT.versioninfo_with_gpu(::CUDAGPU)
     gpu_name = CUDA.CuDevice(0) |> CUDA.name
     return "CUDA GPU: $gpu_name"

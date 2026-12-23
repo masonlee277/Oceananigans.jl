@@ -312,6 +312,74 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     return all(solutions -> map(Array, solutions) == map(Array, ϕ), (alone, first_of_batch, second_of_batch))
 end
 
+# Diffusion with the conductance `g[k]` at the lower face of level `k`, which a row takes from the row below it
+struct ConductingColumns{G, F}
+    g :: G
+    f :: F
+end
+
+Adapt.@adapt_structure ConductingColumns
+
+Solvers.has_state_below(::ConductingColumns) = true
+Solvers.state_below(i, j, k, grid, columns::ConductingColumns) = @inbounds columns.g[i, j, k]
+Solvers.first_row(i, j, grid, (; g, f)::ConductingColumns) = @inbounds (1 + g[i, j, 2], f[i, j, 1]), g[i, j, 2]
+
+Solvers.load_rows(i, j, k, grid, (; g, f)::ConductingColumns, ::Val{N}) where N =
+    grid, ConductingColumns(adapt(Solvers.LoadLevels{N + 1}(i, j, k), g), adapt(Solvers.LoadLevels{N}(i, j, k), f))
+
+Solvers.next_rows(i, j, k, grid, columns::ConductingColumns, below, ::Val{0}, at_top) = (), below
+
+function Solvers.next_rows(i, j, k, grid, columns::ConductingColumns, below, ::Val{N}, at_top) where N
+    above = @inbounds columns.g[i, j, k+1]
+    row = (-below, 1 + below + above, -below, @inbounds columns.f[i, j, k])
+    rows, state = Solvers.next_rows(i, j, k + 1, grid, columns, above, Val(N - 1), at_top)
+    return (row, rows...), state
+end
+
+# Several systems, whose workgroups share out the levels among their warps, against one after the other in global memory.
+# `isequal` also tells 0 from -0.
+function round_trips_reproduce_solve(arch, FT, Nx, Ny, Nz, E, P, N)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    t = zeros(arch, FT, Nx, Ny, Nz)
+    random(levels) = on_architecture(arch, rand(FT, Nx, Ny, levels))
+    # Zeros of both signs, a column with nothing else, and a column whose matrix is the identity
+    function right_hand_side()
+        f = rand(FT, Nx, Ny, Nz) .- FT(1//2)
+        f[rand(Nx, Ny, Nz) .< 1//3] .= 0
+        f[rand(Nx, Ny, Nz) .< 1//6] .= -zero(FT)
+        f[1, 2, :] .= 0
+        return on_architecture(arch, f)
+    end
+    function conductance()
+        g = rand(FT, Nx, Ny, Nz+1)
+        g[:, :, Nz+1] .= 0
+        g[2, 2, :] .= 0
+        return on_architecture(arch, g)
+    end
+
+    arrays = ntuple(_ -> (a = random(Nz-1), b = random(Nz) .+ 3, c = random(Nz-1), f = right_hand_side()), Val(E))
+    conducting = ntuple(_ -> (g = conductance(), f = right_hand_side()), Val(E))
+    as_arrays = map(conducting) do (; g, f)
+        off_diagonal = .-g[:, :, 2:Nz]
+        below = copy(g)
+        below[:, :, 1:1] .= 0
+        (a = off_diagonal, b = 1 .+ below[:, :, 1:Nz] .+ g[:, :, 2:Nz+1], c = off_diagonal, f)
+    end
+
+    trip = Solvers.RoundTrip{4, P, N, E, Nz}()
+    systems = (map((; a, b, c, f)::NamedTuple -> Solvers.TridiagonalColumns(a, b, c, f, nothing, ()), arrays),
+               map((; g, f)::NamedTuple -> ConductingColumns(g, f), conducting))
+
+    return map((arrays, as_arrays), systems) do references, columns
+        solutions, ϕ = ntuple(_ -> ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), Val(E)), 2)
+        Solvers.launch_round_trips!(solutions, columns, grid, trip)
+        for (ϕ, (; a, b, c, f)) in zip(ϕ, references)
+            launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+        end
+        all(isequal(Array(solution), Array(ϕ)) for (solution, ϕ) in zip(solutions, ϕ))
+    end
+end
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -361,6 +429,25 @@ end
             @test_throws ArgumentError solve!((a,), solver, (a, a))
             @test_throws ArgumentError solve!((a,), solver, a)
             @test_throws ArgumentError solve!(a, solver, (a,))
+        end
+    end
+
+    @testset "Tridiagonal solves in round trips [$arch]" for arch in archs
+        # Heights around a multiple of the P * N rows of a round, a width that isn't a multiple of a warp, and one and two rows for each warp
+        for FT in float_types, (P, N) in ((2, 1), (4, 2)), Nz in (N + 2, P * N + 1, P * N + 2, P * N + 3, 2P * N + 2, 2P * N + 3, 3P * N + 1)
+            @test all(round_trips_reproduce_solve(arch, FT, 9, 3, Nz, 2, P, N))
+        end
+        @test all(round_trips_reproduce_solve(arch, Float32, 8, 3, 25, 3, 6, 2))
+
+        # Two workgroups have to fit on a processor
+        let storage = (local_memory = 233_472, reserved = 1024, registers = 2^16)
+            trip = Solvers.round_trip(storage, Float32, 32, 3, 100)
+            @test trip === Solvers.RoundTrip{32, 6, 2, 3, 100}()
+            @test 2 * (Solvers.numbers_in_local_memory(trip) * sizeof(Float32) + 1024) ≤ storage.local_memory
+            @test 2 * 32 * Solvers.warps(trip) * Solvers.registers_per_item(storage, trip) ≤ storage.registers
+            @test !isnothing(Solvers.round_trip(storage, Float32, 32, 3, 125)) && isnothing(Solvers.round_trip(storage, Float32, 32, 3, 126))
+            @test isnothing(Solvers.round_trip(storage, Float64, 32, 3, 100))
+            @test isnothing(Solvers.round_trip(storage, Float32, 32, 3, 3))
         end
     end
 end

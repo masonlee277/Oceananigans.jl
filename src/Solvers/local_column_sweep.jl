@@ -127,8 +127,8 @@ end
     TridiagonalColumns(a, b, c, f, p, args)
 
 The vertical systems of a `BatchedTridiagonalSolver` with right-hand sides `f`, an array or a tuple of them. Other types of systems
-can be solved with [`solve_columns_locally!`](@ref) if they extend [`first_row`](@ref), [`next_rows`](@ref) and
-[`computes_rows_ahead`](@ref).
+can be solved with [`solve_columns_locally!`](@ref) if they extend [`first_row`](@ref), [`load_rows`](@ref), [`next_rows`](@ref) and
+[`computes_rows_ahead`](@ref). With [`state_below`](@ref), several warps can share out the levels of a column.
 """
 struct TridiagonalColumns{A, B, C, F, P, D}
     a :: A
@@ -166,16 +166,25 @@ Return the diagonal and the right-hand side of row 1, and what the next rows nee
 end
 
 """
+    load_rows(i, j, k, grid, columns, Val(N))
+
+Return `grid` and `columns` with all that the rows `k` to `k + N - 1` read held in registers, for [`next_rows`](@ref) and [`state_below`](@ref).
+"""
+@inline function load_rows(i, j, k, grid, columns::TridiagonalColumns, ::Val{N}) where N
+    a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
+    b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
+    args = load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
+    return load_spacings(i, j, k - 1, grid, Val(N + 2)), TridiagonalColumns(a, b, c, f, columns.p, args)
+end
+
+"""
     next_rows(i, j, k, grid, columns, state, Val(N), at_top)
 
 Return `(cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ)` for each of the rows `k` to `k + N - 1`, and what the next ones need from them. `at_top` is `Val(true)`
-if the last one is the top row.
+if the last one is the top row. `grid` and `columns` come from [`load_rows`](@ref).
 """
 @inline function next_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
-    a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
-    b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
-    p, args = columns.p, load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
-    grid = load_spacings(i, j, k - 1, grid, Val(N + 2))
+    (; a, b, c, f, p, args) = columns
     rows = ntuple(Val(N)) do n
         @inline
         kⁿ = k + n - 1
@@ -186,6 +195,22 @@ if the last one is the top row.
     end
     return rows, nothing
 end
+
+"""
+    has_state_below(columns)
+
+Whether [`state_below`](@ref) knows what the rows of `columns` need from the rows below them.
+"""
+has_state_below(columns) = false
+has_state_below(::TridiagonalColumns) = true
+
+"""
+    state_below(i, j, k, grid, columns)
+
+Return the state that [`next_rows`](@ref) takes for row `k`, which it returned for row `k - 1`, computed from the levels around that row.
+So a warp can begin at any row.
+"""
+@inline state_below(i, j, k, grid, columns::TridiagonalColumns) = nothing
 
 # The arguments of coefficients like `a`, with the levels `k₀` to `k₀ + N - 1` of what they read loaded
 @inline load_arguments(i, j, k₀, a, args, N) = args
@@ -198,7 +223,7 @@ end
 @inline divide(f::Tuple, β) = map(f -> divide(f, β), f)
 
 # As in the sweep in global memory, the right-hand side is kept where the system isn't diagonally dominant
-@inline eliminate(f::Number, a, ϕ⁻, β) = ifelse(abs(β) > 10 * eps(typeof(ϕ⁻)), (f - masked_multiply(a, ϕ⁻)) / β, f)
+@inline eliminate(f::Number, a, ϕ⁻, β, divide::D = /) where D = ifelse(abs(β) > 10 * eps(typeof(ϕ⁻)), divide(f - masked_multiply(a, ϕ⁻), β), f)
 @inline eliminate(f::Tuple, a, ϕ⁻::Tuple, β) = map((f, ϕ⁻) -> eliminate(f, a, ϕ⁻, β), f, ϕ⁻)
 
 @inline substitute(ϕ★::Number, t, ϕ⁺) = ϕ★ - masked_multiply(t, ϕ⁺)
@@ -239,11 +264,11 @@ end
     N = size(grid, 3)
     top_levels = mod1(Nz - 1, B)
     for k = 2:B:(N - top_levels)
-        rows, state = next_rows(i, j, k, grid, columns, state, Val(B), Val(false))
+        rows, state = next_rows(i, j, k, load_rows(i, j, k, grid, columns, Val(B))..., state, Val(B), Val(false))
         β, ϕ⁻ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
     end
     k = N - top_levels + 1
-    rows, _ = next_rows(i, j, k, grid, columns, state, Val(top_levels), Val(true))
+    rows, _ = next_rows(i, j, k, load_rows(i, j, k, grid, columns, Val(top_levels))..., state, Val(top_levels), Val(true))
     _, ϕ⁺ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
     store_level!(i, j, N, ϕ, ϕ⁺)
 
@@ -305,6 +330,7 @@ To have the bits of a sweep in global memory, divide like its kernel.
 """
 function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
+    solve_columns_in_round_trips!(ϕ, systems, grid; hints) && return true
     arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
     width = column_scratch_width(arch, grid, slots)
