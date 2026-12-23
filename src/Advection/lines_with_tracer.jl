@@ -273,9 +273,8 @@ end
 @inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{false}) =
     store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
 
-# The flux divergence of one level. `F⁻` is the flux through its lower face if the level below was visited, and is
-# computed here if this level is a `fresh` start. Returns the flux through the upper face
-@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh)
+# The flux divergence of one level, where `F⁻` is the flux through its lower face. Returns the flux through the upper face
+@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻)
     θ = scheme.bounds.limiter
     x, y, z = Val(1), Val(2), Val(3)
     c₀, θ₀ = @inbounds c[i, j, k], θ[i, j, k]
@@ -295,7 +294,7 @@ end
     N⁺ = ℑyᵃᶠᵃ(i, j+1, k, grid, ρ) * Ayᶜᶠᶜ(i, j+1, k, grid) * v⁺
     N⁻ = ℑyᵃᶠᵃ(i, j,   k, grid, ρ) * Ayᶜᶠᶜ(i, j,   k, grid) * v⁻
 
-    if fresh
+    if k == 1       # what comes in from below, or falls out
         F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c)
     end
     dx = flux_difference(i, j, k, grid, scheme, x, M⁻, M⁺, u⁻, u⁺, ψx, θx, c)
@@ -312,10 +311,11 @@ end
         for k in 1:size(grid, 3)
             is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
         end
-        # The flux through the top of a level is the one through the bottom of the next, if that is visited, too
+        # The flux through the top of a level is the one through the bottom of the next, if that is visited, too. If it isn't,
+        # nothing flows between the two: a line that holds something makes the ones below and above it reached
         visit_levels((-1, zero(grid)), reached, line, j) do k, (below, F)
             @inline
-            (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1))
+            (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, ifelse(below == k - 1, F, zero(grid))))
         end
     end
 end
@@ -417,6 +417,10 @@ is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where
 The materialized `scheme` for a tracer that is zero in most of the domain, such as cloud, rain or dye: its limiter and
 its fluxes leave out the lines of cells where they are zero, with the same result. A scheme that this isn't possible
 for, see [`leaves_out_lines`](@ref), comes back as it is.
+
+The tracer's halos have to belong to its values when the limiter is computed. If something changes the tracer after its halos
+were filled, a callback for example, the first halo cells get another limiter than without the lines: it is copied from the
+cell at the other end of a periodic domain, and not computed from the old halo. (Neither of the two is consistent then.)
 """
 with_tracer_lines(scheme, grid) = scheme
 
