@@ -2,7 +2,9 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Oceananigans.Advection: materialize_advection, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!, update_bounds_preserving_limiter!,
                               BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, visit_lines,
-                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH
+                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_note_lines!, find_reached_lines!
+using Oceananigans.Utils: KernelParameters, configure_kernel
+using KernelAbstractions: KernelAbstractions
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
 using CUDA: @allowscalar
@@ -206,6 +208,19 @@ for arch in archs, FT in (Float32,)
         cases = map(cs -> cs[1:n], rounds)
         @test all(map(same, tendencies_of_a_model(schemes, cases), tendencies_of_a_model(plains, cases)))
         @test all(any(!iszero, G) for G in tendencies_of_a_model(plains, cases))
+    end
+
+    @testset "Each warp has one line [$(typeof(arch)), $FT]" begin
+        levels = KernelParameters((Nx, Ny, Nz + 2), (0, 0, -1))
+        loop, _ = configure_kernel(arch, grid, levels, Advection._limit_and_note!; workgroup = Advection.GROUP_OF_LINES)
+        @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == (LINE_LENGTH, 8, 1)
+
+        if arch isa GPU    # in groups of another shape the warps see it, and everything counts as reached
+            c, s = tracer(grid, ((20, 4, 30) => 1,)), scheme_with_lines(grid)
+            limit_and_note_lines!((s.bounds.limiter,), grid, (s,), (c,), (s.bounds.lines,); workgroup = Val((16, 8, 1)))
+            find_reached_lines!((s.bounds.lines,), grid)
+            @test all(unpacked(s.bounds.lines.reached))
+        end
     end
 
     # A step of a model isn't recorded as a graph if a time series could hide somewhere in its type
