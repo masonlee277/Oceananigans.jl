@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using KernelAbstractions: KernelAbstractions as KA, @index, @kernel
 using Oceananigans.Architectures: device
-using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernels, gather!, is_exchangeable
+using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable
 using Random: MersenneTwister, shuffle
 
 @kernel function _double!(b, a)
@@ -57,8 +57,9 @@ const OTHER_CELLS = Ref(0)
 function join_kernels(launches, size; unstored = ())
     values, known = Any[], IdDict{Any, Any}()
     layouts = map(((_, args),) -> map(arg -> gather!(values, known, CPU(), arg), args), launches)
-    functions = Tuple{map(((kernel!, _),) -> typeof(kernel!(CPU() |> device).f), launches)...}
-    return JoinedKernels{functions, layouts, size, map(a -> known[a], unstored)}(), Tuple(values), layouts
+    kernels = Tuple{map(((kernel!, _), layout) -> JoinedKernel{typeof(kernel!(device(CPU())).f), layout}, launches, layouts)...}
+    accuracies = map(_ -> Val(nothing), launches)
+    return JoinedKernels{kernels, accuracies, size, map(a -> known[a], unstored)}(), Tuple(values), layouts
 end
 
 function run_threads(kernel, values, size; seed)

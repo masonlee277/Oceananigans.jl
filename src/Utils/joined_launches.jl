@@ -101,16 +101,24 @@ holds(::FromFields{T, L}, n) where {T, L} = any(l -> holds(l, n), L)
 ##### The joined kernel
 #####
 
-# `F`: the kernel functions. `L`: where each one finds its arguments. `S`: the last indices of the launch. `U`: which values are unstored arrays
-struct JoinedKernels{F, L, S, U} end
+# One of the kernels. `F`: its function. `L`: where it finds its arguments
+struct JoinedKernel{F, L} end
+
+@generated (::JoinedKernel{F, L})(context, arguments) where {F, L} = quote
+    Base.@_inline_meta
+    $(F.instance)(context, $(map(l -> place_of(l, :arguments), L)...))
+end
+
+# `K`: the kernels. `A`: the accuracy of each one's divisions (`join_backends`). `S`: the last indices of the launch. `U`: which values are unstored arrays
+struct JoinedKernels{K, A, S, U} end
 
 # KernelAbstractions asks which arguments are never written
 (::JoinedKernels)(::KA.ConstArgs, values) = nothing
 
-@generated function (::JoinedKernels{F, L, S, U})(context, values) where {F, L, S, U}
+@generated function (::JoinedKernels{K, A, S, U})(context, values) where {K, A, S, U}
     arguments = [n in U ? :(UnstoredArray(values[$n], index)) : :(values[$n]) for n in 1:fieldcount(values)]
     whether_stored = [:(note_stored(arguments[$n].stored)) for n in U]
-    calls = [:($(f.instance)(context, $(map(l -> place_of(l, :arguments), layout)...))) for (f, layout) in zip(F.parameters, L)]
+    calls = [:(with_accuracy($(kernel.instance), $accuracy, context, arguments)) for (kernel, accuracy) in zip(K.parameters, A)]
 
     return quote
         Base.@_inline_meta
@@ -144,7 +152,10 @@ function join_launches(arch, grid, launches, unread)
     loops, worksizes = map(first, configured), map(launch -> launch[2], configured)
 
     all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(index_ranges, worksizes)) || return nothing
-    allequal(map(loop! -> (loop!.backend, workgroupsize(loop!)), loops)) && workgroupsize(first(loops)) <: StaticSize || return nothing
+    allequal(map(workgroupsize, loops)) && workgroupsize(first(loops)) <: StaticSize || return nothing
+    joined = join_backends(map(loop! -> loop!.backend, loops)...)
+    isnothing(joined) && return nothing
+    backend, accuracies = joined
     ranges = index_ranges(first(worksizes))
     any(isempty, ranges) && return nothing
 
@@ -153,8 +164,9 @@ function join_launches(arch, grid, launches, unread)
     places = filter(!isnothing, map(array -> get(known, array, nothing), Architectures.convert_to_device(arch, Tuple(unread))))
     all(n -> n isa Int && ndims(values[n]) == length(ranges) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
 
-    functions = Tuple{map(loop! -> typeof(loop!.f), loops)...}
-    return similar(first(loops), JoinedKernels{functions, layouts, map(last, ranges), places}()), Tuple(values)
+    kernels = Tuple{map((loop!, layout) -> JoinedKernel{typeof(loop!.f), layout}, loops, layouts)...}
+    f = JoinedKernels{kernels, accuracies, map(last, ranges), places}()
+    return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values)
 end
 
 function launches_joined!(arch, grid, launches, unread)
