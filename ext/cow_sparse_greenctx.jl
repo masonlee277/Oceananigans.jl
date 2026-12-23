@@ -85,8 +85,8 @@ CUDA.@device_override @inline function UT.warp_is_active(mask::UT.SparseWarpMask
     wid < mask.nwarps % UInt32 || return false
     word_index = wid >> UInt32(5)
     bit_index = wid & UInt32(31)
-    # No kernel that asks for warps marks any. As a load of LLVM, and not as assembly, compiler passes know that it only reads
-    word = CUDA.unsafe_cached_load(mask.ptr + Int(word_index) * 4, 1, Val(4))
+    # An ordinary load, so that the compiler knows by the arrays of the launch whether somebody writes what it reads
+    word = unsafe_load(mask.ptr + Int(word_index) * 4, 1, Val(4))
     return ((word >> bit_index) & one(UInt32)) != zero(UInt32)
 end
 
