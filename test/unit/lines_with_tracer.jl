@@ -363,6 +363,7 @@ for arch in archs, FT in (Float32,)
             with_rim(θ) = Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:height+6))
             @test same(with_rim(s.bounds.limiter), with_rim(p.bounds.limiter))
 
+            @test all(isnan, Array(view(parent(s.bounds.limiter), :, :, [1:6; height+7:height+12])))      # and nothing above or below
             occupied, reached = lines_by_definition(column_grid, c)
             @test unpacked(lines.occupied, height) == occupied && unpacked(lines.reached, height) == reached
             a = holds_something.(Array(interior(c)))
