@@ -271,6 +271,20 @@ note(text, types, parameters) = ("""
         Base.llvmcall($(note("// stored", "i32", "i32 %0")), Cvoid, Tuple{Int32}, stored % Int32)
 end
 
+#####
+##### Kernels that divide in different ways as one
+#####
+
+@static if isdefined(CUDACore, :CUDAKernels) && isdefined(CUDACore.CUDAKernels, :joined_backend)
+    function UT.join_backends(backends::CUDABackend...)
+        allequal(backends) || GPUCompiler.is_enabled("F123") || return nothing
+        joined = CUDACore.CUDAKernels.joined_backend(backends...)
+        return isnothing(joined) ? nothing : (first(joined), map(Val, last(joined)))
+    end
+
+    CUDA.@device_override @inline UT.with_accuracy(f, accuracy::Val, args...) = GPUCompiler.with_math(f, accuracy, args...)
+end
+
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
 const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
 const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
