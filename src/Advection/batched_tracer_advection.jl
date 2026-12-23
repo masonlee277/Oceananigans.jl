@@ -154,11 +154,14 @@ shares_x_faces() = true
 @inline first_threads(::Any) = 0
 @inline first_threads(::Val{W}) where W = first(W)
 
+# Kernels don't see the boundary conditions of a field
+have_one_type(elements) = allequal(map(element -> typeof(Adapt.adapt(nothing, element)), elements))
+
 # Every subgroup has to be full, because its threads wait for each other, and a thread chooses its tracer from arrays of one type
 function shared_x_faces(arch, grid, workgroup, schemes::NTuple{K, Any}, fields) where K
     W = first_threads(workgroup)
     (shares_x_faces() && W ≥ levels_ahead * K && size(grid, 1) % W == 0) || return nothing
-    (allequal(map(typeof, schemes)) && allequal(map(typeof, fields))) || return nothing
+    have_one_type(schemes) && have_one_type(fields) || return nothing
     dev = device(arch)
     return KI.sub_group_size(dev) == W && KI.supports_shuffle(dev, eltype(grid)) ? SharedXFaces{W}() : nothing
 end

@@ -502,7 +502,7 @@ end
             @test isnothing(shared(row, Val((W, 1)), 1)) == (W < levels)
             narrow = RectilinearGrid(arch, FT; size=(W + 1, 5, 13), halo=(5, 5, 5), extent=(1, 1, 1))
             @test isnothing(shared(narrow, Val((W, 1)), 1))
-            @test isnothing(Oceananigans.Advection.shared_x_faces(arch, row, Val((W, 1)), (schemes[1], schemes[1]), (tracers[1], U.u)))
+            @test isnothing(Oceananigans.Advection.shared_x_faces(arch, row, Val((W, 1)), schemes[1:2], (tracers[1], Oceananigans.Fields.ConstantField(1))))
         end
 
         @testset "Batched K-scalar divergence, limiters, and bottom/top halos [$(typeof(arch)), $FT]" begin
