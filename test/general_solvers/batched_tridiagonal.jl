@@ -495,11 +495,13 @@ end
         @test all(round_trips_reproduce_solve(arch, Float32, 8, 3, 25, 3, 6, 2))
 
         # Two workgroups have to fit on a processor
-        let storage = (local_memory = 233_472, reserved = 1024, registers = 2^16)
+        let storage = (local_memory = 233_472, reserved = 1024, registers = 2^16, schedulers = 4)
             trip = Solvers.round_trip(storage, Float32, 32, 3, 100)
             @test trip === Solvers.RoundTrip{32, 6, 2, 3, 100}()
             @test 2 * (Solvers.numbers_in_local_memory(trip) * sizeof(Float32) + 1024) ≤ storage.local_memory
-            @test 2 * 32 * Solvers.warps(trip) * Solvers.registers_per_item(storage, trip) ≤ storage.registers
+            # (each scheduler has a quarter of the registers, and the 18 warps can't be shared out evenly)
+            @test Solvers.registers_per_item(storage, trip) == 96
+            @test Solvers.registers_per_item(storage, Solvers.RoundTrip{32, 5, 2, 3, 100}()) == 128
             @test !isnothing(Solvers.round_trip(storage, Float32, 32, 3, 125)) && isnothing(Solvers.round_trip(storage, Float32, 32, 3, 126))
             @test isnothing(Solvers.round_trip(storage, Float64, 32, 3, 100))
             @test isnothing(Solvers.round_trip(storage, Float32, 32, 3, 3))

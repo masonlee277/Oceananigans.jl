@@ -13,9 +13,10 @@
 """
     processor_storage(arch)
 
-What the workgroups that run on one processor of `arch` at the same time share, `(; local_memory, reserved, registers)`: the bytes of
-`@localmem`, the bytes of it that each workgroup needs for other things, and the number of 32-bit registers. `nothing` if column sweeps on
-`arch` should not go in round trips.
+What the workgroups that run on one processor of `arch` at the same time share, `(; local_memory, reserved, registers, schedulers)`: the
+bytes of `@localmem`, the bytes of it that each workgroup needs for other things, the number of 32-bit registers, and the number of
+schedulers. Each of them has the same number of warps, and an equal part of the registers. `nothing` if column sweeps on `arch` should not
+go in round trips.
 """
 processor_storage(arch) = nothing
 
@@ -52,8 +53,12 @@ end
 
 round_trip(::Nothing, FT, W, E, Nz) = nothing
 
-# The registers of a work item with which two workgroups fit on a processor
-registers_per_item(storage, trip::RoundTrip{W}) where W = 8 * (storage.registers ÷ (2 * W * warps(trip)) ÷ 8)
+# The registers of a work item with which two workgroups fit on a processor. A scheduler can't lend its registers to another one, so the
+# one with most warps decides: 18 warps on four schedulers are five on one of them
+function registers_per_item(storage, trip::RoundTrip{W}) where W
+    warps_of_scheduler = cld(2 * warps(trip), storage.schedulers)
+    return 8 * (storage.registers ÷ storage.schedulers ÷ (W * warps_of_scheduler) ÷ 8)
+end
 
 #####
 ##### Rows
