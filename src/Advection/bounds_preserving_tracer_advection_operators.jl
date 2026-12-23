@@ -125,16 +125,15 @@ How much the value may change from cell to cell around a cell with the value `c�
 bounds-preserving `scheme` can't change its rescaling factor.
 """
 @inline function harmless_slope(scheme::BoundsPreservingWENO, cᵢ::FT) where FT
-    (; minimum_value, maximum_value, harmless_distance) = scheme.bounds
     ε₂ = convert(FT, _ε₂)
     # the smoothness indicators of values beyond √floatmax overflow
     largest = convert(FT, 1e17)
-    distance = min(abs(cᵢ - minimum_value), abs(maximum_value - cᵢ), largest)
-    slope_at_one = harmless_distance * inverse_farthest_reconstruction(scheme)
+    distance = min(distance_from_bounds(scheme, cᵢ), largest)
+    slope_at_one = scheme.bounds.harmless_distance * inverse_farthest_reconstruction(scheme)
 
     # The second term, and the 1 % in `harmless_distance`, are more than all sums, products and approximate divisions are rounded by,
     # and the third is more than ε₂ changes
-    slope = max(distance * slope_at_one - 100 * eps(FT) * abs(cᵢ) - 1000 * ε₂, zero(FT))
+    slope = max(muladd(distance, slope_at_one, -muladd(100 * eps(FT), abs(cᵢ), 1000 * ε₂)), zero(FT))
     # Below, m - cᵢ - ε₂ and M - cᵢ + ε₂ are rounded to -ε₂ and ε₂ if m - cᵢ and M - cᵢ are small enough
     slope = max(slope, ifelse(abs(cᵢ) <= ε₂ / 100, convert(FT, 0.2) * ε₂ * eps(FT) * slope_at_one, zero(FT)))
     # The factor of a cell at one of its bounds is zero
@@ -146,9 +145,19 @@ leaves_out_harmless_stencils() = true
 
 @inline possible_slope(scheme, cᵢ) = leaves_out_harmless_stencils() ? harmless_slope(scheme, cᵢ) : nothing
 
+@inline distance_from_bounds(scheme, cᵢ) = min(abs(cᵢ - scheme.bounds.minimum_value), abs(scheme.bounds.maximum_value - cᵢ))
+
 @inline is_harmless(ψₛ, cᵢ, ::Nothing) = constant_stencil(ψₛ, cᵢ)
 @inline is_harmless(ψₛ::NTuple{L, Any}, cᵢ, slope::Number) where L =
-    reduce(&, ntuple(@inline(m -> abs(@inbounds(ψₛ[m]) - cᵢ) <= abs(m - (L + 1) ÷ 2) * slope), Val(L)))
+    reduce(&, ntuple(@inline(m -> 2m == L + 1 || abs(@inbounds(ψₛ[m]) - cᵢ) <= abs(m - (L + 1) ÷ 2) * slope), Val(L)))
+
+# Is θ known if no direction had to be reconstructed, and which value has it? m and M are cᵢ then, so both quotients are the distance
+# from a bound divided by ε₂: zero at a bound, and more than one everywhere but in cells that are closer to it than a few ε₂
+@inline known_limiter(scheme, cᵢ, ::Nothing) = (false, cᵢ)
+@inline function known_limiter(scheme, cᵢ::FT, slope::Number) where FT
+    distance = distance_from_bounds(scheme, cᵢ)
+    return (distance == 0) | (distance > 4 * convert(FT, _ε₂)), ifelse(distance == 0, zero(FT), one(FT))
+end
 
 # With `loads_first` the values along all directions are loaded before the first one is looked at. That takes one wait for
 # memory and not three, but also loads values for nothing where a stencil doesn't fit into the domain
@@ -166,24 +175,27 @@ leaves_out_harmless_stencils() = true
 @inline loaded_stencil(ψₛ::Tuple, i, j, k, grid, scheme, dir, c, cᵢ) = ψₛ
 @inline loaded_stencil(::Nothing, i, j, k, grid, scheme, dir, c, cᵢ) = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
 
-@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing, slope = nothing)
+# The smallest and largest candidates with those of a direction, and whether all directions were left out until now
+@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, all_harmless, ψₛ, slope)
     if centered_stencil_has_data(i, j, k, grid, scheme, dir)
         ψₛ = loaded_stencil(ψₛ, i, j, k, grid, scheme, dir, c, cᵢ)
-        is_harmless(ψₛ, cᵢ, slope) && return m, M
+        is_harmless(ψₛ, cᵢ, slope) && return m, M, all_harmless
         c⁻, c⁺ = paired_weno_reconstructions(scheme, ψₛ)
     else
         c⁻ = biased_interpolate(i, j, k, grid, scheme, RightBias, dir, (Center(), Center(), Center()), c)
         c⁺ = biased_interpolate(shifted_indices(i, j, k, dir, 1)..., grid, scheme, LeftBias, dir, (Center(), Center(), Center()), c)
     end
 
+    ω̂₁ = scheme.bounds.maximum_courant_number
+    α = one(cᵢ) / (one(cᵢ) - 2ω̂₁) # not before a direction needs it: most don't
     p̃ = (cᵢ - ω̂₁ * (c⁻ + c⁺)) * α
-    return min(m, p̃, c⁻, c⁺), max(M, p̃, c⁻, c⁺)
+    return min(m, p̃, c⁻, c⁺), max(M, p̃, c⁻, c⁺), false
 end
 
 # Support for Flat directions
-@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, all_harmless, args...) = (m, M, all_harmless)
+@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, all_harmless, args...) = (m, M, all_harmless)
+@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, all_harmless, args...) = (m, M, all_harmless)
 
 @inline bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c, loads_first = Val(false)) =
     bounds_preserving_limiter(i, j, k, grid, scheme, c, loads_first, possible_slope(scheme, center_value(i, j, k, c, loads_first)))
@@ -195,16 +207,16 @@ end
 
     cᵐⁱⁿ = scheme.bounds.minimum_value
     cᵐᵃˣ = scheme.bounds.maximum_value
-    ω̂₁ = scheme.bounds.maximum_courant_number
-    α = one(FT) / (one(FT) - 2ω̂₁)
-
     cᵢ = center_value(i, j, k, c, loads_first)
 
     ψx, ψy, ψz = centered_stencils(i, j, k, grid, scheme, c, cᵢ, loads_first)
-    m, M = cᵢ, cᵢ
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁, α, ψx, slope)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁, α, ψy, slope)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁, α, ψz, slope)
+    m, M, all_harmless = cᵢ, cᵢ, true
+    m, M, all_harmless = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, all_harmless, ψx, slope)
+    m, M, all_harmless = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, all_harmless, ψy, slope)
+    m, M, all_harmless = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, all_harmless, ψz, slope)
+
+    is_known, θ = known_limiter(scheme, cᵢ, slope)
+    all_harmless & is_known && return θ
 
     θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
     θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))

@@ -893,6 +893,32 @@ end
     end
 end
 
+# If no direction has to be reconstructed, the factor is known: zero at a bound and else one, but not in cells that are closer to a bound than
+# a few ε₂. NaN and infinite values have to end up in the calculation, where they give NaN.
+@testset "The factor of a cell whose directions are all left out [$FT, order $order, $bounds]" for FT in (Float32, Float64), order in (3, 5, 9), bounds in ((0.0, Inf), (0.0, 1.0), (-1.0, 1.0), (-Inf, 0.5))
+    grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(FT; order, bounds, weight_computation=Oceananigans.Utils.NormalDivision)
+    limiter(c, slope) = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), slope)
+    at_bounds = FT.(filter(isfinite, bounds))
+    near_bounds = [bound + sign * FT(distance) for bound in at_bounds, sign in (-1, 1), distance in (1e-45, 1e-30, 1e-22, 5e-21, 2e-20, 3e-20, 5e-20, 1e-18, 1e-17, 1e-3)]
+    cells = FT[at_bounds..., -zero(FT), nextfloat.(at_bounds)..., prevfloat.(at_bounds)..., near_bounds..., 0.3, 7e-5, -0.2, 1e18, -1e30, NaN, Inf, -Inf]
+    left_out = 0
+
+    for cᵢ in cells, neighbor in FT[cᵢ, NaN, Inf, -Inf, 1e19, 1e-45, -0.0]
+        slope = Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+        c = StencilsOfACell(Ref(cᵢ), fill(cᵢ, 3, 15))
+        c.arms[3, 9] = neighbor
+        θ = limiter(c, nothing)
+        @test isequal(limiter(c, slope), θ) # `isequal`, because NaN has to stay NaN and -0.0 isn't 0.0
+
+        isequal(neighbor, cᵢ) && isfinite(cᵢ) || continue
+        is_known, value = Oceananigans.Advection.known_limiter(scheme, cᵢ, slope)
+        left_out += is_known
+        @test !is_known || isequal(value, cᵢ in at_bounds ? zero(FT) : one(FT))
+    end
+    @test left_out > 10
+end
+
 @testset "The farthest reconstruction of each order" begin
     @test Float64.(Oceananigans.Advection.farthest_reconstruction.(2:6)) ≈ [1//2, 11//6, 29//6, 337//30, 737//30]
 end
