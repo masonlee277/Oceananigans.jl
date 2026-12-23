@@ -343,6 +343,18 @@ for arch in archs, FT in (Float32,)
         @test !any(unpacked(lines.occupied))
     end
 
+    # The rim is copied where both directions are periodic, and computed elsewhere
+    @testset "The limiter of the first halo cells [$(typeof(arch)), $FT]: $topology" for topology in ((Periodic, Periodic, Bounded), (Periodic, Bounded, Bounded), (Bounded, Periodic, Bounded), (Bounded, Bounded, Bounded))
+        other_grid = test_grid(arch, FT; topology)
+        rim_and_interior(θ) = Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:Nz+6))
+        for name in ("the seams", "everywhere", "first cell of a line, last of another")
+            s, p, c = scheme_with_lines(other_grid), plain_scheme(other_grid), tracer(other_grid, somewhere[name])
+            foreach(scheme -> fill!(parent(scheme.bounds.limiter), NaN), (s, p))
+            foreach(scheme -> compute_bounds_preserving_limiters!((scheme,), other_grid, (c,)), (s, p))
+            @test same(rim_and_interior(s.bounds.limiter), rim_and_interior(p.bounds.limiter))
+        end
+    end
+
     @testset "What a halo cell below or above holds can come in [$(typeof(arch)), $FT]" begin
         c = tracer(grid, ())
         @allowscalar (c[40, 3, 0] = 1; c[70, 6, Nz + 1] = 1)
