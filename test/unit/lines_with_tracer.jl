@@ -5,10 +5,18 @@ using Oceananigans.Advection: materialize_advection, batched_tracer_flux_diverge
                               launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_mark_lines!, limit_halo_cells!, find_reached_lines!
 using Oceananigans.Utils: configure_kernel
 using KernelAbstractions: KernelAbstractions
+using Adapt: Adapt
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
 using CUDA: @allowscalar
 using Oceananigans: Advection
+
+# Stands for the conversion of a launch, and shows which array a field got
+struct Wrapping end
+struct Wrapped{A}
+    array :: A
+end
+Adapt.adapt_storage(::Wrapping, a::AbstractArray) = Wrapped(a)
 
 # The scheme with lines, whatever `leaves_out_lines` says about this grid
 function plain_scheme(grid)
@@ -242,6 +250,20 @@ for arch in archs, FT in (Float32,)
                 @test same(Array(interior(θ)), Array(interior(plain.bounds.limiter)))
             end
         end
+    end
+
+    # A launch on a GPU takes these types apart and builds them anew, and one on a CPU doesn't. So this is done here
+    @testset "Each field arrives in a kernel under its own name [$(typeof(arch)), $FT]" begin
+        lines = TracerLines(grid)
+        in_a_kernel = Adapt.adapt(Wrapping(), lines)
+        @test all(getfield(in_a_kernel, name).array === getfield(lines, name) for name in fieldnames(TracerLines) if name !== :owner)
+        @test isnothing(in_a_kernel.owner)
+
+        bounds = BoundsPreservation(FT(1), FT(2), FT(3), [FT(4)], lines)
+        in_a_kernel = Adapt.adapt(Wrapping(), bounds)
+        @test (in_a_kernel.minimum_value, in_a_kernel.maximum_value, in_a_kernel.maximum_courant_number) === (FT(1), FT(2), FT(3))
+        @test in_a_kernel.limiter.array === bounds.limiter
+        @test isnothing(in_a_kernel.lines)
     end
 
     # A step of a model isn't recorded as a graph if a time series could hide somewhere in its type
