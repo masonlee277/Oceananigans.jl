@@ -52,12 +52,6 @@ end
     return nothing
 end
 
-@inline function cuda_ldg_nc_u32(ptr::Core.LLVMPtr{UInt32, CUDA.AS.Global})
-    return Base.llvmcall(
-        "%r = call i32 asm \"ld.global.nc.u32 \$0, [\$1];\", \"=r,l\"(i64 %0)\nret i32 %r",
-        UInt32, Tuple{UInt64}, reinterpret(UInt64, ptr))
-end
-
 function Adapt.adapt_structure(to::CUDA.KernelAdaptor, mask::UT.SparseWarpMask{<:CuArray{UInt32, 1}})
     dev_bits = Adapt.adapt(to, mask.bits)
     return UT.SparseWarpMaskDev(pointer(dev_bits), Int32(mask.nwarps), Int32(cld(mask.block_size, 32)))
@@ -91,7 +85,8 @@ CUDA.@device_override @inline function UT.warp_is_active(mask::UT.SparseWarpMask
     wid < mask.nwarps % UInt32 || return false
     word_index = wid >> UInt32(5)
     bit_index = wid & UInt32(31)
-    word = cuda_ldg_nc_u32(mask.ptr + Int(word_index) * 4)
+    # No kernel that asks for warps marks any. As a load of LLVM, and not as assembly, compiler passes know that it only reads
+    word = CUDA.unsafe_cached_load(mask.ptr + Int(word_index) * 4, 1, Val(4))
     return ((word >> bit_index) & one(UInt32)) != zero(UInt32)
 end
 

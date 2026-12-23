@@ -234,6 +234,23 @@ end
 @inline division_hints() = (; codegen = :nvvm, prec_div = approximates_math() ? 0 : nothing)
 @inline math_hints() = (; division_hints()..., math_diet = approximates_math() ? :sfu_diet_keep_pow : :exact_0ulp)
 
+"""
+$(SIGNATURES)
+
+The backend for one kernel that does the work of kernels with `backends`, and for each of them the accuracy with which
+[`with_accuracy`](@ref) has to call it there, so that all results have the same bits as those of the separate kernels.
+Returns `nothing` if there is no such backend.
+"""
+join_backends(backends...) = allequal(backends) ? (first(backends), map(_ -> Val(nothing), backends)) : nothing
+
+"""
+$(SIGNATURES)
+
+`f(args...)` inside of a kernel, with divisions, roots and functions of another accuracy than the rest of the kernel.
+Only [`join_backends`](@ref) makes an `accuracy`. Types can't be among `args`.
+"""
+@inline with_accuracy(f, accuracy, args...) = f(args...)
+
 @inline function validate_maxregs(maxregs)
     if maxregs !== nothing
         (maxregs isa Integer && !(maxregs isa Bool) && maxregs > 0) ||
