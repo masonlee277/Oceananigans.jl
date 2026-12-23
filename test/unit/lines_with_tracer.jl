@@ -215,7 +215,9 @@ for arch in archs, FT in (Float32,)
 
     # A step of a model isn't recorded as a graph if a time series could hide somewhere in its type
     @testset "A model with lines can be recorded [$(typeof(arch)), $FT]" begin
-        @test !Oceananigans.OutputReaders.has_field_time_series(typeof(scheme_with_lines(grid)))
+        could_hide_a_time_series = Oceananigans.OutputReaders.has_field_time_series
+        @test !could_hide_a_time_series(typeof(scheme_with_lines(grid)))
+        @test could_hide_a_time_series(typeof(Ref{Any}(1)))         # as the guard once was
     end
 
     @testset "Old lines are never believed [$(typeof(arch)), $FT]" begin

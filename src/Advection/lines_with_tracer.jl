@@ -52,21 +52,23 @@ end
 # about its launches when it is recorded. (The values must not change between limiter and fluxes, with or without lines.)
 @enum LinesState OLD MARKED CURRENT
 
-mutable struct LinesOwner
+# It keeps the field and not its `objectid`, which another field could get once this one is collected. As a `DeviceRuntimeObject`
+# it is left out when a model is searched for time series. Otherwise one could hide behind `Any`, and no step would be recorded.
+mutable struct LinesOwner <: Utils.DeviceRuntimeObject
     state :: LinesState
-    field :: UInt      # its `objectid`. (With the field itself, of any type, a step of the model wouldn't be recorded as a graph)
+    field :: Any
 end
 
 @inline forget_lines!(::Nothing) = nothing
-@inline forget_lines!(lines) = (lines.owner.state = OLD; nothing)
+@inline forget_lines!(lines) = (lines.owner.state = OLD; lines.owner.field = nothing)
 @inline are_current(::Nothing, field) = false
-@inline are_current(lines, field) = lines.owner.state === CURRENT && lines.owner.field === objectid(field)
+@inline are_current(lines, field) = lines.owner.state === CURRENT && lines.owner.field === field
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
     zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
     bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
-    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), LinesOwner(OLD, zero(UInt)))
+    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), LinesOwner(OLD, nothing))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
@@ -460,7 +462,7 @@ function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, g
                 workgroup = Val((LINE_LENGTH, 8)))
         warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
                          _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
-        lines[n].owner.state, lines[n].owner.field = MARKED, objectid(fields[n])
+        lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
     end
     launch!(arch, grid, KernelParameters((size(grid, 1) + 2 + size(grid, 2), 2, size(grid, 3)), (0, 0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields)
     launch!(arch, grid, column_parameters(parameters), _compute_limiter_unless_lines_are_visited!, limiters, grid, schemes, fields, counts)
