@@ -13,6 +13,12 @@ using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_inte
                           with_l2_persistence,
                           supports_warp_compaction, warp_ballot, atomic_increment!
 
+@kernel function _add_each_array_once!(out, once)
+    i = @index(Global)
+    (; a, others) = Utils.each_array_once(once)
+    @inbounds out[i] = a[i] + 10 * others[1][i] + 100 * others[2].arrays[1][i] + 1000 * others[2].arrays[2][i]
+end
+
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
     @inbounds out[i] = f(coords[i]...)
@@ -349,6 +355,26 @@ end
             adapted = @inferred Adapt.adapt(Array, s)
             @test adapted[2] == s[2]
         end
+    end
+
+    @testset "ArraysOnce [$(summary(arch))]" for arch in archs
+        a, b = on_architecture(arch, [1, 2, 3]), on_architecture(arch, [4, 5, 6])
+        equal_to_a = on_architecture(arch, [1, 2, 3])
+        x = (; a, others = (b, SumOfArrays{2}(a, equal_to_a), 0.5, nothing))
+
+        for_kernels(x) = arch isa CPU ? adapt(Array, x) : convert_to_device(arch, x) # nothing is converted for a CPU
+        once = for_kernels(Utils.ArraysOnce(x))
+        @test once isa Utils.ArraysOnce{(1, 2, 1, 4)} # the same array, not equal numbers
+        @test Utils.each_array_once(once) === once.x
+        @test for_kernels(once) === once
+        @test Utils.each_array_once(Utils.ArraysOnce(x)) === x
+
+        out = on_architecture(arch, zeros(Int, 3))
+        grid = RectilinearGrid(arch, size = 3, x = (0, 1), topology = (Periodic, Flat, Flat))
+        launch!(arch, grid, (3,), _add_each_array_once!, out, Utils.ArraysOnce(x))
+        @test Array(out) == [1141, 2252, 3363]
+
+        @test for_kernels(Utils.ArraysOnce((1, nothing))) === Utils.ArraysOnce{(), Tuple{Int, Nothing}}((1, nothing))
     end
 
     @testset "Launching over an active cells map [$(summary(arch))]" for arch in archs
