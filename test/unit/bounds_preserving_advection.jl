@@ -11,6 +11,7 @@ using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, Expli
 using Oceananigans.Operators: Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ
 using Oceananigans.Utils: SumOfArrays
 using KernelAbstractions: @kernel, @index
+using KernelInterface: KernelInterface
 using Random
 
 function periodic_advection_setup(order, bounds, N; maximum_courant_number=5//18)
@@ -447,11 +448,61 @@ end
                     @test all(isfinite, Array(interior(G_top_batched[2]))[:, :, 2:7])
                     Oceananigans.Utils.launch!(arch, flat_top, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
                                                G_top_batched, flat_top, (wide_bounded_top, unbounded_top),
-                                               1, U_top.u, U_top.v, U_top.w, nothing, (c_nan, c_nan), Val(1), Val(false))
+                                               1, U_top.u, U_top.v, U_top.w, nothing, (c_nan, c_nan), Val(1), Val(false), nothing)
                     @test all(isfinite, Array(interior(G_top_batched[1]))[:, :, 2:7])
                     @test all(isfinite, Array(interior(G_top_batched[2]))[:, :, 2:7])
                 end
             end
+        end
+
+        @testset "Values at faces in x from the neighbor thread [$(typeof(arch)), $FT]" begin
+            dev = Oceananigans.Architectures.device(arch)
+            W = KernelInterface.sub_group_size(dev)
+            levels = Oceananigans.Advection.levels_ahead
+            # each thread has one tracer on one level, and is found again by both
+            for k₀ in (1, 9, 17), thread in 1:4levels
+                n, k = Oceananigans.Advection.eastern_task(thread, k₀)
+                @test Oceananigans.Advection.eastern_thread(n, k, k₀) == thread
+            end
+
+            # (a number of levels that isn't a multiple of those that are computed ahead)
+            row = RectilinearGrid(arch, FT; size=(2W, 5, 13), halo=(5, 5, 5), x=(0, 1), y=(0, 1), z=(0, 1))
+            U = (u = XFaceField(row), v = YFaceField(row), w = ZFaceField(row))
+            set!(U.u, (x, y, z) -> sin(6π * x + 9 * z) + 0.2)
+            set!(U.v, (x, y, z) -> cos(2π * x) * sin(2π * y))
+            set!(U.w, (x, y, z) -> sin(π * z) * sin(2π * x))
+            tracers = ntuple(n -> CenterField(row), 4)
+            foreach((n, c) -> set!(c, (x, y, z) -> max(0, sin(2π * n * x + 5 * z) * cos(2π * y))), 1:4, tracers)
+            foreach(fill_halo_regions!, (U..., tracers...))
+            time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl=FT(0.5))
+            time_discretization.Δt[] = FT(0.05)
+            schemes = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization), row), 4)
+            update_bounds_preserving_limiters!(schemes, row, tracers)
+
+            function divergences(K, x_faces)
+                Gs = ntuple(_ -> CenterField(row), K)
+                Oceananigans.Utils.launch!(arch, row, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
+                                           Gs, row, schemes[1:K], 1, U.u, U.v, U.w, nothing, tracers[1:K], Val(-1), Val(false), x_faces;
+                                           workgroup=Val((W, 1)))
+                return map(G -> Array(interior(G)), Gs)
+            end
+            for K in 1:min(4, W ÷ levels)
+                shared, computed = divergences(K, Oceananigans.Advection.SharedXFaces{W}()), divergences(K, nothing)
+                if FT === Float32 && arch isa CPU
+                    # compilers for processors choose themselves which products and sums of Float32 they round together
+                    @test all(map((G₁, G₂) -> maximum(abs, G₁ - G₂) ≤ 4 * eps(maximum(abs, G₂)), shared, computed))
+                else
+                    @test shared == computed
+                end
+            end
+
+            # only where every warp is full, and all tracers have arrays of the same type
+            shared(grid, workgroup, K) = Oceananigans.Advection.shared_x_faces(arch, grid, workgroup, schemes[1:K], tracers[1:K])
+            @test isnothing(shared(row, nothing, 1))
+            @test isnothing(shared(row, Val((W, 1)), 1)) == (W < levels)
+            narrow = RectilinearGrid(arch, FT; size=(W + 1, 5, 13), halo=(5, 5, 5), extent=(1, 1, 1))
+            @test isnothing(shared(narrow, Val((W, 1)), 1))
+            @test isnothing(Oceananigans.Advection.shared_x_faces(arch, row, Val((W, 1)), (schemes[1], schemes[1]), (tracers[1], U.u)))
         end
 
         @testset "Batched K-scalar divergence, limiters, and bottom/top halos [$(typeof(arch)), $FT]" begin
@@ -560,7 +611,7 @@ end
 
             # Direct parity check of the 1-pass :xy z-streaming kernel (shared-w and distinct-w)
             Oceananigans.Utils.launch!(arch, grid, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
-                                       Gs_got, grid, s_mix, ρ, U.u, U.v, U.w, ws_dist, cs[1:3], Val(-1), Val(false))
+                                       Gs_got, grid, s_mix, ρ, U.u, U.v, U.w, ws_dist, cs[1:3], Val(-1), Val(false), nothing)
             for n in 1:3
                 ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
                 scale = max(maximum(abs, ref), one(FT))
@@ -571,7 +622,7 @@ end
                 Oceananigans.Utils.launch!(arch, grid, :xyz, _test_ref_rho_div!, Gs_ref[n], grid, s_bp[n], ρ, U_eff, cs[n])
             end
             Oceananigans.Utils.launch!(arch, grid, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
-                                       Gs_got, grid, s_bp[1:3], ρ, U.u, U.v, U.w, wˢ₁, cs[1:3], Val(-1), Val(false))
+                                       Gs_got, grid, s_bp[1:3], ρ, U.u, U.v, U.w, wˢ₁, cs[1:3], Val(-1), Val(false), nothing)
             for n in 1:3
                 ref = Array(interior(Gs_ref[n])); got = Array(interior(Gs_got[n]))
                 scale = max(maximum(abs, ref), one(FT))
