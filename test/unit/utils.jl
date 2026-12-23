@@ -11,7 +11,7 @@ using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_inte
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, atomic_increment!
+                          supports_warp_compaction, warp_ballot, atomic_increment!, count_active_warps, list_active_warps!
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -1908,6 +1908,16 @@ end
         counter = Int32[0]
         @test atomic_increment!(counter) === Int32(1)
         @test counter[1] === Int32(1)
+
+        # The warps of a group get their entries with one addition. The fourth lies outside of the grid.
+        masks, counter, list = UInt32[0x1, 0x0, 0x3, 0x7], Int32[2], zeros(UInt32, 6)
+        @test count_active_warps(masks, 1:4) == 3
+        last_slot = atomic_increment!(counter, count_active_warps(masks, 1:3))
+        @test last_slot === counter[1] === Int32(4)
+        list_active_warps!((warp, mask) -> UInt32(16warp) | mask, list, last_slot, masks, 1:3)
+        @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
+        list_active_warps!((warp, mask) -> error("No warp has work"), list, Int32(4), zeros(UInt32, 4), 1:4)
+        @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
 
         for arch in archs
             if supports_warp_compaction(arch)

@@ -38,7 +38,7 @@ warp_ballot(true), warp_ballot(false)
 """
 $(TYPEDSIGNATURES)
 
-Atomically increment `counter[1]` by one and return the incremented 1-based value.
+Atomically add `n`, one by default, to `counter[1]` and return the new value.
 Other memory accesses are not ordered relative to the increment. A thread that uses the value to read what
 another one wrote before its increment, in the same launch, needs `@atomic` with the default ordering instead.
 
@@ -46,10 +46,57 @@ another one wrote before its increment, in the same launch, needs `@atomic` with
 using Oceananigans.Utils: atomic_increment!
 
 counter = Int32[0]
-atomic_increment!(counter), counter[1]
+atomic_increment!(counter), atomic_increment!(counter, 3), counter[1]
 
 # output
-(1, 1)
+(1, 4, 4)
 ```
 """
-@inline atomic_increment!(counter) = @inbounds @atomic :monotonic counter[1] += one(eltype(counter))
+@inline atomic_increment!(counter, n=1) = @inbounds @atomic :monotonic counter[1] += convert(eltype(counter), n)
+
+#####
+##### Lists of the warps that have work
+#####
+##### A kernel over a grid of 32-lane warps lists those that a second kernel has to visit. A workgroup adds its warps to the
+##### counter together: each warp leaves its mask (`warp_ballot`) in `@localmem`, and after a `@synchronize()` one thread
+##### reserves entries for all of them and writes them. With one addition per warp, every warp waits for memory once more.
+#####
+
+"The number of the `warps` of a workgroup, a range, whose mask isn't zero"
+@inline function count_active_warps(masks, warps)
+    active = 0
+    for warp in warps
+        active += (@inbounds masks[warp]) != zero(UInt32)
+    end
+    return active
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Write `entry(warp, mask)` into `list` for each of the `warps` of a workgroup, a range, whose mask isn't zero. The last of these
+entries gets the slot `last_slot`, which `atomic_increment!(counter, count_active_warps(masks, warps))` returned.
+
+```jldoctest
+using Oceananigans.Utils: atomic_increment!, count_active_warps, list_active_warps!
+
+masks, counter, list = UInt32[0x1, 0x0, 0x3, 0x7], Int32[2], zeros(UInt32, 5)
+last_slot = atomic_increment!(counter, count_active_warps(masks, 1:3))
+list_active_warps!((warp, mask) -> UInt32(warp), list, last_slot, masks, 1:3)
+Int.(list), Int(counter[1])
+
+# output
+([0, 0, 1, 3, 0], 4)
+```
+"""
+@inline function list_active_warps!(entry::F, list, last_slot, masks, warps) where F
+    slot = last_slot - count_active_warps(masks, warps)
+    for warp in warps
+        mask = @inbounds masks[warp]
+        if mask != zero(UInt32)
+            slot += 1
+            @inbounds list[slot] = entry(warp, mask)
+        end
+    end
+    return nothing
+end
