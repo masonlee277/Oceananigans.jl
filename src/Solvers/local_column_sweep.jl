@@ -23,6 +23,54 @@ Base.@propagate_inbounds Base.getindex(column::ColumnScratch, i, j, k) = column.
 Base.@propagate_inbounds Base.setindex!(column::ColumnScratch, v, i, j, k) = column.memory[column.lane, k, column.slot] = v
 
 """
+    SplitScratch{K, D}(memory)
+
+Scratch of which only a part is in local memory: the ratios of all levels, and the partial solutions of levels 1 to `K`. Those above
+wait in the arrays of the solution, where the final values go anyway. On the way down they are loaded `D` levels at a time, one round ahead.
+"""
+struct SplitScratch{K, D, M}
+    memory :: M # (lane, number of the column)
+end
+
+SplitScratch{K, D}(memory) where {K, D} = SplitScratch{K, D, typeof(memory)}(memory)
+
+# The first levels of a partial solution of a `SplitScratch`, behind `before` other numbers of the column
+struct LowerLevels{T, M <: AbstractArray{T}} <: AbstractArray{T, 3}
+    memory :: M
+    lane :: Int
+    before :: Int
+end
+
+Base.size(column::LowerLevels) = (1, 1, size(column.memory, 2) - column.before)
+Base.@propagate_inbounds Base.getindex(column::LowerLevels, i, j, k) = column.memory[column.lane, column.before + k]
+Base.@propagate_inbounds Base.setindex!(column::LowerLevels, v, i, j, k) = column.memory[column.lane, column.before + k] = v
+
+# All levels of it
+struct SplitColumn{K, T, L <: AbstractArray{T, 3}, A} <: AbstractArray{T, 3}
+    lower :: L
+    solution :: A
+end
+
+SplitColumn{K}(lower::AbstractArray{T, 3}, solution) where {K, T} = SplitColumn{K, T, typeof(lower), typeof(solution)}(lower, solution)
+
+Base.size(column::SplitColumn) = size(column.solution)
+Base.@propagate_inbounds Base.getindex(column::SplitColumn{K}, i, j, k) where K = k ≤ K ? column.lower[i, j, k] : column.solution[i, j, k]
+Base.@propagate_inbounds Base.setindex!(column::SplitColumn{K}, v, i, j, k) where K = k ≤ K ? (column.lower[i, j, k] = v) : (column.solution[i, j, k] = v)
+
+# The ratios and the partial solutions of a column. `scratch` is a `SplitScratch`, or an array `(lane, level, slot)` for all of them
+@inline scratch_columns(memory::AbstractArray, lane, ϕ, Nz) =
+    ColumnScratch(memory, lane, 1), ϕ isa Tuple ? ntuple(n -> ColumnScratch(memory, lane, n + 1), Val(length(ϕ))) : ColumnScratch(memory, lane, 2)
+
+@inline scratch_columns(scratch::SplitScratch{K}, lane, ϕ, Nz) where K =
+    LowerLevels(scratch.memory, lane, 0), map((lower, ϕ) -> SplitColumn{K}(lower, ϕ), lower_levels(scratch, lane, ϕ, Nz), ϕ)
+
+@inline scratch_columns(scratch::SplitScratch{K}, lane, ϕ::AbstractArray, Nz) where K =
+    LowerLevels(scratch.memory, lane, 0), SplitColumn{K}(lower_levels(scratch, lane, ϕ, Nz), ϕ)
+
+@inline lower_levels(scratch::SplitScratch, lane, ϕ::AbstractArray, Nz) = LowerLevels(scratch.memory, lane, Nz)
+@inline lower_levels(scratch::SplitScratch{K}, lane, ϕ::Tuple, Nz) where K = ntuple(n -> LowerLevels(scratch.memory, lane, Nz + (n - 1) * K), Val(length(ϕ)))
+
+"""
     local_scratch_size(arch)
 
 The number of bytes that `@localmem` can have in a kernel on `arch`, or 0 if column sweeps on `arch` should
@@ -44,6 +92,44 @@ function column_scratch_width(arch, grid, slots, Nz = size(grid, 3))
     bytes == 0 && return nothing
     width = KernelInterface.sub_group_size(device(arch))
     return width ≤ size(grid, 1) && width * Nz * slots * sizeof(eltype(grid)) ≤ bytes ? width : nothing
+end
+
+"""
+    groups_beside_each_other(arch, width, bytes, registers = 0)
+
+How many workgroups of `width` work items, with `bytes` of local memory each, run on one processor of `arch` at the same time, or `nothing`
+if that isn't known. `registers` are those of one work item in the finished kernel, 0 for as few as you like.
+"""
+groups_beside_each_other(arch, width, bytes, registers = 0) = nothing
+
+# Levels of partial solutions that are loaded together on the way down
+levels_per_block_down(arch) = 8
+
+"""
+    levels_in_local_memory(arch, grid, width, fields, registers = 0)
+
+Up to which level the partial solutions of `fields` arrays with the same matrix stay in local memory, so that more groups of `width`
+columns run beside each other than with all of them there. `nothing` if there wouldn't be more.
+
+At least about two thirds of a column's numbers stay. In times of an H100 with 100 levels, sending a third away paid, with 12 in place
+of 8 groups for one array and 5 in place of 3 for four, and sending 45 % away lost some of it again: each of these numbers is stored to
+and loaded from global memory once more.
+"""
+function levels_in_local_memory(arch, grid, width, fields, registers = 0)
+    FT, Nz, D = eltype(grid), size(grid, 3), levels_per_block_down(arch)
+    groups(numbers) = groups_beside_each_other(arch, width, width * numbers * sizeof(FT), registers)
+    all_numbers = Nz * (1 + fields)
+    groups_with_all = groups(all_numbers)
+    isnothing(groups_with_all) && return nothing
+    most = groups(cld(2all_numbers, 3))
+    most > groups_with_all || return nothing
+    # whole blocks go away, so the sweep needs no other loop for what is left of one
+    return findfirst_level(K -> groups(Nz + fields * K) ≥ most, (Nz - 1 - D):-D:1)
+end
+
+function findfirst_level(fits, levels)
+    n = findfirst(fits, levels)
+    return isnothing(n) ? nothing : levels[n]
 end
 
 #####
@@ -227,9 +313,8 @@ end
 end
 
 # Solve the systems `columns` of column `(i, j)` for `ϕ`, an array or a tuple of arrays, with the rows of `B` levels at a time
-@inline function solve_column_locally!(i, j, grid, ϕ, columns, memory, lane, ::Val{Nz}, ::Val{B}) where {Nz, B}
-    t = ColumnScratch(memory, lane, 1)
-    ϕ★ = ϕ isa Tuple ? ntuple(n -> ColumnScratch(memory, lane, n + 1), Val(length(ϕ))) : ColumnScratch(memory, lane, 2)
+@inline function solve_column_locally!(i, j, grid, ϕ, columns, scratch, lane, ::Val{Nz}, ::Val{B}) where {Nz, B}
+    t, ϕ★ = scratch_columns(scratch, lane, ϕ, Nz)
 
     (β, f¹), state = first_row(i, j, grid, columns)
     ϕ⁻ = store_level!(i, j, 1, ϕ★, divide(f¹, β))
@@ -246,9 +331,39 @@ end
     rows, _ = next_rows(i, j, k, grid, columns, state, Val(top_levels), Val(true))
     _, ϕ⁺ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
     store_level!(i, j, N, ϕ, ϕ⁺)
+    sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Val(Nz))
+    return nothing
+end
 
+@inline function sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Nz)
     for k = (N - 1):-1:1
         ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
+    end
+    return nothing
+end
+
+# The partial solutions of levels `k` to `k - D + 1` from the arrays of the solution
+@inline load_downwards(i, j, k, ϕ, ::Val{D}) where D = ntuple(m -> (Base.@_inline_meta; read_level(i, j, k - m + 1, ϕ)), Val(D))
+
+@inline substitute_levels!(i, j, k, ϕ, t, ::Tuple{}, ϕ⁺) = ϕ⁺
+
+@inline function substitute_levels!(i, j, k, ϕ, t, ϕ★::Tuple, ϕ⁺)
+    ϕ⁺ = store_level!(i, j, k, ϕ, substitute(first(ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
+    return substitute_levels!(i, j, k - 1, ϕ, t, Base.tail(ϕ★), ϕ⁺)
+end
+
+@inline function sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch::SplitScratch{K, D}, lane, ::Val{Nz}) where {K, D, Nz}
+    k = N - 1
+    next_levels = load_downwards(i, j, k, ϕ, Val(D))
+    for _ in 1:((Nz - 1 - K) ÷ D)
+        levels = next_levels
+        next_levels = load_downwards(i, j, max(k - D, K + D), ϕ, Val(D)) # in the last round nobody needs them: the same ones once more
+        ϕ⁺ = substitute_levels!(i, j, k, ϕ, t, levels, ϕ⁺)
+        k -= D
+    end
+    lower = lower_levels(scratch, lane, ϕ, Nz)
+    for k = K:-1:1
+        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, lower), read_level(i, j, k + 1, t), ϕ⁺))
     end
     return nothing
 end
@@ -260,31 +375,36 @@ Return `systems` as a tuple. Systems that have arguments in common can be of ano
 """
 @inline tuple_of_systems(systems::Tuple) = systems
 
-@inline solve_nth_column!(n, i, j, grid, ϕ::Tuple{Any}, systems::Tuple{Any}, memory, lane, sizes...) =
-    solve_column_locally!(i, j, grid, first(ϕ), first(systems), memory, lane, sizes...)
+@inline solve_nth_column!(n, i, j, grid, ϕ::Tuple{Any}, systems::Tuple{Any}, scratch, lane, sizes...) =
+    solve_column_locally!(i, j, grid, first(ϕ), first(systems), scratch, lane, sizes...)
 
-@inline function solve_nth_column!(n, i, j, grid, ϕ::Tuple, systems::Tuple, memory, lane, sizes...)
+@inline function solve_nth_column!(n, i, j, grid, ϕ::Tuple, systems::Tuple, scratch, lane, sizes...)
     if n == 1
-        solve_column_locally!(i, j, grid, first(ϕ), first(systems), memory, lane, sizes...)
+        solve_column_locally!(i, j, grid, first(ϕ), first(systems), scratch, lane, sizes...)
     else
-        solve_nth_column!(n - 1, i, j, grid, Base.tail(ϕ), Base.tail(systems), memory, lane, sizes...)
+        solve_nth_column!(n - 1, i, j, grid, Base.tail(ϕ), Base.tail(systems), scratch, lane, sizes...)
     end
     return nothing
 end
 
+# What a workgroup of `W` columns has in local memory: `S` is a number of slots for all levels, or `(fields, K, D)` for a `SplitScratch`
+@inline scratch_size(W, Nz, S::Int) = (W, Nz, S)
+@inline scratch_size(W, Nz, (fields, K, D)::Tuple) = (W, Nz + fields * K)
+@inline as_scratch(memory, ::Val{S}) where S = S isa Int ? memory : SplitScratch{S[2], S[3]}(memory)
+
 @kernel function solve_tridiagonal_columns_locally!(ϕ, columns, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
     i, j = @index(Global, NTuple)
     lane = @index(Local, Linear)
-    memory = @localmem eltype(grid) (W, Nz, S)
-    solve_column_locally!(i, j, grid, ϕ, columns, memory, lane, Val(Nz), Val(B))
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    solve_column_locally!(i, j, grid, ϕ, columns, as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
 end
 
 # Every workgroup solves one of the systems
 @kernel function solve_batch_of_columns_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
     i, j, n = @index(Global, NTuple)
     lane = @index(Local, Linear)
-    memory = @localmem eltype(grid) (W, Nz, S)
-    solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), memory, lane, Val(Nz), Val(B))
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
 end
 
 # A kernel with compile hints from the caller of `solve_columns_locally!`
@@ -311,23 +431,42 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
     width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
 
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(slots), Val(levels_per_block(arch)); hints)
+    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints)
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints)
     return true
 end
 
-# In groups of `W` columns with `S` numbers per level in local memory, which solve the rows of `B` levels at a time
-function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;)) where {W, S, B}
+splits_scratch() = true
+
+# `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
+# them. With more of them, fewer groups fit, and more levels can stay.
+function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
+    splits_scratch() || return slots
+    arch = child_architecture(architecture(grid))
+    registers = 0
+    while true
+        K = levels_in_local_memory(arch, grid, width, slots - 1, registers)
+        isnothing(K) && return slots
+        scratch = (slots - 1, K, levels_per_block_down(arch))
+        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, launching = Utils.registers_of_launch)
+        isnothing(needed) && return slots
+        K == levels_in_local_memory(arch, grid, width, slots - 1, max(needed, registers)) && return scratch
+        registers = max(needed, registers)
+    end
+end
+
+# In groups of `W` columns with the scratch `S`, see `scratch_size`, which solve the rows of `B` levels at a time
+function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), launching = launch!) where {W, S, B}
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     sizes = (Val(W), Val(Nz), Val(S), Val(B))
-    if length(ϕ) == 1
-        launch!(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
-                first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
+    return if length(ϕ) == 1
+        launching(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
+                  first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
     else
-        launch!(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_batch_of_columns_locally!, hints),
-                ϕ, systems, grid, sizes...; workgroup = Val((W, 1, 1)))
+        launching(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_batch_of_columns_locally!, hints),
+                  ϕ, systems, grid, sizes...; workgroup = Val((W, 1, 1)))
     end
-    return nothing
 end
 
 has_eltype(ϕ, FT) = eltype(ϕ) === FT

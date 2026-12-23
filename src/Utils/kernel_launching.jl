@@ -566,6 +566,22 @@ end
     return nothing
 end
 
+"""
+    registers_of_launch(arch, grid, workspec, kernel!, kernel_args...; workgroup = nothing)
+
+Compile the kernel that [`launch!`](@ref) would run with the same arguments, and return how many 32-bit registers one of its work items
+has, or `nothing` if `arch` doesn't say.
+"""
+function registers_of_launch(arch, grid, workspec, kernel!, kernel_args...; workgroup = nothing)
+    workspec = possibly_load_active_cells_map(grid, workspec isa Symbol ? Val(workspec) : workspec, false)
+    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!, Val(false); workgroup)
+    device_args = Architectures.convert_to_device(arch, kernel_args)
+    launch_args = map(arg -> specialize_for_launch(arg, workgroupsize(loop!), worksize), device_args)
+    return registers_of_kernel(loop!, launch_ndrange(loop!, worksize), launch_args)
+end
+
+registers_of_kernel(loop!, ndrange, launch_args) = nothing
+
 # `:xyz` and `:xy` launch over the corresponding active cells map of `grid`, if it has one
 @inline possibly_load_active_cells_map(grid, workspec, exclude_periphery) = workspec
 

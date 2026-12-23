@@ -85,6 +85,36 @@ function SO.local_scratch_size(::CUDAGPU)
     return Int(CUDA.attribute(CUDA.device(), limit))
 end
 
+# A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
+function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
+    memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)) # all that a processor has
+    by_memory = memory ÷ (bytes + 1024) # the driver takes up to 1 KB of it for each group
+    warps = 4 * min(16, 512 ÷ max(8, 8cld(registers, 8)))
+    return min(by_memory, warps ÷ cld(width, 32))
+end
+
+# As `launch_kernel` of KernelAbstractions, up to the launch
+function UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
+    device_backend, sizes_loop = backend(loop!), KernelAbstractions.sizes_only(loop!)
+    skip, ndrange, workgroup, iterspace = KernelAbstractions.launch_setup(sizes_loop, ndrange, nothing)
+    skip && return nothing
+    mode = KernelAbstractions.select_launch(sizes_loop, workgroup, iterspace, Val(1))
+    context = KernelAbstractions.mkcontext(loop!, ndrange, iterspace, mode; subgroups=KernelAbstractions.kernel_subgroups(loop!))
+    arguments, state = KernelAbstractions.convert_arguments_once(device_backend, launch_args)
+    try
+        arguments = KernelAbstractions.apply_constargs(loop!.f(KernelAbstractions.ConstArgs(), arguments...), arguments)
+        context = KernelAbstractions.convert_arg_with_state(device_backend, context, state)
+        types = KernelAbstractions.converted_argument_types(context, arguments)
+        range = something(ndrange, KernelAbstractions.static_ndrange(loop!))
+        covered = first(KernelAbstractions.expect_coverage(device_backend, mode, range, iterspace, false, Val(1)))
+        kernel = KernelAbstractions.kernel_function_converted(device_backend, loop!.f, covered ? KernelAbstractions.without_bounds_check(types) : types,
+                                                              types, context, arguments; KernelAbstractions.compiler_options(loop!)...)
+        return Int(CUDA.registers(kernel.kern.kernel))
+    finally
+        KernelAbstractions.release_converted_state(device_backend, state)
+    end
+end
+
 function UT.versioninfo_with_gpu(::CUDAGPU)
     gpu_name = CUDA.CuDevice(0) |> CUDA.name
     return "CUDA GPU: $gpu_name"
