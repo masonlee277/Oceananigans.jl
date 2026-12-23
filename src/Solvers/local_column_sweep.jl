@@ -279,10 +279,9 @@ end
     solve_column_locally!(i, j, grid, ϕ, columns, memory, lane, Val(Nz), Val(B))
 end
 
-# Every workgroup solves one of the systems. Those of the same columns are neighbors in the launch, so that they run at the
-# same time and find the arrays that their matrices have in common in the cache.
+# Every workgroup solves one of the systems
 @kernel function solve_batch_of_columns_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
-    i, n, j = @index(Global, NTuple)
+    i, j, n = @index(Global, NTuple)
     lane = @index(Local, Linear)
     memory = @localmem eltype(grid) (W, Nz, S)
     solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), memory, lane, Val(Nz), Val(B))
@@ -317,7 +316,7 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
         launch!(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
                 first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((width, 1)))
     else
-        launch!(arch, grid, (Nx, length(ϕ), Ny), HintedKernel(solve_batch_of_columns_locally!, hints),
+        launch!(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_batch_of_columns_locally!, hints),
                 ϕ, systems, grid, sizes...; workgroup = Val((width, 1, 1)))
     end
     return true

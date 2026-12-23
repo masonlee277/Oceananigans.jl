@@ -306,7 +306,7 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     columns = Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
     sizes = (Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block))
     launch!(arch, grid, :xy, Solvers.solve_tridiagonal_columns_locally!, alone, columns, grid, sizes...; workgroup = Val((4, 1)))
-    launch!(arch, grid, (Nx, 2, Ny), Solvers.solve_batch_of_columns_locally!, (first_of_batch, second_of_batch), (columns, columns), grid,
+    launch!(arch, grid, (Nx, Ny, 2), Solvers.solve_batch_of_columns_locally!, (first_of_batch, second_of_batch), (columns, columns), grid,
             sizes...; workgroup = Val((4, 1, 1)))
 
     return all(solutions -> map(Array, solutions) == map(Array, ϕ), (alone, first_of_batch, second_of_batch))
