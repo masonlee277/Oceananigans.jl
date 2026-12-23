@@ -417,6 +417,10 @@ is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where
 The materialized `scheme` for a tracer that is zero in most of the domain, such as cloud, rain or dye: its limiter and
 its fluxes leave out the lines of cells where they are zero, with the same result. A scheme that this isn't possible
 for, see [`leaves_out_lines`](@ref), comes back as it is.
+
+The tracer's halos have to belong to its values when the limiter is computed. If something changes the tracer after its halos
+were filled, a callback for example, the first halo cells get another limiter than without the lines: it is copied from the
+cell at the other end of a periodic domain, and not computed from the old halo. (Neither of the two is consistent then.)
 """
 with_tracer_lines(scheme, grid) = scheme
 
