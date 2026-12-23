@@ -3,7 +3,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 using KernelAbstractions: KernelAbstractions, @kernel, @index
 using Oceananigans.Architectures: convert_to_device
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
-                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
+                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints, join_backends, with_accuracy,
                           GraphCache, execute_captured!, supports_graphs, invalidate_graph_caches!,
                           without_graph_capture, sync_device!,
                           MultiRegionObject, isregional, apply_regionally!,
@@ -63,6 +63,12 @@ function run_graph_step!(cache, arch, grid, y, x, Δτ, substeps)
         end
     end
     return nothing
+end
+
+@kernel function _divide_twice!(c, d, a, b, accuracy_of_c, accuracy_of_d)
+    i, j, k = @index(Global, NTuple)
+    @inbounds c[i, j, k] = with_accuracy(/, accuracy_of_c, a[i, j, k], b[i, j, k])
+    @inbounds d[i, j, k] = with_accuracy(/, accuracy_of_d, a[i, j, k], b[i, j, k])
 end
 
 @kernel function _hint_div_kernel!(out, a, b)
@@ -1067,6 +1073,14 @@ end
             launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_default, a_ibg, b_ibg)
             launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_hinted, a_ibg, b_ibg; always_inline = false, maxregs = 32)
             @test Array(interior(out_ibg_hinted)) == Array(interior(out_ibg_default))
+
+            # One kernel of two that divide in different ways has the bits of both
+            backends = (dev, with_kernel_hints(dev; prec_div = 0))
+            backend, accuracies = join_backends(backends...)
+            alone, joined = (CenterField(grid), CenterField(grid)), (CenterField(grid), CenterField(grid))
+            foreach((backend, c) -> _hint_div_kernel!(backend)(c, a, b; ndrange = (4, 4, 4)), backends, alone)
+            _divide_twice!(backend)(joined..., a, b, accuracies...; ndrange = (4, 4, 4))
+            @test map(Array ∘ interior, joined) == map(Array ∘ interior, alone)
 
             if arch isa GPU && device(arch) isa CUDA.CUDABackend && CUDA.functional()
                 # Options of the compiler that aren't hints of their own

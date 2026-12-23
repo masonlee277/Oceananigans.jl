@@ -240,6 +240,20 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 # Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
 
+#####
+##### Kernels that divide in different ways as one
+#####
+
+@static if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore.CUDAKernels, :joined_backend)
+    function UT.join_backends(backends::CUDABackend...)
+        allequal(backends) || CUDA.CUDACore.GPUCompiler.is_enabled("F123") || return nothing
+        joined = CUDA.CUDACore.CUDAKernels.joined_backend(backends...)
+        return isnothing(joined) ? nothing : (first(joined), map(Val, last(joined)))
+    end
+
+    CUDA.@device_override @inline UT.with_accuracy(f, accuracy::Val, args...) = CUDA.CUDACore.GPUCompiler.with_math(f, accuracy, args...)
+end
+
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
 const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
 const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
