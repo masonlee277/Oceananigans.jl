@@ -11,7 +11,7 @@ using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_inte
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, atomic_increment!, count_active_warps, list_active_warps!
+                          supports_warp_compaction, warp_ballot, atomic_increment!, count_active_warps, list_active_warps!, list_workgroup_size
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -1918,6 +1918,12 @@ end
         @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
         list_active_warps!((warp, mask) -> error("No warp has work"), list, Int32(4), zeros(UInt32, 4), 1:4)
         @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
+        @test list_workgroup_size(device(CPU())) == 256
+        # As many as an SM has registers for, at most 512
+        for (maxregs, threads) in (64 => 512, 128 => 512, 160 => 256, 255 => 256)
+            @test list_workgroup_size(with_kernel_hints(CUDA.CUDABackend(); maxregs)) == threads
+        end
+        @test list_workgroup_size(CUDA.CUDABackend()) == 256
 
         for arch in archs
             if supports_warp_compaction(arch)

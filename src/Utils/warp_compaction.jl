@@ -100,3 +100,12 @@ Int.(list), Int(counter[1])
     end
     return nothing
 end
+
+"""
+$(TYPEDSIGNATURES)
+
+Return the number of threads in a workgroup of a kernel that visits a list on the device `dev`. Such threads share no data that
+a small group would keep together. They share the kernel's code: the warps of a group start at the same time, and what one of them
+fetches serves the others.
+"""
+list_workgroup_size(dev) = 256
