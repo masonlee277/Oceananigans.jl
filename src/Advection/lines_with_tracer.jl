@@ -2,9 +2,9 @@
 ##### Leave out the lines of cells that hold none of a tracer
 #####
 ##### Cloud, rain, dye or plankton are zero in most of a domain. A line is 32 cells along x, which one warp of a GPU
-##### computes together. Before the limiters of a stage are computed, each line is asked whether it holds anything of a
-##### tracer, and the answer is one bit. Limiters and fluxes read these bits before they load anything, and visit only
-##### the lines where something can happen.
+##### computes together. The kernel that computes the limiter of a tracer learns from the values that it loads anyway which
+##### lines are empty, and leaves their neighbors alone. The fluxes read what it found, one bit per line, before they load
+##### anything, and visit only the lines where something can happen.
 #####
 ##### Which lines can be left out follows from the limiter of a scheme whose lower bound is zero:
 #####
@@ -14,8 +14,8 @@
 #####     to its two ends are zero. The rest of the stencil doesn't matter. (A halo cell
 #####     below or above counts, too.)
 #####
-##### "Zero" are the bits of +0. The kernel that computes the limiter of a tracer finds out which lines are empty, from
-##### the values that it loads anyway. So the bits are as up to date as the limiter, on which the fluxes rely.
+##### "Zero" are the bits of +0. The bits of a line come from the values that the limiter was computed from, so they are as up
+##### to date as the limiter, on which the fluxes rely.
 #####
 
 using KernelAbstractions: @atomic
@@ -23,7 +23,7 @@ using KernelAbstractions: @atomic
 const LINE_LENGTH = 32
 const LevelBits = UInt32
 const LEVELS_PER_WORD = 8sizeof(LevelBits)
-const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
+const LOADED_AHEAD = 8      # levels, a divisor of `LEVELS_PER_WORD`
 
 @inline line_index(i) = (i - 1) >> 5 + 1
 @inline holds_something(c) = reinterpret(Base.uinttype(typeof(c)), c) != 0
@@ -33,7 +33,7 @@ const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
 
 Which lines of $LINE_LENGTH cells along x hold something of a tracer (`occupied`), and which ones its advection can
 reach (`reached`). Bit `k` of the $LEVELS_PER_WORD-bit words of a line stands for level `k`. `counts` has the number
-of lines of each kind.
+of lines that can be reached.
 """
 struct TracerLines{B, H, C, S}
     occupied :: B      # (word, line, row): does the line hold something?
@@ -47,12 +47,14 @@ end
 
 # Lines are only left out if the launches before this one have found them for the same limiter of the same field. The launch
 # that marks the occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
-# them they are OLD. A limiter that is computed without marking makes them OLD, too. With OLD ones the fluxes go in batches
+# them they are OLD. A limiter that is computed without marks makes them OLD, too. With OLD ones the fluxes go in batches
 # and read no bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides
 # about its launches when it is recorded. (The values must not change between limiter and fluxes, with or without lines.)
 @enum LinesState OLD MARKED CURRENT
 
-mutable struct LinesOwner
+# It keeps the field and not its `objectid`, which another field could get once this one is collected. As a `DeviceRuntimeObject`
+# it is left out when a model is searched for time series. Otherwise one could hide behind `Any`, and no step would be recorded.
+mutable struct LinesOwner <: Utils.DeviceRuntimeObject
     state :: LinesState
     field :: Any
 end
@@ -66,7 +68,7 @@ function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
     zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
     bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
-    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), LinesOwner(OLD, nothing))
+    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(1), LinesOwner(OLD, nothing))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
@@ -85,8 +87,21 @@ end
 # Without warps each thread only knows its own cell. `_mark_lines_without_warps!` asks the lines then
 @inline ask_line(value, ::Val{false}) = (holds_something(value), false, false)
 
+# That is only true if a warp has the cells of one line: its first thread the first cell, and its last thread the last one
+@inline function has_one_line(i, ::Val{true})
+    cell = (i - 1) % LINE_LENGTH
+    return (Utils.warp_ballot(cell == 0) == 1) & (Utils.warp_ballot(cell == LINE_LENGTH - 1) == one(UInt32) << (LINE_LENGTH - 1))
+end
+@inline has_one_line(i, ::Val{false}) = true
+
 const NO_BITS = (zero(LevelBits), zero(LevelBits), zero(LevelBits))
 @inline set_bits(words, answers, n) = map(@inline((word, yes) -> word | LevelBits(yes) << n), words, answers)
+
+# The bits of several levels, the first one in bit `n`
+@inline bits_of_levels(words, ::Tuple{}, n) = words
+@inline bits_of_levels(words, answers::Tuple, n) = bits_of_levels(set_bits(words, first(answers), n), Base.tail(answers), n + 1)
+
+@inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
 
 @inline function store_words!(lines, (occupied, first_cell, last_cell), word, line, row)
     @inbounds lines.occupied[word, line, row] = occupied
@@ -97,8 +112,6 @@ end
 
 # Something can also come in through the bottom and the top, where a halo cell holds it
 @inline store_beyond!(lines, below, above, line, row) = (@inbounds lines.beyond[line, row] = LevelBits(below) | LevelBits(above) << 1; nothing)
-
-@inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
 
 @kernel function _mark_lines_without_warps!(lines, c, Nz)
     line, j = @index(Global, NTuple)
@@ -115,6 +128,10 @@ end
     end
     store_beyond!(lines, anything(0), anything(Nz + 1), line, j)
 end
+
+#####
+##### Which lines the advection can reach
+#####
 
 # Beyond a periodic boundary comes the line at the other end. What is beyond any other boundary isn't known, so
 # something may come from there
@@ -147,7 +164,7 @@ end
     return for_each_tracer(f, Base.tail(lines), args...)
 end
 
-@inline reset_counts!(lines) = (@inbounds lines.counts[1] = lines.counts[2] = zero(LevelBits); nothing)
+@inline reset_counts!(lines) = (@inbounds lines.counts[1] = zero(LevelBits); nothing)
 
 @kernel function _find_reached_lines!(lines, grid)
     word, line, row = @index(Global, NTuple)
@@ -160,13 +177,11 @@ counted_rows(grid) = size(grid, 2) < 256 ? 1 : 8
 counted_lines(grid) = cld(size(grid, 2), counted_rows(grid)) * (size(grid, 1) ÷ LINE_LENGTH) * size(grid, 3)
 
 @inline function count_lines!(row, lines)
-    occupied = reached = zero(LevelBits)
-    for line in axes(lines.occupied, 2), word in axes(lines.occupied, 1)
-        occupied += count_ones(@inbounds lines.occupied[word, line, row]) % LevelBits
+    reached = zero(LevelBits)
+    for line in axes(lines.reached, 2), word in axes(lines.reached, 1)
         reached += count_ones(@inbounds lines.reached[word, line, row]) % LevelBits
     end
-    @inbounds @atomic lines.counts[1] += occupied
-    @inbounds @atomic lines.counts[2] += reached
+    @inbounds @atomic lines.counts[1] += reached
     return nothing
 end
 
@@ -197,13 +212,13 @@ end
 #####
 
 # Of each launch, one form runs and the other one returns at once. Visiting takes less time as long as no more than this
-# share of the lines has something to do
-@inline most_lines(::Val{OCCUPIED}) = 60        # percent
-@inline most_lines(::Val{REACHED}) = 75
-@inline total_count(::Tuple{}, ::Val) = 0
-@inline total_count(counts::Tuple, ::Val{kind}) where kind = Int(@inbounds first(counts)[kind]) + total_count(Base.tail(counts), Val(kind))
-@inline visit_lines(counts::NTuple{K, Any}, kind::Val, grid) where K =
-    100 * total_count(counts, kind) <= most_lines(kind) * K * counted_lines(grid)
+# share of the lines can be reached. (On an H100 a batch of 2 to 4 costs 2.6 to 2.9 per tracer, a batch of one 3.5, and a
+# visit 0.4 + 2.8 times the share.) So a tracer that is alone always visits its lines
+const MOST_LINES = 75        # percent
+@inline total_count(::Tuple{}) = 0
+@inline total_count(counts::Tuple) = Int(@inbounds first(counts)[1]) + total_count(Base.tail(counts))
+@inline visit_lines(counts::NTuple{1, Any}, grid) = true
+@inline visit_lines(counts::NTuple{K, Any}, grid) where K = 100 * total_count(counts) <= MOST_LINES * K * counted_lines(grid)
 
 #####
 ##### Visit the levels of a line whose bit is set
@@ -292,7 +307,7 @@ end
 
 @kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
-    if visit_lines(counts, Val(REACHED), grid)
+    if visit_lines(counts, grid)
         line = line_index(i)
         for k in 1:size(grid, 3)
             is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
@@ -308,43 +323,54 @@ end
 #####
 ##### The limiter, which finds the empty lines
 #####
-##### A warp goes up its line of columns and keeps the values of five levels. Each new value is that of the level after
-##### next, and with it the warp learns whether that line is empty, long before it gets there. In an empty line the limiter
-##### is zero, and none of its neighbors is loaded. If too many lines are occupied, a batch computes the limiter, and this
-##### kernel only looks which lines are empty. The counts that choose are those of the stage before.
+##### A warp goes up its line of columns. It loads the values of `LOADED_AHEAD` levels at once, waits for them once, and learns
+##### from each which of these lines are empty. There the limiter is zero, and no neighbor is loaded.
 #####
 
-@kernel function _limit_and_mark!(θ, grid, scheme, c, lines, counts, warps)
+# (functions and no closures in the kernel, because it assigns `values` again)
+@inline first_values(values, ::Val{N}) where N = ntuple(n -> @inbounds(values[n]), Val(N))
+@inline load_levels(c, i, j, k, last, ::Val{N}) where N = ntuple(n -> @inbounds(c[i, j, min(k + n - 1, last)]), Val(N))
+@inline ask_lines(values, warps, ::Val{N}) where N = ntuple(n -> ask_line(@inbounds(values[n + 2]), warps), Val(N))
+
+@kernel function _limit_and_mark!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
     line = line_index(i)
-    computes = visit_lines(counts, Val(OCCUPIED), grid)
-    stores = warps === Val(true) && (i - 1) % LINE_LENGTH == 0
+    # In groups of another shape no thread might store bits for some lines. Then each one says that something is everywhere
+    one_line = has_one_line(i, warps)
+    stores = warps === Val(true) && ((i - 1) % LINE_LENGTH == 0 || !one_line)
+    everywhere = ifelse(one_line, zero(LevelBits), ~zero(LevelBits))
 
-    ψ = @inbounds (c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2], c[i, j, 3])      # of the levels k - 2 to k + 2
+    ψ = @inbounds (c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2])       # two levels below the next block, and its first two
     below = first(ask_line(ψ[2], warps))
-    here, next, second_next = ask_line(ψ[3], warps), ask_line(ψ[4], warps), ask_line(ψ[5], warps)
 
     for word in 1:cld(Nz, LEVELS_PER_WORD)
         k₁, k₂ = first_and_last_level(word, Nz)
         words = NO_BITS
-        for k in k₁:k₂
-            new = @inbounds c[i, j, k + 3]
-            words = set_bits(words, here, k - k₁)
-            if computes
-                @inbounds θ[i, j, k] = first(here) ? bounds_preserving_limiter(i, j, k, grid, scheme, c, ψ) : zero(grid)
+        for block in 0:(k₂ - k₁) ÷ ahead
+            k₀ = k₁ + ahead * block
+            values = (ψ..., load_levels(c, i, j, k₀ + 2, Nz + 3, Val(ahead))...)      # of the levels k₀ - 2 to k₀ + ahead + 1
+            words = bits_of_levels(words, ask_lines(values, warps, Val(ahead)), k₀ - k₁)
+            occupied = first(words) >> (k₀ - k₁)
+            for k in k₀:min(k₀ + ahead - 1, k₂)
+                @inbounds θ[i, j, k] = occupied & 1 != 0 ? bounds_preserving_limiter(i, j, k, grid, scheme, c, first_values(values, Val(5))) : zero(grid)
+                occupied >>= 1
+                values = (Base.tail(values)..., zero(grid))
             end
-            ψ = (Base.tail(ψ)..., new)
-            here, next, second_next = next, second_next, ask_line(new, warps)
+            ψ = first_values(values, Val(4))
         end
-        stores && store_words!(lines, words, word, line, j)
+        inside = ~zero(LevelBits) >> (LEVELS_PER_WORD - 1 - (k₂ - k₁))      # the last block can end above the last level
+        stores && store_words!(lines, map(bits -> (bits | everywhere) & inside, words), word, line, j)
     end
-    stores && store_beyond!(lines, below, first(here), line, j)
+    above = first(ask_line(ψ[3], warps))
+    stores && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
 end
 
-# The limiter of the first halo cells beside the interior: in two rows, with their corners, and in two columns between them
-@inline halo_column(n, side, grid, ::Val{:rows})    = n - 1, ifelse(side == 1, 0, size(grid, 2) + 1)
-@inline halo_column(n, side, grid, ::Val{:columns}) = ifelse(side == 1, 0, size(grid, 1) + 1), n
+# The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column
+@inline function rim_column(n, side, grid)
+    Nx, Ny = size(grid, 1), size(grid, 2)
+    return n <= Nx + 2 ? (n - 1, ifelse(side == 1, 0, Ny + 1)) : (ifelse(side == 1, 0, Nx + 1), n - Nx - 2)
+end
 
 @inline limit_halo_cell!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}) = nothing
 @inline function limit_halo_cell!(i, j, k, grid, limiters::Tuple, schemes::Tuple, fields::Tuple)
@@ -352,13 +378,28 @@ end
     return limit_halo_cell!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields))
 end
 
-@kernel function _limit_halo_cells!(limiters, grid, schemes, fields, which::Val)
-    n, side = @index(Global, NTuple)
-    i, j = halo_column(n, side, grid, which)
-    for k in 1:size(grid, 3)
-        limit_halo_cell!(i, j, k, grid, limiters, schemes, fields)
-    end
+@kernel function _limit_halo_cells!(limiters, grid, schemes, fields)
+    n, side, k = @index(Global, NTuple)
+    i, j = rim_column(n, side, grid)
+    limit_halo_cell!(i, j, k, grid, limiters, schemes, fields)
 end
+
+# In periodic directions the limiter of a halo cell is that of the cell at the other end, whose stencil has the same values
+@inline copy_halo_cell!(i, j, i′, j′, k, ::Tuple{}) = nothing
+@inline function copy_halo_cell!(i, j, i′, j′, k, limiters::Tuple)
+    @inbounds first(limiters)[i, j, k] = first(limiters)[i′, j′, k]
+    return copy_halo_cell!(i, j, i′, j′, k, Base.tail(limiters))
+end
+
+@kernel function _copy_limiter_to_halo_cells!(limiters, grid)
+    n, side, k = @index(Global, NTuple)
+    i, j = rim_column(n, side, grid)
+    copy_halo_cell!(i, j, first(beside(i, size(grid, 1), Periodic)), first(beside(j, size(grid, 2), Periodic)), k, limiters)
+end
+
+# (what a cell on an immersed boundary extrapolates from depends on the boundary, too)
+is_periodic_horizontally(grid) = false
+is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where FT = true
 
 #####
 ##### Launches
@@ -425,28 +466,35 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
         launch!(arch, grid, :xy, _visit_flux_divergence!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
                 offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
     end
-    launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
-            offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
+    K > 1 && launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
+                     offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
     foreach(forget_lines!, lines)
     return nothing
 end
 
-column_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:2], O[1:2])
+const GROUP_OF_LINES = Val((LINE_LENGTH, 8))      # a warp has the cells of one line
 
-function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, grid, schemes, fields, lines) where K
+function limit_and_mark_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, lines; workgroup = GROUP_OF_LINES) where K
     arch = architecture(grid)
-    counts = line_counts(lines)
+    Nx, Ny, Nz = size(grid)
     warps = supports_warp_compaction(child_architecture(arch))
     ntuple(Val(K)) do n
-        # The shape of the group gives each warp the cells of one line. Without that the bits would be wrong
-        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], counts, Val(warps);
-                workgroup = Val((LINE_LENGTH, 8)))
-        warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
-                         _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
+        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        warps || launch!(arch, grid, KernelParameters((Nx ÷ LINE_LENGTH, Ny), (0, 0)), _mark_lines_without_warps!, lines[n], fields[n], Nz)
         lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
     end
-    launch!(arch, grid, KernelParameters((size(grid, 1) + 2, 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:rows))
-    launch!(arch, grid, KernelParameters((size(grid, 2), 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:columns))
-    launch!(arch, grid, column_parameters(parameters), _compute_limiter_unless_lines_are_visited!, limiters, grid, schemes, fields, counts)
+    return nothing
+end
+
+# (one launch for all tracers, because there are few cells)
+limit_halo_cells!(::Tuple{}, grid, schemes, fields) = nothing
+function limit_halo_cells!(limiters::Tuple, grid, schemes, fields)
+    Nx, Ny, Nz = size(grid)
+    halo_cells = KernelParameters((Nx + 2 + Ny, 2, Nz), (0, 0, 0))
+    if is_periodic_horizontally(grid)
+        launch!(architecture(grid), grid, halo_cells, _copy_limiter_to_halo_cells!, limiters, grid)
+    else
+        launch!(architecture(grid), grid, halo_cells, _limit_halo_cells!, limiters, grid, schemes, fields)
+    end
     return nothing
 end
