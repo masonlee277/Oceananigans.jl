@@ -2,8 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using KernelAbstractions: KernelAbstractions, @kernel, @index, @localmem, @synchronize
 using Oceananigans.Architectures: convert_to_device
-using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
-                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
+using Oceananigans.Utils: KernelParameters, configure_kernel, TabulatedFunction, PreparedInterpolation, prepare_interpolation,
+                          StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints, join_backends, with_accuracy,
                           GraphCache, execute_captured!, supports_graphs, invalidate_graph_caches!,
                           without_graph_capture, sync_device!,
                           MultiRegionObject, isregional, apply_regionally!,
@@ -63,6 +63,12 @@ function run_graph_step!(cache, arch, grid, y, x, Δτ, substeps)
         end
     end
     return nothing
+end
+
+@kernel function _divide_twice!(c, d, a, b, accuracy_of_c, accuracy_of_d)
+    i, j, k = @index(Global, NTuple)
+    @inbounds c[i, j, k] = with_accuracy(/, accuracy_of_c, a[i, j, k], b[i, j, k])
+    @inbounds d[i, j, k] = with_accuracy(/, accuracy_of_d, a[i, j, k], b[i, j, k])
 end
 
 @kernel function _hint_div_kernel!(out, a, b)
@@ -288,6 +294,11 @@ foreach_name_allocations(counts, weights, names) =
     @inbounds positions[i, j, k] = @index(Global, Linear)
 end
 
+@kernel function _store_one!(a)
+    i, j, k = @index(Global, NTuple)
+    @inbounds a[i, j, k] = 1
+end
+
 @testset "Utils" begin
     @testset "prettytime" begin
         @test prettytime(0) == "0 seconds"
@@ -363,6 +374,16 @@ end
             # Adapting must be inferable to run inside kernels, e.g. for `@Const` arguments
             adapted = @inferred Adapt.adapt(Array, s)
             @test adapted[2] == s[2]
+        end
+    end
+
+    # A kernel can need a shape for its result: a warp of 32 threads only has a row of 32 cells in some groups
+    @testset "A launch gets the workgroup that it asks for [$(summary(arch))]" for arch in archs
+        grid = RectilinearGrid(arch, size=(64, 16, 4), extent=(1, 1, 1))
+        for workspec in (:xyz, KernelParameters((64, 16, 4), (0, 0, 0)), KernelParameters((64, 16, 6), (0, 0, -1))), shape in ((32, 8, 1), (64, 4, 1), (16, 16, 1))
+            spec = workspec isa Symbol ? Val(workspec) : workspec
+            loop, _ = configure_kernel(arch, grid, spec, _store_one!; workgroup = Val(shape))
+            @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == shape
         end
     end
 
@@ -1082,6 +1103,14 @@ end
             launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_default, a_ibg, b_ibg)
             launch!(arch, ibg, :xyz, _hint_div_kernel!, out_ibg_hinted, a_ibg, b_ibg; always_inline = false, maxregs = 32)
             @test Array(interior(out_ibg_hinted)) == Array(interior(out_ibg_default))
+
+            # One kernel of two that divide in different ways has the bits of both
+            backends = (dev, with_kernel_hints(dev; prec_div = 0))
+            backend, accuracies = join_backends(backends...)
+            alone, joined = (CenterField(grid), CenterField(grid)), (CenterField(grid), CenterField(grid))
+            foreach((backend, c) -> _hint_div_kernel!(backend)(c, a, b; ndrange = (4, 4, 4)), backends, alone)
+            _divide_twice!(backend)(joined..., a, b, accuracies...; ndrange = (4, 4, 4))
+            @test map(Array ∘ interior, joined) == map(Array ∘ interior, alone)
 
             if arch isa GPU && device(arch) isa CUDA.CUDABackend && CUDA.functional()
                 # Options of the compiler that aren't hints of their own
