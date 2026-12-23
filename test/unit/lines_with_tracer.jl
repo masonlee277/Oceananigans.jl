@@ -2,7 +2,9 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Oceananigans.Advection: materialize_advection, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!, update_bounds_preserving_limiter!,
                               BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, visit_lines,
-                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, OCCUPIED, REACHED
+                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_mark_lines!, limit_halo_cells!, find_reached_lines!
+using Oceananigans.Utils: configure_kernel
+using KernelAbstractions: KernelAbstractions
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
 using CUDA: @allowscalar
@@ -24,10 +26,8 @@ function scheme_with_lines(grid)
     return WENO{N, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
 end
 
-# The kernel that computes the limiter finds the lines. The counts choose how each of the two next kernels works. If none are
-# given, both visit lines
-function limit!(scheme, grid, c; counts = 0)
-    copyto!(scheme.bounds.lines.counts, UInt32[counts, counts])
+# The kernel that computes the limiter finds the lines
+function limit!(scheme, grid, c)
     compute_bounds_preserving_limiters!((scheme,), grid, (c,))
     fill_bottom_and_top_halo!((scheme.bounds.limiter,))
     return nothing
@@ -101,8 +101,8 @@ for arch in archs, FT in (Float32,)
     function limiter_and_tendency(c, scheme, plain; counts = 0)
         lines, θ, G = scheme.bounds.lines, scheme.bounds.limiter, CenterField(grid)
         fill!(parent(θ), NaN); fill!(parent(G), NaN)
-        limit!(scheme, grid, c; counts)
-        copyto!(lines.counts, UInt32[counts, counts])
+        limit!(scheme, grid, c)
+        copyto!(lines.counts, UInt32[counts])         # which choose whether the fluxes visit lines or go in a batch
         launch_visits_or_batch!(arch, grid, (G,), (scheme,), U, (c,), ρ, wˢ, (lines,), Val(-1), Val(false))
 
         G₀ = CenterField(grid)
@@ -121,13 +121,11 @@ for arch in archs, FT in (Float32,)
         c = tracer(grid, values)
         lines = scheme.bounds.lines
         occupied, reached = lines_by_definition(grid, c)
-        for counts in (0, 3Ny * Nz)                                     # also when a batch computes the limiter
-            limit!(scheme, grid, c; counts)
-            @test unpacked(lines.occupied) == occupied
-            @test all(unpacked(lines.reached) .>= reached)              # never too few
-            @test unpacked(lines.reached) == reached                    # and not more than needed
-            @test Array(lines.counts) == [count(occupied), count(reached)]
-        end
+        limit!(scheme, grid, c)
+        @test unpacked(lines.occupied) == occupied
+        @test all(unpacked(lines.reached) .>= reached)              # never too few
+        @test unpacked(lines.reached) == reached                    # and not more than needed
+        @test Array(lines.counts) == [count(reached)]
 
         θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain)
         @test !any(isnan, θ) && !any(isnan, G)
@@ -138,17 +136,16 @@ for arch in archs, FT in (Float32,)
     @testset "One of the two forms runs [$(typeof(arch)), $FT]" begin
         c = tracer(grid, somewhere["the seams"])
         all_lines = 3Ny * Nz
-        for counts in (0, 60all_lines ÷ 100, 60all_lines ÷ 100 + 1, 75all_lines ÷ 100, 75all_lines ÷ 100 + 1, all_lines)
+        for counts in (0, 75all_lines ÷ 100, 75all_lines ÷ 100 + 1, all_lines)
             θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain; counts)
             @test !any(isnan, θ) && !any(isnan, G)
             @test same(θ, θ₀) && same(G, G₀)
         end
-        count_pair(occupied, reached) = UInt32[occupied, reached]
-        @test visit_lines((count_pair(0, 75all_lines ÷ 100),), Val(REACHED), grid)
-        @test !visit_lines((count_pair(0, 75all_lines ÷ 100 + 1),), Val(REACHED), grid)
+        @test visit_lines((UInt32[75all_lines ÷ 100],), grid)
+        @test !visit_lines((UInt32[75all_lines ÷ 100 + 1],), grid)
         # Two tracers are visited alone only if both together have few lines
-        @test !visit_lines((count_pair(all_lines, 0), count_pair(all_lines, 0)), Val(OCCUPIED), grid)
-        @test visit_lines((count_pair(all_lines, 0), count_pair(0, 0)), Val(OCCUPIED), grid)
+        @test !visit_lines((UInt32[all_lines], UInt32[all_lines]), grid)
+        @test visit_lines((UInt32[all_lines], UInt32[0]), grid)
     end
 
     @testset "A line that dries out keeps nothing of the last stage [$(typeof(arch)), $FT]" begin
@@ -211,6 +208,47 @@ for arch in archs, FT in (Float32,)
         cases = map(cs -> cs[1:n], rounds)
         @test all(map(same, tendencies_of_a_model(schemes, cases), tendencies_of_a_model(plains, cases)))
         @test all(any(!iszero, G) for G in tendencies_of_a_model(plains, cases))
+    end
+
+    @testset "Each warp has one line [$(typeof(arch)), $FT]" begin
+        loop, _ = configure_kernel(arch, grid, Val(:xy), Advection._limit_and_mark!; workgroup = Advection.GROUP_OF_LINES)
+        @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == (LINE_LENGTH, 8)
+
+        # Two tracers in a batch, with old bits before each launch. If a warp doesn't have one line, it says that
+        # something is everywhere. (In groups of 48 x 5 some warps have one, and some don't.) Without warps the shape doesn't matter
+        values = (1.0f-3, -1.0f-6, -0.0f0, 1.0f-45, 1.0f2)
+        scattered = Tuple((rand(1:Nx), rand(1:Ny), rand(1:Nz)) => rand(values) for _ in 1:200)
+        cs = (tracer(grid, scattered), tracer(grid, somewhere["the seams"]))
+        for shape in ((LINE_LENGTH, 8), (64, 4), (16, 8), (48, 5))
+            schemes, plains = map(_ -> scheme_with_lines(grid), cs), map(_ -> plain_scheme(grid), cs)
+            all_lines, θs = map(s -> s.bounds.lines, schemes), map(s -> s.bounds.limiter, schemes)
+            for lines in all_lines, name in (:occupied, :reached, :first_cells, :last_cells, :beyond)
+                bits = getfield(lines, name)
+                copyto!(bits, rand(eltype(bits), size(bits)))
+            end
+            limit_and_mark_lines!(θs, grid, schemes, cs, all_lines; workgroup = Val(shape))
+            limit_halo_cells!(θs, grid, schemes, cs)
+            find_reached_lines!(all_lines, grid)
+            compute_bounds_preserving_limiters!(plains, grid, cs)
+            for (c, lines, θ, plain) in zip(cs, all_lines, θs, plains)
+                occupied, reached = lines_by_definition(grid, c)
+                if arch isa CPU || shape[1] % LINE_LENGTH == 0
+                    @test unpacked(lines.occupied) == occupied && unpacked(lines.reached) == reached
+                elseif shape[1] == 16
+                    @test all(unpacked(lines.reached))
+                else
+                    @test all(unpacked(lines.reached) .>= reached)
+                end
+                @test same(Array(interior(θ)), Array(interior(plain.bounds.limiter)))
+            end
+        end
+    end
+
+    # A step of a model isn't recorded as a graph if a time series could hide somewhere in its type
+    @testset "A model with lines can be recorded [$(typeof(arch)), $FT]" begin
+        could_hide_a_time_series = Oceananigans.OutputReaders.has_field_time_series
+        @test !could_hide_a_time_series(typeof(scheme_with_lines(grid)))
+        @test could_hide_a_time_series(typeof(Ref{Any}(1)))         # as the guard once was
     end
 
     @testset "Old lines are never believed [$(typeof(arch)), $FT]" begin

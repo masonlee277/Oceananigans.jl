@@ -284,7 +284,7 @@ end
                                                     ρ, u, v, w, offset, fields::NTuple{K, Any}, counts,
                                                     sign::Val, accumulate::Val, x_faces) where K
     i, j = @index(Global, NTuple)
-    if !visit_lines(counts, Val(REACHED), grid)
+    if !visit_lines(counts, grid)
         zstream_flux_divergence!(i, j, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate, x_faces)
     end
 end
@@ -551,27 +551,16 @@ end
     step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
 end
 
-# The same, unless each of the tracers visits its own lines (see `TracerLines`). Launched over columns, because then
-# a hundredth of the workgroups starts only to return
-@kernel function _compute_limiter_unless_lines_are_visited!(limiters::NTuple{K, Any}, grid, schemes::NTuple{K, Any}, fields::NTuple{K, Any}, counts) where K
-    i, j = @index(Global, NTuple)
-    if !visit_lines(counts, Val(OCCUPIED), grid)
-        for k in 1:size(grid, 3)
-            step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
-        end
-    end
-end
-
-@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_compute_batched_bounds_preserving_limiter!), typeof(_compute_limiter_unless_lines_are_visited!)}) =
+@inline Utils.kernel_backend(arch, grid, ::typeof(_compute_batched_bounds_preserving_limiter!)) =
     Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 @inline function launch_limiter_batch!(schemes::NTuple{K, BoundsPreservingWENO}, grid, fields::NTuple{K, Any}) where K
     limiters = map(scheme -> scheme.bounds.limiter, schemes)
-    parameters = horizontally_extended_interior_kernel_parameters(grid)
     lines = map(tracer_lines, schemes)
     if all(!isnothing, lines)
-        launch_limiter_visits_or_batch!(parameters, limiters, grid, schemes, fields, lines)
+        limit_and_mark_lines!(limiters, grid, schemes, fields, lines)
     else
+        parameters = horizontally_extended_interior_kernel_parameters(grid)
         launch!(architecture(grid), grid, parameters, _compute_batched_bounds_preserving_limiter!, limiters, grid, schemes, fields)
         foreach(forget_lines!, lines)
     end
@@ -599,10 +588,11 @@ function compute_bounds_preserving_limiters!(schemes::NTuple{K, BoundsPreserving
                                              batch_size::Val{B} = Val(2)) where {K, B}
     B > 0 || throw(ArgumentError("batch_size must be positive"))
     K == 0 && return ()
-    # Only the launch for tracers that leave out lines finds these lines, so they get batches of their own
+    # Only the launches for tracers that leave out lines find these lines, so the others get batches of their own
     with, without = split_by_lines(schemes, schemes, fields)
     launch_limiter_chunks!(without[1], grid, without[2], batch_size)
     launch_limiter_chunks!(with[1], grid, with[2], batch_size)
+    limit_halo_cells!(map(scheme -> scheme.bounds.limiter, with[1]), grid, with...)
     find_reached_lines!(map(tracer_lines, with[1]), grid)
     return map(scheme -> scheme.bounds.limiter, schemes)
 end
