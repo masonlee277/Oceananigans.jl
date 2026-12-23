@@ -249,6 +249,8 @@ end
             @inline
             F⁻ = below == k - 1 && k > 1 ? F : lower_tracer_flux(i, j, k, grid, scheme, ρ, w, offset, c)
             F⁺ = lower_tracer_flux(i, j, k + 1, grid, scheme, ρ, w, offset, c)
+            # Both faces, and none from the thread beside this one (`SharedXFaces`): values that are computed for several
+            # levels at the first level of a block would be missing where that level isn't visited
             dx = batch_flux_div_x(i, j, k, grid, (scheme,), ρ, u, (c,))
             total = only(batch_add_flux_div_y(i, j, k, grid, dx, (scheme,), ρ, v, (c,)))
             store_flux_divergence!(G, i, j, k, V⁻¹ᶜᶜᶜ(i, j, k, grid) * (total + (F⁺ - F⁻)), sign, accumulate)
@@ -339,7 +341,8 @@ end
 @inline offset_of(n, offset) = offset
 @inline offset_of(n, offsets::Tuple) = offsets[n]
 
-function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fields, density, offsets, lines, sign, accumulate) where K
+function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fields, density, offsets, lines, sign, accumulate;
+                                 x_faces = nothing, maxregs = zstream_registers(Val(K))) where K
     workgroup = advection_workgroup(arch)
     counts = line_counts(lines)
     ntuple(Val(K)) do n
@@ -347,7 +350,7 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
                 offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
     end
     launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
-            offsets, fields, counts, sign, accumulate; workgroup)
+            offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
     return nothing
 end
 

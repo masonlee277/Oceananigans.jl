@@ -1,6 +1,9 @@
-using Oceananigans.Advection: implicit_advection_diagonal,
+using Oceananigans.Advection: AIVA,
+                              implicit_advection_diagonal,
                               implicit_advection_lower_diagonal,
-                              implicit_advection_upper_diagonal
+                              implicit_advection_upper_diagonal,
+                              implicit_vertical_velocity,
+                              vertical_scheme
 using Oceananigans.BoundaryConditions: Bottom, ImmersedFacet, Top, implicit_flux_coefficient, needs_implicit_solver
 using Oceananigans.Fields: location
 using Oceananigans.Forcings: implicit_forcing_coefficient
@@ -256,6 +259,21 @@ end
     dbc = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
     dF  = forcing_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, forcing)
     return dκ + dw + dbc + dF
+end
+
+# Without diffusion, only the implicit part of the advection differs from the identity. It is 0 where the Courant number is small.
+Solvers.can_be_identity(::VerticallyImplicitDiffusionDiagonal) = true
+
+@inline function Solvers.is_identity_matrix(i, j, Nz, grid, ::VerticallyImplicitDiffusionLowerDiagonal, ::VerticallyImplicitDiffusionDiagonal,
+                                            ::VerticallyImplicitDiffusionUpperDiagonal, p, ::ZDirection, ::Nothing, K, id, ℓx, ℓy, ::Center,
+                                            Δt, clk, fields, advection::AIVA, w, density, top_bc, bottom_bc, immersed_bc, ϕ, forcing)
+    is_identity = !(needs_implicit_solver(top_bc) | needs_implicit_solver(bottom_bc) | needs_implicit_solver(immersed_bc) | needs_implicit_solver(forcing))
+    scheme = vertical_scheme(advection)
+    td = TimeSteppers.time_discretization(scheme)
+    for k = 2:Nz
+        is_identity &= implicit_vertical_velocity(ℓx, ℓy, i, j, k, grid, scheme, td, w) == 0
+    end
+    return is_identity
 end
 
 """
