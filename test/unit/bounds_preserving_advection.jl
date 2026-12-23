@@ -836,6 +836,21 @@ function limiters_beside_harmless_stencils(rng, grid, scheme::WENO{N, FT}; scale
     return different, left_out / 3cells
 end
 
+# For order 3 and Courant numbers up to 1/4, nothing is given away but the 1 % that is left for rounding: with neighbors at equal distances
+# on both sides of the cell, both faces are half that distance away from it. So this test sees a slope that is 2 % too large.
+@testset "The harmless slope of order 3 is as large as it can be [$FT, Courant number $maximum_courant_number]" for FT in (Float32, Float64), maximum_courant_number in (0.1, 1//4)
+    grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(FT; order=3, bounds=(0.0, Inf), maximum_courant_number, weight_computation=Oceananigans.Utils.NormalDivision)
+    for cᵢ in FT.((1, 0.3, 7e-5, 2e-12, 3e4)), (scale, changes) in ((0.999, false), (1, false), (1.005, false), (1.02, true))
+        slope = FT(scale) * Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+        c = StencilsOfACell(Ref(cᵢ), fill(cᵢ, 3, 15))
+        c.arms[1, 7], c.arms[1, 9] = cᵢ + prevfloat(slope), cᵢ - prevfloat(slope)
+        θ = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), nothing)
+        @test bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), slope) == 1
+        @test (θ == 1) != changes
+    end
+end
+
 @testset "Stencils close to their cell are left out, and no limiter changes [$FT, order $order, $bounds]" for FT in (Float32, Float64), order in (3, 5, 7, 9),
                                                                                     (bounds, maximum_courant_number) in (((0.0, Inf), 5//18), ((0.0, 1.0), 5//18), ((-1.0, 1.0), 0.1), ((0.2, 0.7), 0.45), ((-Inf, 0.5), 5//18))
     grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))

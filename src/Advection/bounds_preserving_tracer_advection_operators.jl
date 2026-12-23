@@ -14,12 +14,17 @@ struct BoundsPreservation{FT, L, Z}
     minimum_value :: FT
     maximum_value :: FT
     maximum_courant_number :: FT
+    harmless_distance :: FT # see `harmless_slope`
     limiter :: L
     lines :: Z
 end
 
-BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter) =
-    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, nothing)
+BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, lines=nothing) =
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, harmless_distance(maximum_courant_number), limiter, lines)
+
+# How far c⁻ and c⁺ may be from a cell, as a part of its distance from the nearer bound, so that no candidate reaches the bound: p̃ is
+# 2ω̂₁ / (1 - 2ω̂₁) times as far from the cell as they are. 1 % is left for rounding.
+harmless_distance(ω̂₁::FT) where FT = convert(FT, 0.99) * min(one(FT), (1 - 2ω̂₁) / 2ω̂₁)
 
 Base.show(io::IO, bounds::BoundsPreservation) = print(io, "(", bounds.minimum_value, ", ", bounds.maximum_value, ")")
 
@@ -28,12 +33,14 @@ Adapt.adapt_structure(to, bounds::BoundsPreservation) =
     BoundsPreservation(Adapt.adapt(to, bounds.minimum_value),
                        Adapt.adapt(to, bounds.maximum_value),
                        Adapt.adapt(to, bounds.maximum_courant_number),
+                       Adapt.adapt(to, bounds.harmless_distance),
                        Adapt.adapt(to, bounds.limiter))
 
 Architectures.on_architecture(to, bounds::BoundsPreservation) =
     BoundsPreservation(on_architecture(to, bounds.minimum_value),
                        on_architecture(to, bounds.maximum_value),
                        on_architecture(to, bounds.maximum_courant_number),
+                       on_architecture(to, bounds.harmless_distance),
                        on_architecture(to, bounds.limiter),
                        on_architecture(to, bounds.lines))
 
@@ -106,7 +113,7 @@ function farthest_reconstruction(buffer::Int)
 end
 
 for buffer in advection_buffers[2:end], FT in fully_supported_float_types
-    @eval @inline farthest_reconstruction(::WENO{$buffer, $FT}) = $(FT(farthest_reconstruction(buffer)))
+    @eval @inline inverse_farthest_reconstruction(::WENO{$buffer, $FT}) = $(FT(1 / farthest_reconstruction(buffer)))
 end
 
 """
@@ -116,18 +123,18 @@ How much the value may change from cell to cell around a cell with the value `c�
 bounds-preserving `scheme` can't change its rescaling factor.
 """
 @inline function harmless_slope(scheme::BoundsPreservingWENO, cᵢ::FT) where FT
-    (; minimum_value, maximum_value, maximum_courant_number) = scheme.bounds
-    ω̂₁ = maximum_courant_number
+    (; minimum_value, maximum_value, harmless_distance) = scheme.bounds
     ε₂ = convert(FT, _ε₂)
     # the smoothness indicators of values beyond √floatmax overflow
     largest = convert(FT, 1e17)
     distance = min(abs(cᵢ - minimum_value), abs(maximum_value - cᵢ), largest)
-    inverse_reach = min(one(FT), (1 - 2ω̂₁) / 2ω̂₁) / farthest_reconstruction(scheme)
+    slope_at_one = harmless_distance * inverse_farthest_reconstruction(scheme)
 
-    # 1 % and the second term are more than all sums, products and approximate divisions are rounded by, the third more than ε₂ changes
-    slope = max(convert(FT, 0.99) * distance * inverse_reach - 100 * eps(FT) * abs(cᵢ) - 1000 * ε₂, zero(FT))
+    # The second term, and the 1 % in `harmless_distance`, are more than all sums, products and approximate divisions are rounded by,
+    # and the third is more than ε₂ changes
+    slope = max(distance * slope_at_one - 100 * eps(FT) * abs(cᵢ) - 1000 * ε₂, zero(FT))
     # Below, m - cᵢ - ε₂ and M - cᵢ + ε₂ are rounded to -ε₂ and ε₂ if m - cᵢ and M - cᵢ are small enough
-    slope = max(slope, ifelse(abs(cᵢ) <= ε₂ / 100, convert(FT, 0.2) * ε₂ * eps(FT) * inverse_reach, zero(FT)))
+    slope = max(slope, ifelse(abs(cᵢ) <= ε₂ / 100, convert(FT, 0.2) * ε₂ * eps(FT) * slope_at_one, zero(FT)))
     # The factor of a cell at one of its bounds is zero
     return ifelse(distance == 0, largest, slope)
 end
