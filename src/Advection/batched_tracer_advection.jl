@@ -32,12 +32,11 @@ end
 # and avoids L2 thrashing. Small planes, Float64 (where K=4 z-streaming spills), CPU, Flat
 # grids, and ActiveInteriorIBG use the O(1)-register `:xyz` path.
 const zstream_min_horizontal_columns = 256 * 256
+const ZSTREAM_ON_EVERY_GRID = Ref(false)      # for tests, whose grids are small
 
 @inline function use_zstream_advection(grid, schemes)
-    return child_architecture(architecture(grid)) isa GPU &&
-           eltype(grid) === Float32 &&
-           size(grid, 1) * size(grid, 2) >= zstream_min_horizontal_columns &&
-           all_weno5(schemes)
+    large = child_architecture(architecture(grid)) isa GPU && size(grid, 1) * size(grid, 2) >= zstream_min_horizontal_columns
+    return eltype(grid) === Float32 && (large || ZSTREAM_ON_EVERY_GRID[]) && all_weno5(schemes)
 end
 
 @inline use_zstream_advection(::NonStreamingGrid, schemes) = false
@@ -457,7 +456,7 @@ zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112
     maxregs = zstream_registers(Val(K))
     x_faces = zstream ? shared_x_faces(arch, grid, workgroup, schemes, fields) : nothing
 
-    if zstream && all(!isnothing, lines)
+    if zstream && all(are_current, lines)
         offsets = offset isa Tuple || shared ? offset : ntuple(_ -> offset, Val(K))
         launch_visits_or_batch!(arch, grid, Gs, schemes, U, fields, density, offsets, lines, sign, accumulate; x_faces, maxregs)
     elseif shared
@@ -574,6 +573,7 @@ end
         launch_limiter_visits_or_batch!(parameters, limiters, grid, schemes, fields, lines)
     else
         launch!(architecture(grid), grid, parameters, _compute_batched_bounds_preserving_limiter!, limiters, grid, schemes, fields)
+        foreach(forget_lines!, lines)
     end
     return limiters
 end
@@ -599,9 +599,12 @@ function compute_bounds_preserving_limiters!(schemes::NTuple{K, BoundsPreserving
                                              batch_size::Val{B} = Val(2)) where {K, B}
     B > 0 || throw(ArgumentError("batch_size must be positive"))
     K == 0 && return ()
-    limiters = launch_limiter_chunks!(schemes, grid, fields, batch_size)
-    find_reached_lines!(lines_of_schemes(schemes), grid)
-    return limiters
+    # Only the launch for tracers that leave out lines finds these lines, so they get batches of their own
+    with, without = split_by_lines(schemes, schemes, fields)
+    launch_limiter_chunks!(without[1], grid, without[2], batch_size)
+    launch_limiter_chunks!(with[1], grid, with[2], batch_size)
+    find_reached_lines!(map(tracer_lines, with[1]), grid)
+    return map(scheme -> scheme.bounds.limiter, schemes)
 end
 
 @inline unwrap_limiter_scheme(scheme) = scheme
