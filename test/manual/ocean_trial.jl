@@ -27,7 +27,8 @@ if DRY      # the stand-in driver knows no FFT and no random numbers, and runs n
         execute!(plan::CuFFTPlan{T, S, K}, x::DenseCuArray{S}, y::DenseCuArray{T}) where {T, S, K} = nothing
     end
     @eval CUDATools.Profile profile_internally(f::Function; kwargs...) = (f(); nothing)
-    foreach(PersistentKernelCache.host_only!, (CUDA.cuFFT.get_plan, CUDA.cuFFT.release_plan, CUDA.cuFFT.cufftGetSize, CUDA.cuFFT.execute!, CUDATools.Profile.profile_internally))
+    # (else these methods would be part of each kernel's key, and a run on the GPU would find none of the kernels)
+    foreach(PersistentKernelCache.host_only!, (CUDA.cuRAND.seed!, CUDA.cuFFT.get_plan, CUDA.cuFFT.release_plan, CUDA.cuFFT.cufftGetSize, CUDA.cuFFT.execute!, CUDATools.Profile.profile_internally))
 end
 
 const usual = GPUCompiler.enabled_passes[]
