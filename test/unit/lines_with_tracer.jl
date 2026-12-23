@@ -163,6 +163,17 @@ for arch in archs, FT in (Float32,)
         @test unpacked(scheme.bounds.lines.reached) == last(lines_by_definition(grid, c))
     end
 
+    # Fails if a value for a whole block of levels is computed at the block's first level: here that level isn't visited. The
+    # tracer moves through the last face of a warp, where a thread has no neighbor to take a value from
+    @testset "Levels that begin no block of 8 or 32 [$(typeof(arch)), $FT]" for k in (4, 15, 22, 30, 38, 46, 54, 62, 68)
+        c = tracer(grid, ((L, 4, k) => 1, (L + 1, 4, k) => 2))
+        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
+        visited = findall(unpacked(scheme.bounds.lines.reached)[:, 1, 4])
+        @test visited == k-1:k+1 && !any(k -> k % 8 == 1, visited)
+        θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain)
+        @test any(!iszero, G₀[L, 4, visited]) && same(G, G₀)
+    end
+
     @testset "Tracers with and without lines don't share a batch [$(typeof(arch)), $FT]" begin
         mixed = (scheme, plain, scheme)
         with, without = split_by_lines(mixed, (1, 2, 3), (:a, :b, :c))
