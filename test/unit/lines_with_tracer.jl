@@ -213,6 +213,11 @@ for arch in archs, FT in (Float32,)
         @test all(any(!iszero, G) for G in tendencies_of_a_model(plains, cases))
     end
 
+    # A step of a model isn't recorded as a graph if a time series could hide somewhere in its type
+    @testset "A model with lines can be recorded [$(typeof(arch)), $FT]" begin
+        @test !Oceananigans.OutputReaders.has_field_time_series(typeof(scheme_with_lines(grid)))
+    end
+
     @testset "Old lines are never believed [$(typeof(arch)), $FT]" begin
         expected = tendencies_of_a_model((plain_scheme(grid),), map(cs -> cs[1:1], rounds))
         s = scheme_with_lines(grid)
