@@ -148,12 +148,6 @@ end
 
 @inline rescaled_reconstruction(ĉ, cᵢ, θᵢ) = θᵢ * (ĉ - cᵢ) + cᵢ
 
-@inline function rescaled_reconstruction(ĉ, i, j, k, grid, θ, c)
-    cᵢ = @inbounds c[i, j, k]
-    θᵢ = @inbounds θ[i, j, k]
-    return rescaled_reconstruction(ĉ, cᵢ, θᵢ)
-end
-
 #####
 ##### Flux divergence
 #####
@@ -174,19 +168,29 @@ end
 @inline upwind_reconstructed_tracer_y(i, j, k, grid, scheme::UpwindScheme, ṽ, c) = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, bias(ṽ), c)
 @inline upwind_reconstructed_tracer_z(i, j, k, grid, scheme::UpwindScheme, w̃, c) = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, bias(w̃), c)
 
+# The velocity decides which of the two cells at a face is upwind. The limiters of both are loaded before it is known: an address that
+# depends on the velocity would have to wait for it, and only then for the limiter.
+@inline function rescaled_upwind_reconstruction(ĉ, velocity, θ⁻, θ⁺, c⁻, c⁺)
+    cᵢ, θᵢ = ifelse(velocity > 0, c⁻, c⁺), ifelse(velocity > 0, θ⁻, θ⁺)
+    return rescaled_reconstruction(ĉ, cᵢ, θᵢ)
+end
+
 @inline function upwind_reconstructed_tracer_x(i, j, k, grid, scheme::BoundsPreservingWENO, ũ, c)
     cᴿ = biased_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme, bias(ũ), c)
-    return rescaled_reconstruction(cᴿ, ifelse(ũ > 0, i - 1, i), j, k, grid, scheme.bounds.limiter, c)
+    θ = scheme.bounds.limiter
+    return @inbounds rescaled_upwind_reconstruction(cᴿ, ũ, θ[i-1, j, k], θ[i, j, k], c[i-1, j, k], c[i, j, k])
 end
 
 @inline function upwind_reconstructed_tracer_y(i, j, k, grid, scheme::BoundsPreservingWENO, ṽ, c)
     cᴿ = biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, bias(ṽ), c)
-    return rescaled_reconstruction(cᴿ, i, ifelse(ṽ > 0, j - 1, j), k, grid, scheme.bounds.limiter, c)
+    θ = scheme.bounds.limiter
+    return @inbounds rescaled_upwind_reconstruction(cᴿ, ṽ, θ[i, j-1, k], θ[i, j, k], c[i, j-1, k], c[i, j, k])
 end
 
 @inline function upwind_reconstructed_tracer_z(i, j, k, grid, scheme::BoundsPreservingWENO, w̃, c)
     cᴿ = biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, bias(w̃), c)
-    return rescaled_reconstruction(cᴿ, i, j, ifelse(w̃ > 0, k - 1, k), grid, scheme.bounds.limiter, c)
+    θ = scheme.bounds.limiter
+    return @inbounds rescaled_upwind_reconstruction(cᴿ, w̃, θ[i, j, k-1], θ[i, j, k], c[i, j, k-1], c[i, j, k])
 end
 
 @inline function bounded_advective_tracer_flux_x(i, j, k, grid, advection::BoundsPreservingWENO, ρ, u, c)
