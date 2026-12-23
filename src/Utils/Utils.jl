@@ -20,7 +20,7 @@ export f32_safe_cbrt
 export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
-export supports_warp_compaction, warp_ballot, atomic_increment!
+export supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
@@ -102,6 +102,7 @@ include("prettysummary.jl")
 include("kernel_launching.jl")
 include("graph_capture.jl")
 include("launch_autotuner.jl")
+include("joined_launches.jl")
 include("prettytime.jl")
 include("pretty_filesize.jl")
 include("tuple_utils.jl")
