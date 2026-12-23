@@ -1,5 +1,5 @@
 #####
-##### Device runtime hooks: Green contexts, sparse warp masks, CoW pointer swap, and paired views
+##### Device runtime hooks: launches side by side, sparse warp masks, CoW pointer swap, and paired views
 #####
 
 using Base.Broadcast: Broadcasted
@@ -21,14 +21,55 @@ They never hold fields or other model data.
 abstract type DeviceRuntimeObject end
 
 #####
-##### Green context fork-join hooks (extended by GPU extensions)
+##### Launches side by side, each on processors of its own
 #####
 
-green_ctx_create(arch; kwargs...) = nothing
-green_ctx_active_split(arch, green_context) = nothing
-green_ctx_retune!(arch, green_context, compute_time_ms::Real, memory_time_ms::Real) = false
-green_ctx_calibrate!(arch, green_context, branch_a, branch_b; warmup::Int = 1, reps::Int = 3) = false
-green_ctx_fork_join!(arch, green_context, branch_a::FA, branch_b::FB) where {FA, FB} = (branch_a(), branch_b())
+"""
+$(TYPEDSIGNATURES)
+
+Whether [`launch_beside!`](@ref) runs launches at the same time on `arch`, for a launch of `threads` threads. That needs a device
+whose processors can be divided, and a launch that fills all of them at least once.
+"""
+runs_side_by_side(arch, threads) = false
+
+# `long` on one part of the device's processors, and `others` on the rest
+launch_side_by_side!(long::L, others::O, arch) where {L, O} = throw(ArgumentError("$(summary(arch)) can't divide its processors"))
+
+"""
+$(SIGNATURES)
+
+Run the launches of `others()` beside those of `long()`, which takes the longer time, each on processors of its own. Where
+[`runs_side_by_side`](@ref) is `false`, launch them one after the other, `others` first. The results are the same if no launch
+of one side writes what a launch of the other side reads or writes, which the caller guarantees.
+
+A launch that computes leaves the memory idle, and one that moves arrays leaves the arithmetic idle. Side by side they can take
+less time than in turn. But no fixed division of the processors fits for long: which side takes longer depends on the state of
+the model. So `long` is launched twice, on its own processors and behind `others` on theirs. It has to be a kernel that takes its
+work from a common counter ([`take_entries!`](@ref)): then both sides end together.
+
+```jldoctest
+using Oceananigans
+using Oceananigans.Utils: launch_beside!
+
+order = Symbol[]
+launch_beside!(() -> push!(order, :long), () -> push!(order, :others), CPU(), 1000)
+order
+
+# output
+2-element Vector{Symbol}:
+ :others
+ :long
+```
+"""
+function launch_beside!(long::L, others::O, arch, threads) where {L, O}
+    if runs_side_by_side(arch, threads)
+        launch_side_by_side!(long, () -> (others(); long()), arch)
+    else
+        others()
+        long()
+    end
+    return nothing
+end
 
 #####
 ##### Sparse warp activity mask (`1 bit / 32-thread warp`)

@@ -1,39 +1,37 @@
 #####
-##### CUDA implementations of Green contexts, sparse warp masks, CoW interop, and paired reciprocal
+##### CUDA implementations of launches side by side, sparse warp masks, CoW interop, and paired reciprocal
 #####
 
-const HAS_CUDA_GREEN_CTX = isdefined(CUDA, :AutoTuneGreenContext) && isdefined(CUDA, :green_ctx_fork_join!)
-
 #####
-##### Green context fork-join
+##### Launches side by side
 #####
 
-struct CUDAGreenContext{C} <: UT.DeviceRuntimeObject
-    context :: C
-end
+# What share of the processors the shorter side gets. The longer side works on it, too, as soon as they are free, so it only has to be large enough that the shorter side ends first
+const SHARE_BESIDE = 0.42
+const THREADS_PER_PROCESSOR = 2048
 
-function UT.green_ctx_create(::CUDAGPU; kwargs...)
-    @static if HAS_CUDA_GREEN_CTX
-        return CUDAGreenContext(CUDA.AutoTuneGreenContext(CUDA.device(); kwargs...))
-    else
+# The processors of the device in two parts (green contexts), with a stream on each. They are never given back, because recorded graphs run on them. `nothing` where they can't be divided
+const PROCESSOR_PARTS = Dict{CuContext, Union{Nothing, NTuple{2, CUDA.CuStream}}}()
+const PROCESSOR_PARTS_LOCK = ReentrantLock()
+
+function divide_processors()
+    isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :split_green_contexts) && CUDA.driver_version() >= v"12.4" || return nothing
+    try
+        (; sm_count, granularity) = CUDA.CUDACore.sm_partition_granularity(CUDA.device())
+        groups = sm_count ÷ granularity
+        others = round(Int, SHARE_BESIDE * groups)
+        0 < others < groups || return nothing
+        return map(CUDA.CuStream, CUDA.CUDACore.split_green_contexts(CUDA.device(), granularity .* (groups - others, others); backfill = true))
+    catch err
+        @debug "The processors of this device can't be divided, so launches run one after the other" err
         return nothing
     end
 end
 
-UT.green_ctx_active_split(::CUDAGPU, ::Nothing) = nothing
-UT.green_ctx_retune!(::CUDAGPU, ::Nothing, compute_time_ms::Real, memory_time_ms::Real) = false
-UT.green_ctx_calibrate!(::CUDAGPU, ::Nothing, branch_a, branch_b; warmup::Int = 1, reps::Int = 3) = false
+processor_parts() = @lock PROCESSOR_PARTS_LOCK get!(divide_processors, PROCESSOR_PARTS, context())
 
-@static if HAS_CUDA_GREEN_CTX
-    UT.green_ctx_active_split(::CUDAGPU, green_context::CUDAGreenContext) = CUDA.active_split(green_context.context)
-    UT.green_ctx_retune!(::CUDAGPU, green_context::CUDAGreenContext, compute_time_ms::Real, memory_time_ms::Real) =
-        CUDA.retune!(green_context.context, compute_time_ms, memory_time_ms)
-    UT.green_ctx_calibrate!(::CUDAGPU, green_context::CUDAGreenContext, branch_a::FA, branch_b::FB;
-                            warmup::Int = 1, reps::Int = 3) where {FA, FB} =
-        CUDA.calibrate!(green_context.context, CUDA.stream(), branch_a, branch_b; warmup, reps)
-    UT.green_ctx_fork_join!(::CUDAGPU, green_context::CUDAGreenContext, branch_a::FA, branch_b::FB) where {FA, FB} =
-        CUDA.green_ctx_fork_join!(green_context.context, CUDA.stream(), branch_a, branch_b)
-end
+UT.runs_side_by_side(::CUDAGPU, threads) = threads >= THREADS_PER_PROCESSOR * CUDA.CUDACore.sm_partition_granularity(CUDA.device()).sm_count && !isnothing(processor_parts())
+UT.launch_side_by_side!(long::L, others::O, ::CUDAGPU) where {L, O} = (CUDA.CUDACore.green_ctx_fork_join!(CUDA.stream(), processor_parts()..., long, others); nothing)
 
 #####
 ##### Sparse warp activity mask on CUDA

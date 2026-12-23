@@ -57,6 +57,31 @@ atomic_increment!(counter), atomic_increment!(counter, 3), counter[1]
 """
 $(TYPEDSIGNATURES)
 
+Take the next `n` entries of a list, and return how many had been taken before. `counter[2]` counts them, beside the length
+of the list in `counter[1]`.
+
+A kernel whose workgroups take their entries like this can be launched several times for the same list, also at the same time
+on different processors: each launch does what no other one has begun, and a workgroup that comes too late finds nothing left
+([`launch_beside!`](@ref)).
+
+```jldoctest
+using Oceananigans.Utils: take_entries!
+
+counter = Int32[20, 0]
+take_entries!(counter, 16), take_entries!(counter, 16), counter
+
+# output
+(0, 16, Int32[20, 32])
+```
+"""
+@inline function take_entries!(counter, n)
+    entries = convert(eltype(counter), n)
+    return (@inbounds @atomic :monotonic counter[2] += entries) - entries
+end
+
+"""
+$(TYPEDSIGNATURES)
+
 Append `entry(warp, mask, args...)` to `list` for each of the `warps` of a workgroup, a range, whose mask isn't zero.
 `counter[1]` is the length of the list, and grows with one atomic addition for all of them.
 

@@ -724,13 +724,6 @@ end
     pv[2, 2, 1] = Utils.Float32x2(7f0, 9f0)
     @test f1[2, 2, 1] === 7f0 && f2[2, 2, 1] === 9f0
 
-    # GreenCtx CPU fallbacks
-    @test Utils.green_ctx_create(CPU()) === nothing
-    @test Utils.green_ctx_active_split(CPU(), nothing) === nothing
-    @test Utils.green_ctx_retune!(CPU(), nothing, 1, 1) == false
-    @test Utils.green_ctx_calibrate!(CPU(), nothing, () -> 1, () -> 2) == false
-    @test Utils.green_ctx_fork_join!(CPU(), nothing, () -> 11, () -> 22) == (11, 22)
-
     # with_kernel_hints codegen and clustersize validation & CUDA backend handling
     @test Utils.with_kernel_hints(KernelAbstractions.CPU(); codegen = :llvmgpu, clustersize = (2, 1, 1)) === KernelAbstractions.CPU()
     @test_throws ArgumentError Utils.with_kernel_hints(KernelAbstractions.CPU(); codegen = :invalid)
