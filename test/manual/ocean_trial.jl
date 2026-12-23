@@ -12,7 +12,7 @@ using Oceananigans: Oceananigans
 using Oceananigans: GPU, RectilinearGrid, LatitudeLongitudeGrid, ImmersedBoundaryGrid, GridFittedBottom, NonhydrostaticModel, HydrostaticFreeSurfaceModel, WENO, WENOVectorInvariant, BuoyancyTracer,
                     SeawaterBuoyancy, HydrostaticSphericalCoriolis, SplitExplicitFreeSurface, FieldBoundaryConditions, FluxBoundaryCondition, Periodic, Bounded, set!, time_step!, interior
 using Oceananigans.TurbulenceClosures: CATKEVerticalDiffusivity
-using PersistentKernelCache
+@eval using PersistentKernelCache      # (it is in the folder around this clone and not among the packages of the environment)
 const DRY = haskey(ENV, "DRIVERLESS_CUDA_DEVICE")
 const OCEAN, FT = get(ENV, "OCEAN", "nonhydrostatic"), getfield(Base, Symbol(get(ENV, "OCEAN_FT", "Float32")))
 const SIZE = Tuple(parse.(Int, split(get(ENV, "OCEAN_SIZE", OCEAN == "nonhydrostatic" ? "512x512x128" : "512x256x100"), 'x')))
