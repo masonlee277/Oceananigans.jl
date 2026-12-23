@@ -46,6 +46,8 @@ using Oceananigans.Utils: Utils as UT, AlignedPitchedDeviceArray, AlignedPitched
 const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 
 function __init__()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
     if CUDA.functional()
         @debug "CUDA-enabled GPU(s) detected:"
         for (gpu, dev) in enumerate(CUDA.devices())
@@ -213,16 +215,25 @@ end
 AD._advection_workgroup(::CUDAGPU) = Val((32, 4))
 
 # The 32 threads of a warp are neighbors in x, so that a load reads one cache line of an array and not halves of two.
-# Rows that would leave over 3 % more threads without a cell than groups of 16 do keep the square groups.
-warp_workgroup(Wx) = UT.heuristic_workgroup(Wx)
+# Listing `F116` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+warps_cover_rows() = true
 
-function warp_workgroup(Wx, Wy, Wz...)
+# Groups `width` wide may leave up to 3 % more threads without a cell than groups of 16 do
+fits_rows(width, Wx) = width * cld(Wx, width) <= 1.03 * 16 * cld(Wx, 16)
+
+function row_workgroup(widths, Wx, Wy, Wz...)
     square = UT.heuristic_workgroup(Wx, Wy, Wz...)
-    fills_warps = 32 * cld(Wx, 32) <= 1.03 * 16 * cld(Wx, 16)
-    return square == (16, 16) && fills_warps ? (32, 8) : square
+    warps_cover_rows() && square == (16, 16) || return square
+    n = findfirst(width -> fits_rows(width, Wx), widths)
+    return isnothing(n) ? square : (widths[n], 256 ÷ widths[n])
 end
 
-@inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(warp_workgroup(grid_size...))
+row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
+
+@inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(row_workgroup((32,), grid_size...))
+
+# Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
+@inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
 
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
 const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)

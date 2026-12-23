@@ -8,7 +8,7 @@
 using CanonicalDeviceArrays: CHECK_BOUNDS, BlockedColumnLayout, CanonicalDenseField, CanonicalEncodedField, CanonicalLazyField,
     ConstBankOp, DirectHalo, InterleavedCodec, ShapedLayout, ShiftedLayout, StridedLayout, VectorCodec,
     canonical_arrays_enabled, column_major, dense_leaf, is_contiguous, layout, offset_leaf, reduce_dims, reduced_dims,
-    row_stride, rows_end_at_sectors, sector_length, vector_leaf
+    row_stride, fills_whole_sectors, sector_length, vector_leaf
 
 const DenseLeaf{T, N, L} = CanonicalDenseField{T, N, L, DirectHalo, CUDA.AS.Global}
 
@@ -103,7 +103,7 @@ const PitchedOrBlockedParent{T, S} = Union{AlignedPitchedParent3D{T, S}, ColumnB
     (OXP + 1, min(OXP + 1, W * NBX - S[1] - OXP - 1))
 
 @inline function BC.periodic_fill_width(::CUDAGPU, data::AbstractOffsetArray{T, 3}, N, H) where T
-    rows_end_at_sectors() && canonical_arrays_enabled() || return H
+    fills_whole_sectors() && canonical_arrays_enabled() || return H
     sector = sector_length(T)
     before, padding = row_padding(UT.active_data(parent(data)))
     whole_sectors = cld(H, sector) * sector

@@ -1,7 +1,7 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: Adapt
-using CanonicalDeviceArrays: canonical_arrays_enabled, rows_end_at_sectors
+using CanonicalDeviceArrays: canonical_arrays_enabled, fills_whole_sectors, rows_begin_at_lines
 using CUDA: CUDA
 using GPUArraysCore: AbstractGPUArray
 using KernelAbstractions: KernelAbstractions, @index, @kernel
@@ -87,7 +87,7 @@ end
                              (Float32, (16, 8, 6), (3, 3, 3)),
                              (Float64, (20, 10, 8), (-3, -3, -3)))
         p = Utils.aligned_pitch_params(FT, dims, offs)
-        row_alignment = rows_end_at_sectors() ? 64 : 128
+        row_alignment = rows_begin_at_lines() ? 128 : 64
         @test p.SX * sizeof(FT) % row_alignment == 0
         @test (p.PadHead - offs[1]) % p.align_elems == 0
 
@@ -576,7 +576,7 @@ end
 
         # whole sectors are filled where they lie in the padding of the same row, and nothing else is written to
         width = periodic_fill_width(Oceananigans.GPU(), data, Nx, H)
-        @test width == (canonical_arrays_enabled() && rows_end_at_sectors() && Nx % 8 == 0 ? 8 : H)
+        @test width == (canonical_arrays_enabled() && fills_whole_sectors() && Nx % 8 == 0 ? 8 : H)
         padding = Array(storage)[is_padding]
         @test count(!=(-1), padding) == 2 * (width - H) * prod(size_with_halos[2:3])
 

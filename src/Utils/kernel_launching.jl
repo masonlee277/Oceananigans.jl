@@ -125,9 +125,11 @@ $(TYPEDSIGNATURES)
 
 Return the workgroup for a kernel launched on the device `dev` over a grid of size `grid_size`
 (with reduced dimensions flattened). On CPU, KernelAbstractions chooses the workgroup at launch.
+Devices can choose another one for launches over some dimensions only, given as the third argument, like `Val(:xy)`.
 """
 @inline workgroup_layout(dev, grid_size) = StaticSize(heuristic_workgroup(grid_size...))
 @inline workgroup_layout(::KA.CPU, grid_size) = NDIteration.DynamicSize()
+@inline workgroup_layout(dev, grid_size, workdims) = workgroup_layout(dev, grid_size)
 
 # To be extended in the `Grids` modules for non-trivial peripheries,
 # for all other cases, `periphery_offset` is zero.
@@ -161,7 +163,7 @@ For more information, see: https://github.com/CliMA/Oceananigans.jl/pull/308
 
     Wx, Wy, Wz = (Fx-ox, Fy-oy, Fz-oz)
     launch_size = select_dims(workdims, Wx, Wy, Wz)
-    workgroup = workgroup_layout(dev, (Wx, Wy, Wz))
+    workgroup = workgroup_layout(dev, (Wx, Wy, Wz), workdims)
 
     range = contiguousrange(launch_size, select_dims(workdims, ox, oy, oz))
 
@@ -181,7 +183,7 @@ For more information, see: https://github.com/CliMA/Oceananigans.jl/pull/308
     Fx, Fy, Fz = worksize(grid)
     Wx, Wy, Wz = flatten_reduced_dimensions((Fx, Fy, Fz), reduced_dimensions) # this seems to be for halo filling
     launch_size = select_dims(workdims, Wx, Wy, Wz)
-    return workgroup_layout(dev, (Wx, Wy, Wz)), StaticSize(launch_size)
+    return workgroup_layout(dev, (Wx, Wy, Wz), workdims), StaticSize(launch_size)
 end
 
 @inline work_layout(dev, grid, workdims::Symbol, reduced_dimensions) = work_layout(dev, grid, Val(workdims), reduced_dimensions)
