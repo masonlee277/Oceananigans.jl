@@ -6,6 +6,7 @@ using Oceananigans.Advection: materialize_advection, batched_tracer_flux_diverge
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
 using CUDA: @allowscalar
+using Oceananigans: Advection
 
 # The scheme with lines, whatever `leaves_out_lines` says about this grid
 function plain_scheme(grid)
@@ -179,6 +180,56 @@ for arch in archs, FT in (Float32,)
         @test visited == k-1:k+1 && !any(k -> k % 8 == 1, visited)
         θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain)
         @test any(!iszero, G₀[L, 4, visited]) && same(G, G₀)
+    end
+
+    # Through the functions that a model calls, with the column kernels, as on a large grid. Between the two rounds the tracers
+    # change places, so that lines of the first round would be wrong ones in the second
+    function tendencies_of_a_model(schemes, rounds; offsets = wˢ, after_limiters = () -> nothing)
+        Advection.ZSTREAM_ON_EVERY_GRID[] = true
+        Gs = map(_ -> CenterField(grid), schemes)
+        try
+            for cs in rounds
+                fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, cs))
+                after_limiters()
+                batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = offsets)
+            end
+        finally
+            Advection.ZSTREAM_ON_EVERY_GRID[] = false
+        end
+        return map(G -> Array(interior(G)), Gs)
+    end
+    cs = Tuple(tracer(grid, somewhere[name]) for name in ("the seams", "one line wide", "between two words of bits", "one cell wide, all levels"))
+    rounds = (cs, reverse(cs))
+
+    @testset "Batches of tracers with (+) and without (-) lines [$(typeof(arch)), $FT]: $pattern" for pattern in ("+", "-+", "+-", "+-+", "-+-+", "++--", "--++", "++++")
+        n = length(pattern)
+        scheme_of(sign) = sign == '+' ? scheme_with_lines(grid) : plain_scheme(grid)
+        schemes, plains = map(scheme_of, Tuple(pattern)), ntuple(_ -> plain_scheme(grid), n)
+        cases = map(cs -> cs[1:n], rounds)
+        @test all(map(same, tendencies_of_a_model(schemes, cases), tendencies_of_a_model(plains, cases)))
+        @test all(any(!iszero, G) for G in tendencies_of_a_model(plains, cases))
+    end
+
+    @testset "Old lines are never believed [$(typeof(arch)), $FT]" begin
+        expected = tendencies_of_a_model((plain_scheme(grid),), map(cs -> cs[1:1], rounds))
+        s = scheme_with_lines(grid)
+        lines = s.bounds.lines
+        first_round, second_round = first(rounds)[1:1], last(rounds)[1:1]
+        @test all(map(same, tendencies_of_a_model((s,), (first_round, second_round)), expected))
+        @test lines.state[] === Advection.OLD                       # the fluxes have used them
+        compute_bounds_preserving_limiters!((s,), grid, first_round)
+        @test lines.state[] === Advection.CURRENT
+        @allowscalar Advection.launch_limiter_batch!((s, plain_scheme(grid)), grid, (first(second_round), first(second_round)))
+        @test lines.state[] === Advection.OLD                       # and this batch marks nothing
+
+        # The fault: somebody computes the limiter without marking. The bits are those of the first round then
+        tendencies_of_a_model((s,), (first_round,))
+        old_bits = map(copy, (lines.reached, lines.counts))
+        bits_of_the_first_round() = foreach(copyto!, (lines.reached, lines.counts), old_bits)
+        forget() = (bits_of_the_first_round(); lines.state[] = Advection.OLD)
+        believe() = (bits_of_the_first_round(); lines.state[] = Advection.CURRENT)
+        @test all(map(same, tendencies_of_a_model((s,), (second_round,); after_limiters = forget), expected))
+        @test !all(map(same, tendencies_of_a_model((s,), (second_round,); after_limiters = believe), expected))
     end
 
     @testset "Tracers with and without lines don't share a batch [$(typeof(arch)), $FT]" begin

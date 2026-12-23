@@ -35,24 +35,35 @@ Which lines of $LINE_LENGTH cells along x hold something of a tracer (`occupied`
 reach (`reached`). Bit `k` of the $LEVELS_PER_WORD-bit words of a line stands for level `k`. `counts` has the number
 of lines of each kind.
 """
-struct TracerLines{B, H, C}
+struct TracerLines{B, H, C, S}
     occupied :: B      # (word, line, row): does the line hold something?
     first_cells :: B   # does its first cell?
     last_cells :: B    # does its last cell?
     beyond :: H        # (line, row): bit 1, does the halo below the first level hold something? Bit 2, the one above the last?
     reached :: B
     counts :: C
+    state :: S         # on the host: OLD, MARKED or CURRENT, see below
 end
+
+# Lines are only left out if the launches before this one have found them for the same limiter. The launch that marks the
+# occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used them they are
+# OLD. A limiter that is computed without marking makes them OLD, too. With OLD ones the fluxes go in batches and read no
+# bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides about its launches when it is recorded.
+@enum LinesState OLD MARKED CURRENT
+@inline forget_lines!(::Nothing) = nothing
+@inline forget_lines!(lines) = (lines.state[] = OLD; nothing)
+@inline are_current(::Nothing) = false
+@inline are_current(lines) = lines.state[] === CURRENT
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
     zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
     bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
-    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2))
+    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), Ref(OLD))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
-    TracerLines(map(name -> Adapt.adapt(to, getfield(lines, name)), fieldnames(TracerLines))...)
+    TracerLines(map(name -> Adapt.adapt(to, getfield(lines, name)), Base.front(fieldnames(TracerLines)))..., nothing)
 
 #####
 ##### What the cells of a line hold, as bits
@@ -164,10 +175,12 @@ Find out which lines the advection of each tracer can reach, from the ones that 
 """
 function find_reached_lines!(lines::Tuple, grid)
     isempty(lines) && return nothing
+    all(l -> l.state[] === MARKED, lines) || return foreach(forget_lines!, lines)
     arch = architecture(grid)
     launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
     stride = counted_rows(grid)
     launch!(arch, grid, KernelParameters((cld(size(grid, 2), stride),), (0,)), _count_lines!, lines, stride)
+    foreach(l -> l.state[] = CURRENT, lines)
     return nothing
 end
 
@@ -393,11 +406,6 @@ end
     return map((x, rest) -> (x, rest...), heads, with), without
 end
 
-function lines_of_schemes(schemes)
-    (schemes,), _ = split_by_lines(schemes, schemes)
-    return map(tracer_lines, schemes)
-end
-
 @inline line_counts(lines) = map(l -> l.counts, lines)
 @inline offset_of(n, offset) = offset
 @inline offset_of(n, offsets::Tuple) = offsets[n]
@@ -412,6 +420,7 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
     end
     launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
             offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
+    foreach(forget_lines!, lines)
     return nothing
 end
 
@@ -427,6 +436,7 @@ function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, g
                 workgroup = Val((LINE_LENGTH, 8)))
         warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
                          _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
+        lines[n].state[] = MARKED
     end
     launch!(arch, grid, KernelParameters((size(grid, 1) + 2, 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:rows))
     launch!(arch, grid, KernelParameters((size(grid, 2), 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:columns))
