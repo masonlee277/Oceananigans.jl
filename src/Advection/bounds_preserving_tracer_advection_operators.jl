@@ -4,32 +4,47 @@ using Oceananigans.Utils: launch!
 using KernelAbstractions: @index, @kernel
 
 """
-    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter)
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number; limiter = nothing, lines = nothing)
 
 The interval a tracer is restricted to, the Courant number ``ω̂₁`` up to which the bound holds, and the field
 `limiter` holding the cell-wise rescaling factor ``θ``. `limiter` is `nothing` until the scheme is materialized
-on a grid.
+on a grid. `lines` are the [`TracerLines`](@ref) of a tracer that is zero in most places, see [`with_tracer_lines`](@ref).
 """
-struct BoundsPreservation{FT, L}
+struct BoundsPreservation{FT, L, Z}
     minimum_value :: FT
     maximum_value :: FT
     maximum_courant_number :: FT
+    harmless_distance :: FT # see `harmless_slope`
     limiter :: L
+    lines :: Z
 end
+
+# (with keywords, so that no call can take one field for another)
+BoundsPreservation(minimum_value, maximum_value, maximum_courant_number; limiter=nothing, lines=nothing) =
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, harmless_distance(maximum_courant_number), limiter, lines)
+
+# How far c⁻ and c⁺ may be from a cell, as a part of its distance from the nearer bound, so that no candidate reaches the bound: p̃ is
+# 2ω̂₁ / (1 - 2ω̂₁) times as far from the cell as they are. 1 % is left for rounding.
+harmless_distance(ω̂₁::FT) where FT = convert(FT, 0.99) * min(one(FT), (1 - 2ω̂₁) / 2ω̂₁)
 
 Base.show(io::IO, bounds::BoundsPreservation) = print(io, "(", bounds.minimum_value, ", ", bounds.maximum_value, ")")
 
+# Kernels that ask the lines get them as an argument of their own, so that the others don't depend on them
 Adapt.adapt_structure(to, bounds::BoundsPreservation) =
     BoundsPreservation(Adapt.adapt(to, bounds.minimum_value),
                        Adapt.adapt(to, bounds.maximum_value),
                        Adapt.adapt(to, bounds.maximum_courant_number),
-                       Adapt.adapt(to, bounds.limiter))
+                       Adapt.adapt(to, bounds.harmless_distance),
+                       Adapt.adapt(to, bounds.limiter),
+                       nothing)
 
 Architectures.on_architecture(to, bounds::BoundsPreservation) =
     BoundsPreservation(on_architecture(to, bounds.minimum_value),
                        on_architecture(to, bounds.maximum_value),
                        on_architecture(to, bounds.maximum_courant_number),
-                       on_architecture(to, bounds.limiter))
+                       on_architecture(to, bounds.harmless_distance),
+                       on_architecture(to, bounds.limiter),
+                       on_architecture(to, bounds.lines))
 
 const _ε₂ = 1e-20
 
@@ -80,10 +95,81 @@ end
 @inline constant_stencil(::Tuple{}, cᵢ) = true
 @inline constant_stencil(ψₛ::Tuple, cᵢ) = (first(ψₛ) == cᵢ) & constant_stencil(Base.tail(ψₛ), cᵢ)
 
-@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, ω̂₁, α)
+#####
+##### Stencils that can't change θ, because they stay close to their cell
+#####
+##### θ = min(1, |cᵐⁱⁿ - cᵢ| / |m - cᵢ - ε₂|, |cᵐᵃˣ - cᵢ| / |M - cᵢ + ε₂|) is 1 as long as no candidate for m and M is farther from
+##### cᵢ than the nearer bound. c⁻ and c⁺ are means of the reconstructions from N stencils, whose weights are positive and have the sum 1,
+##### so they are no farther from cᵢ than the farthest of those, and p̃ - cᵢ = -ω̂₁ α (c⁻ - cᵢ + c⁺ - cᵢ). If each neighbor, m cells away,
+##### is within m times a slope of cᵢ, the farthest candidate is within `farthest_reconstruction` times that slope times max(1, 2 ω̂₁ α).
+##### Then the direction needs no reconstruction, and θ has the same bits.
+#####
+
+# How far a reconstruction is from its cell at most, if each neighbor differs from it by its distance in cells: the largest ∑ |cⱼ| |mⱼ|
+function farthest_reconstruction(buffer::Int)
+    distances = map(0:buffer - 1) do stencil
+        c = stencil_coefficients(BigFloat, 50, stencil, collect(1:100), collect(1:100); order=buffer)
+        return sum(abs(c[j]) * abs(j - 1 - stencil) for j in 1:buffer)
+    end
+    return maximum(distances)
+end
+
+for buffer in advection_buffers[2:end], FT in fully_supported_float_types
+    @eval @inline inverse_farthest_reconstruction(::WENO{$buffer, $FT}) = $(FT(1 / farthest_reconstruction(buffer)))
+end
+
+"""
+    harmless_slope(scheme, cᵢ)
+
+How much the value may change from cell to cell around a cell with the value `cᵢ`, so that the reconstructions of the
+bounds-preserving `scheme` can't change its rescaling factor.
+"""
+@inline function harmless_slope(scheme::BoundsPreservingWENO, cᵢ::FT) where FT
+    (; minimum_value, maximum_value, harmless_distance) = scheme.bounds
+    ε₂ = convert(FT, _ε₂)
+    # the smoothness indicators of values beyond √floatmax overflow
+    largest = convert(FT, 1e17)
+    distance = min(abs(cᵢ - minimum_value), abs(maximum_value - cᵢ), largest)
+    slope_at_one = harmless_distance * inverse_farthest_reconstruction(scheme)
+
+    # The second term, and the 1 % in `harmless_distance`, are more than all sums, products and approximate divisions are rounded by,
+    # and the third is more than ε₂ changes
+    slope = max(distance * slope_at_one - 100 * eps(FT) * abs(cᵢ) - 1000 * ε₂, zero(FT))
+    # Below, m - cᵢ - ε₂ and M - cᵢ + ε₂ are rounded to -ε₂ and ε₂ if m - cᵢ and M - cᵢ are small enough
+    slope = max(slope, ifelse(abs(cᵢ) <= ε₂ / 100, convert(FT, 0.2) * ε₂ * eps(FT) * slope_at_one, zero(FT)))
+    # The factor of a cell at one of its bounds is zero
+    return ifelse(distance == 0, largest, slope)
+end
+
+# Listing `F132` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off: then only constant stencils are left out
+leaves_out_harmless_stencils() = true
+
+@inline possible_slope(scheme, cᵢ) = leaves_out_harmless_stencils() ? harmless_slope(scheme, cᵢ) : nothing
+
+@inline is_harmless(ψₛ, cᵢ, ::Nothing) = constant_stencil(ψₛ, cᵢ)
+@inline is_harmless(ψₛ::NTuple{L, Any}, cᵢ, slope::Number) where L =
+    reduce(&, ntuple(@inline(m -> abs(@inbounds(ψₛ[m]) - cᵢ) <= abs(m - (L + 1) ÷ 2) * slope), Val(L)))
+
+# With `loads_first` the values along all directions are loaded before the first one is looked at. That takes one wait for
+# memory and not three, but also loads values for nothing where a stencil doesn't fit into the domain
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{false}) = (nothing, nothing, nothing)
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ψz::Tuple) =        # the vertical values are there already
+    (centered_stencil_values(i, j, k, grid, scheme, Val(1), c, cᵢ), centered_stencil_values(i, j, k, grid, scheme, Val(2), c, cᵢ), ψz)
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{true}) =
+    (centered_stencil_values(i, j, k, grid, scheme, Val(1), c, cᵢ),
+     centered_stencil_values(i, j, k, grid, scheme, Val(2), c, cᵢ),
+     centered_stencil_values(i, j, k, grid, scheme, Val(3), c, cᵢ))
+
+@inline center_value(i, j, k, c, loads_first) = @inbounds c[i, j, k]
+@inline center_value(i, j, k, c, ψz::NTuple{5, Any}) = @inbounds ψz[3]
+
+@inline loaded_stencil(ψₛ::Tuple, i, j, k, grid, scheme, dir, c, cᵢ) = ψₛ
+@inline loaded_stencil(::Nothing, i, j, k, grid, scheme, dir, c, cᵢ) = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
+
+@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing, slope = nothing)
     if centered_stencil_has_data(i, j, k, grid, scheme, dir)
-        ψₛ = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
-        constant_stencil(ψₛ, cᵢ) && return m, M
+        ψₛ = loaded_stencil(ψₛ, i, j, k, grid, scheme, dir, c, cᵢ)
+        is_harmless(ψₛ, cᵢ, slope) && return m, M
         c⁻, c⁺ = paired_weno_reconstructions(scheme, ψₛ)
     else
         c⁻ = biased_interpolate(i, j, k, grid, scheme, RightBias, dir, (Center(), Center(), Center()), c)
@@ -95,11 +181,15 @@ end
 end
 
 # Support for Flat directions
-@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁, α, args...) = (m, M)
 
-@inline function bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c)
+@inline bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c, loads_first = Val(false)) =
+    bounds_preserving_limiter(i, j, k, grid, scheme, c, loads_first, possible_slope(scheme, center_value(i, j, k, c, loads_first)))
+
+# With the `slope` up to which a stencil is harmless, or `nothing`
+@inline function bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c, loads_first, slope)
     FT = eltype(c)
     ε₂ = convert(FT, _ε₂)
 
@@ -108,12 +198,13 @@ end
     ω̂₁ = scheme.bounds.maximum_courant_number
     α = one(FT) / (one(FT) - 2ω̂₁)
 
-    cᵢ = @inbounds c[i, j, k]
+    cᵢ = center_value(i, j, k, c, loads_first)
 
+    ψx, ψy, ψz = centered_stencils(i, j, k, grid, scheme, c, cᵢ, loads_first)
     m, M = cᵢ, cᵢ
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁, α)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁, α)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁, α)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁, α, ψx, slope)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁, α, ψy, slope)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁, α, ψz, slope)
 
     θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
     θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))
@@ -140,8 +231,12 @@ only its bottom and top halos are filled afterwards and no halo is communicated.
 function update_bounds_preserving_limiter!(scheme::BoundsPreservingWENO, grid, c)
     isnothing(c) && return nothing # the `momentum` entry has no tracer to limit
     θ = scheme.bounds.limiter
-    parameters = horizontally_extended_interior_kernel_parameters(grid)
-    launch!(architecture(grid), grid, parameters, _compute_bounds_preserving_limiter!, θ, grid, scheme, c)
+    if isnothing(tracer_lines(scheme))
+        parameters = horizontally_extended_interior_kernel_parameters(grid)
+        launch!(architecture(grid), grid, parameters, _compute_bounds_preserving_limiter!, θ, grid, scheme, c)
+    else # the fluxes rely on the lines as they rely on the limiter
+        compute_bounds_preserving_limiters!((scheme,), grid, (c,))
+    end
     fill_bottom_and_top_halo!(θ.data, θ.boundary_conditions, θ.indices, (Center(), Center(), Center()), grid)
     return nothing
 end

@@ -11,6 +11,7 @@ using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries, immersed_ce
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization
 using Oceananigans.Operators: Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ
 using Oceananigans.Utils: SumOfArrays
+using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
 using KernelInterface: KernelInterface
 using Random
@@ -791,6 +792,137 @@ function limiter_is_upwind(grid, scheme, velocity, c, i, j, k)
                 limited_by_index(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, side, c), velocity, (i, j-1, k), (i, j, k), c, θ)) &&
            same(upwind_reconstructed_tracer_z(i, j, k, grid, scheme, velocity, c),
                 limited_by_index(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, side, c), velocity, (i, j, k-1), (i, j, k), c, θ))
+end
+
+# Arguments of a kernel go through `Adapt.adapt`, so each number and array has to be in the same field after it
+@testset "An adapted bounds-preserving scheme is the same scheme [$FT]" for FT in (Float32, Float64)
+    grid = RectilinearGrid(CPU(), FT; size=(12, 12, 12), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Periodic))
+    scheme = materialize_advection(WENO(FT; order=5, bounds=(0, 1000), maximum_courant_number=0.4), grid)
+    c, U = CenterField(grid), (u = XFaceField(grid), v = YFaceField(grid), w = ZFaceField(grid))
+    set!(c, (x, y, z) -> x < 0.4 ? 0 : exp(3x) * (1 + sinpi(6y) * cospi(4z) / 2))
+    foreach((field, value) -> set!(field, value), U, (1, 0.7, -0.3))
+    foreach(fill_halo_regions!, (c, U...))
+    update_bounds_preserving_limiter!(scheme, grid, c)
+    fill_halo_regions!(scheme.bounds.limiter)
+    @test any(<(1), interior(scheme.bounds.limiter))
+
+    adapted = Adapt.adapt(Array, scheme)
+    for name in (:minimum_value, :maximum_value, :maximum_courant_number, :harmless_distance)
+        @test getfield(adapted.bounds, name) === getfield(scheme.bounds, name)
+    end
+    @test adapted.bounds.limiter isa AbstractArray && parent(adapted.bounds.limiter) == parent(scheme.bounds.limiter)
+    @test isnothing(adapted.bounds.lines)
+    for i in 1:12, j in 1:12, k in (1, 6, 12)
+        @test bounds_preserving_limiter(i, j, k, grid, adapted, c) === bounds_preserving_limiter(i, j, k, grid, scheme, c)
+        @test div_Uc(i, j, k, grid, adapted, U, c) === div_Uc(i, j, k, grid, scheme, U, c)
+    end
+end
+
+# Three stencils through the cell (8, 8, 8), as an array
+struct StencilsOfACell{FT} <: AbstractArray{FT, 3}
+    center :: Base.RefValue{FT}
+    arms :: Matrix{FT} # the value `m - 8` cells from the center along dimension `d` is `arms[d, m]`
+end
+Base.size(::StencilsOfACell) = (15, 15, 15)
+Base.getindex(c::StencilsOfACell, i::Int, j::Int, k::Int) =
+    i != 8 ? c.arms[1, i] : j != 8 ? c.arms[2, j] : k != 8 ? c.arms[3, k] : c.center[]
+
+# Values around a cell in the corners of the window that `harmless_slope` allows, stretched by `scale`, and some outside of it.
+# Returns how many limiters differ in any bit from those that only leave out constant stencils, and the part of all stencils that is left out.
+function limiters_beside_harmless_stencils(rng, grid, scheme::WENO{N, FT}; scale=1, cells=20_000, special_values=()) where {N, FT}
+    cᵐⁱⁿ, cᵐᵃˣ = scheme.bounds.minimum_value, scheme.bounds.maximum_value
+    c = StencilsOfACell(Ref(zero(FT)), zeros(FT, 3, 15))
+    any_size(from, to) = rand(rng, (-1, 1)) * FT(2)^(from + (to - from) * rand(rng, FT))
+    different, left_out = 0, 0
+
+    for n in 1:cells
+        c.center[] = cᵢ = (any_size(-56, 4),                                                   # about what tracers are
+                           any_size(-110, -66),                                                # below ε₂
+                           rand(rng, (cᵐⁱⁿ, zero(FT), -zero(FT), isfinite(cᵐᵃˣ) ? cᵐᵃˣ : zero(FT))), # at a bound
+                           (isfinite(cᵐᵃˣ) ? cᵐᵃˣ : zero(FT)) + any_size(-24, 0),              # close to a bound, on either side
+                           any_size(10, 90))[mod1(n, 5)]
+        slope = scale * Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+        for d in 1:3, m in 1:15
+            corner = cᵢ + rand(rng, (-1, -1, 0, 1, 1, 2rand(rng, FT) - 1)) * abs(m - 8) * slope
+            far = rand(rng) < 0.02
+            c.arms[d, m] = far ? cᵢ * (1 + 3rand(rng, FT)) : corner
+            isempty(special_values) || rand(rng) < 0.05 && (c.arms[d, m] = rand(rng, special_values))
+        end
+
+        reference = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), nothing)
+        limiter = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), FT(slope))
+        different += !isequal(reference, limiter)
+        left_out += count(1:3) do d
+            ψₛ = Oceananigans.Advection.centered_stencil_values(8, 8, 8, grid, scheme, Val(d), c, cᵢ)
+            Oceananigans.Advection.is_harmless(ψₛ, cᵢ, FT(slope))
+        end
+    end
+
+    return different, left_out / 3cells
+end
+
+# For order 3 and Courant numbers up to 1/4, nothing is given away but the 1 % that is left for rounding: with neighbors at equal distances
+# on both sides of the cell, both faces are half that distance away from it. So this test sees a slope that is 2 % too large.
+@testset "The harmless slope of order 3 is as large as it can be [$FT, Courant number $maximum_courant_number]" for FT in (Float32, Float64), maximum_courant_number in (0.1, 1//4)
+    grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(FT; order=3, bounds=(0.0, Inf), maximum_courant_number, weight_computation=Oceananigans.Utils.NormalDivision)
+    for cᵢ in FT.((1, 0.3, 7e-5, 2e-12, 3e4)), (scale, changes) in ((0.999, false), (1, false), (1.005, false), (1.02, true))
+        slope = FT(scale) * Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+        c = StencilsOfACell(Ref(cᵢ), fill(cᵢ, 3, 15))
+        c.arms[1, 7], c.arms[1, 9] = cᵢ + prevfloat(slope), cᵢ - prevfloat(slope)
+        θ = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), nothing)
+        @test bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), slope) == 1
+        @test (θ == 1) != changes
+    end
+end
+
+# The worst case that a search over 10⁹ stencils found: neighbors at the end of the window take the inner value to 0.99 of the distance from
+# the bound. 1 % farther away they still change nothing, and at 1.05 % they do.
+@testset "The worst stencil of order 3 [Courant number $maximum_courant_number]" for maximum_courant_number in (0.1, 0.2, 1//4)
+    grid = RectilinearGrid(CPU(), Float32; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(Float32; order=3, bounds=(-1.0, 1.0), maximum_courant_number, weight_computation=Oceananigans.Utils.NormalDivision)
+    cᵢ, c⁻, c⁺ = 7.514309f-5, 1.9799263f0, -1.9797761f0
+    slope = Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+    @test abs(c⁻ - cᵢ) ≤ slope && abs(c⁺ - cᵢ) ≤ slope && slope < 1.0001f0 * abs(c⁺ - cᵢ)
+    for (scale, changes) in ((1, false), (1.01, false), (1.0105, true))
+        c = StencilsOfACell(Ref(cᵢ), fill(cᵢ, 3, 15))
+        c.arms[1, 7], c.arms[1, 9] = cᵢ + Float32(scale) * (c⁻ - cᵢ), cᵢ + Float32(scale) * (c⁺ - cᵢ)
+        θ = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), nothing)
+        @test (θ == 1) != changes
+        @test bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), 1.1f0 * slope) == 1
+    end
+end
+
+@testset "The farthest reconstruction of each order" begin
+    @test Float64.(Oceananigans.Advection.farthest_reconstruction.(2:6)) ≈ [1//2, 11//6, 29//6, 337//30, 737//30]
+end
+
+@testset "Stencils close to their cell are left out, and no limiter changes [$FT, order $order, $bounds]" for FT in (Float32, Float64), order in (3, 5, 7, 9, 11),
+                                                                                    (bounds, maximum_courant_number) in (((0.0, Inf), 5//18), ((0.0, 1.0), 5//18), ((0.0, 1.0), 0.1), ((-1.0, 1.0), 0.1), ((0.2, 0.7), 0.45), ((-Inf, 0.5), 5//18))
+    grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(FT; order, bounds, maximum_courant_number, weight_computation=Oceananigans.Utils.NormalDivision)
+    rng = MersenneTwister(order)
+
+    different, left_out = limiters_beside_harmless_stencils(rng, grid, scheme)
+    @test different == 0
+    @test left_out > (order == 11 ? 0.25 : 0.3) # each of the order - 1 neighbors may be one of the values far away
+
+    # infinities, NaN, zeros of both signs, denormals, and values whose squares overflow
+    special_values = FT.((NaN, Inf, -Inf, 0, -0.0, 1e-45, 1e19, 1e30))
+    different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; special_values)
+    @test different == 0
+
+    # These tests see a slope that is too large. It has to be some times too large, because the proof takes the farthest of all
+    # stencils, and the weights of WENO prefer others: that stencil is the roughest one.
+    if order ≤ 5 && maximum_courant_number == 5//18
+        different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; scale=order - 1, cells=100_000)
+        @test different > 0
+    end
+
+    # nothing is left out where the stencil doesn't fit into the domain
+    c = CenterField(grid)
+    set!(c, 0.3)
+    @test bounds_preserving_limiter(8, 8, 1, grid, scheme, c) == bounds_preserving_limiter(8, 8, 1, grid, scheme, c, Val(false), nothing)
 end
 
 @testset "The limiter is that of the upwind cell, also without wind and beside cells without a value" begin
