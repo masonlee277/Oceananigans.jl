@@ -13,13 +13,16 @@ switched_off(optimization) = lists("AEOLUS_INFRA_DISABLE", optimization)
 switched_on(optimization) = lists("AEOLUS_INFRA_ENABLE", optimization)
 
 """
-    levels_in_a_block(arch, grid, arrays; multiple_of = 1)
+    compress_memory!(arch, x)
 
-How many levels a launch block of a kernel that goes up the columns and touches `arrays` should do, or `nothing`
-if it should do whole columns. An architecture asks for blocks if its memory is slow when many parts of it are in
-use at the same time. `arrays` is a tuple of fields, arrays, numbers and further tuples.
+Move the large arrays of `x` into memory that the hardware compresses without loss, where `arch` has it, so that fewer bytes come from
+memory. `x` is a field, an array, a solver, or a tuple of them. Their values stay as they are, and they take as much memory as before.
+
+Choose arrays whose neighbors in x have nearly the same value, or are zero. The others gain nothing. And choose few for a kernel that goes
+up the columns: it is up to four times as slow if all it touches at once is more than about 1 GB of such memory. Call this before a time
+step is captured as a graph.
 """
-levels_in_a_block(arch, grid, arrays; multiple_of = 1) = nothing
+compress_memory!(arch, x) = nothing
 
 """
     abstract type DeviceRuntimeObject

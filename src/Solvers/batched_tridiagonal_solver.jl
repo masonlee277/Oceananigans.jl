@@ -81,10 +81,6 @@ const ZTridiagonalSolver = BatchedTridiagonalSolver{A, B, C, T, G, P, <:ZDirecti
 
 Architectures.architecture(solver::BatchedTridiagonalSolver) = architecture(solver.grid)
 
-# A second array like `scratch`. (`similar` would take it from ordinary memory)
-another(scratch, grid) = similar(scratch)
-another(scratch::DenseArray, grid) = working_zeros(architecture(grid), eltype(scratch), size(scratch)...)
-
 """
 $(SIGNATURES)
 
@@ -148,13 +144,13 @@ function BatchedTridiagonalSolver(grid;
                                   lower_diagonal,
                                   diagonal,
                                   upper_diagonal,
-                                  scratch = working_zeros(architecture(grid), eltype(grid), worksize(grid)...),
+                                  scratch = zeros(architecture(grid), eltype(grid), worksize(grid)...),
                                   parameters = nothing,
                                   tridiagonal_direction = ZDirection(),
                                   factorized = false)
 
     factors = if factorized
-        TridiagonalFactors(another(scratch, grid), another(scratch, grid), identity_flags(grid, diagonal, tridiagonal_direction))
+        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction))
     else
         nothing
     end

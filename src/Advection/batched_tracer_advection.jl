@@ -191,13 +191,12 @@ end
 ##### 1-pass fused :xy z-streaming kernel for WENO5
 #####
 
-@inline init_z6_stencils(i, j, k, ::Tuple{}) = ()
+@inline init_z6_stencils(i, j, ::Tuple{}) = ()
 
-# The six cells around the lower face of level `k`
-@inline function init_z6_stencils(i, j, k, fields::Tuple)
+@inline function init_z6_stencils(i, j, fields::Tuple)
     c = first(fields)
-    ψ = @inbounds (c[i, j, k-3], c[i, j, k-2], c[i, j, k-1], c[i, j, k], c[i, j, k+1], c[i, j, k+2])
-    return (ψ, init_z6_stencils(i, j, k, Base.tail(fields))...)
+    ψ = @inbounds (c[i, j, -2], c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2], c[i, j, 3])
+    return (ψ, init_z6_stencils(i, j, Base.tail(fields))...)
 end
 
 @inline advance_z6_stencils(i, j, k, ::Tuple{}, ::Tuple{}) = ()
@@ -274,18 +273,20 @@ end
     return batch_store_zstream!(i, j, k, V⁻¹, Base.tail(Gs), Base.tail(totals), Base.tail(F⁻), Base.tail(F⁺), sign, accumulate)
 end
 
-# From level `k₀` to `k₁`. The lower face of `k₀` is computed as the upper face of the level below it is, so where a column is
-# divided doesn't change a bit. With shared faces in x, `k₀ - 1` has to be a multiple of `levels_ahead`.
-@inline function stream_flux_divergence!(i, j, k₀, k₁, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate, x_faces)
+@kernel function _zstream_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
+                                                   ρ, u, v, w, offset, fields::NTuple{K, Any},
+                                                   sign::Val, accumulate::Val, x_faces) where K
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
     later = zero(grid)
 
-    stencils = init_z6_stencils(i, j, k₀, fields)
-    θ⁻ = load_z_limiters(i, j, k₀ - 1, schemes)
-    θ⁰ = load_z_limiters(i, j, k₀, schemes)
+    stencils = init_z6_stencils(i, j, fields)
+    θ⁻ = load_z_limiters(i, j, 0, schemes)
+    θ⁰ = load_z_limiters(i, j, 1, schemes)
 
-    F⁻ = face_streaming_z_fluxes(i, j, k₀, grid, schemes, ρ, w, offset, fields, stencils, θ⁻, θ⁰)
+    F⁻ = face_streaming_z_fluxes(i, j, 1, grid, schemes, ρ, w, offset, fields, stencils, θ⁻, θ⁰)
 
-    for k in k₀:k₁
+    for k in 1:Nz
         totals, later = batch_flux_div_x(x_faces, i, j, k, grid, schemes, ρ, u, fields, later)
         totals = batch_add_flux_div_y(i, j, k, grid, totals, schemes, ρ, v, fields)
 
@@ -299,25 +300,6 @@ end
         F⁻ = F⁺
         θ⁰ = θ⁺
     end
-
-    return nothing
-end
-
-@kernel function _zstream_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
-                                                   ρ, u, v, w, offset, fields::NTuple{K, Any},
-                                                   sign::Val, accumulate::Val, x_faces) where K
-    i, j = @index(Global, NTuple)
-    stream_flux_divergence!(i, j, 1, size(grid, 3), Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate, x_faces)
-end
-
-# The same in blocks of `L` levels, launched level by level of blocks from the ground up
-@kernel function _zstream_batched_flux_divergence_in_blocks!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
-                                                             ρ, u, v, w, offset, fields::NTuple{K, Any},
-                                                             sign::Val, accumulate::Val, x_faces, ::Val{L}) where {K, L}
-    i, j, block = @index(Global, NTuple)
-    k₀ = (block - 1) * L + 1
-    k₁ = min(k₀ + L - 1, size(grid, 3))
-    stream_flux_divergence!(i, j, k₀, k₁, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate, x_faces)
 end
 
 #####
@@ -440,25 +422,13 @@ end
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true)
 
 # Nothing spills with 96 registers. With 64, up to 440 bytes do.
-@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_zstream_batched_flux_divergence!), typeof(_zstream_batched_flux_divergence_in_blocks!)}) =
+@inline Utils.kernel_backend(arch, grid, ::typeof(_zstream_batched_flux_divergence!)) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
 
 # With fewer registers more warps fit, but a thread waits more often on each level, because `ptxas` spreads its loads. On an H100
 # with 96 registers, 3 scalars have 6 waits per level and 20 warps, and 4 scalars 10 waits. 4 scalars with 112 have 6 waits and 16 warps.
 # Listing `F112` in the environment variable `AEOLUS_INFRA_DISABLE` gives all of them 96.
 zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112 : 96
-
-limiter_field(scheme) = nothing
-limiter_field(scheme::BoundsPreservingWENO5) = scheme.bounds.limiter
-
-launch_zstream!(::Nothing, arch, grid, arguments...; options...) =
-    launch!(arch, grid, :xy, _zstream_batched_flux_divergence!, arguments...; options...)
-
-function launch_zstream!(levels::Int, arch, grid, arguments...; options...)
-    Nx, Ny, Nz = size(grid)
-    blocks = KernelParameters((Nx, Ny, cld(Nz, levels)), (0, 0, 0))
-    launch!(arch, grid, blocks, _zstream_batched_flux_divergence_in_blocks!, arguments..., Val(levels); options...)
-end
 
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
@@ -470,11 +440,11 @@ end
     zstream = use_zstream_advection(grid, schemes) && (shared ? K <= 4 : K <= 3)
     maxregs = zstream_registers(Val(K))
     x_faces = zstream ? shared_x_faces(arch, grid, workgroup, schemes, fields) : nothing
-    levels = zstream ? Utils.levels_in_a_block(arch, grid, (Gs, map(limiter_field, schemes), U.u, U.v, U.w, density, offset, fields); multiple_of = levels_ahead) : nothing
 
     if shared
         if zstream
-            launch_zstream!(levels, arch, grid, Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate, x_faces; workgroup, maxregs)
+            launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate, x_faces; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
@@ -482,7 +452,8 @@ end
     else
         offsets = offset isa Tuple ? offset : ntuple(_ -> offset, Val(K))
         if zstream
-            launch_zstream!(levels, arch, grid, Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate, x_faces; workgroup, maxregs)
+            launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate, x_faces; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
