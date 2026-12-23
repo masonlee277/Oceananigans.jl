@@ -793,6 +793,74 @@ function limiter_is_upwind(grid, scheme, velocity, c, i, j, k)
                 limited_by_index(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, side, c), velocity, (i, j, k-1), (i, j, k), c, θ))
 end
 
+# Three stencils through the cell (8, 8, 8), as an array
+struct StencilsOfACell{FT} <: AbstractArray{FT, 3}
+    center :: Base.RefValue{FT}
+    arms :: Matrix{FT} # the value `m - 8` cells from the center along dimension `d` is `arms[d, m]`
+end
+Base.size(::StencilsOfACell) = (15, 15, 15)
+Base.getindex(c::StencilsOfACell, i::Int, j::Int, k::Int) =
+    i != 8 ? c.arms[1, i] : j != 8 ? c.arms[2, j] : k != 8 ? c.arms[3, k] : c.center[]
+
+# Values around a cell in the corners of the window that `harmless_slope` allows, stretched by `scale`, and some outside of it.
+# Returns how many limiters differ in any bit from those that only leave out constant stencils, and the part of all stencils that is left out.
+function limiters_beside_harmless_stencils(rng, grid, scheme::WENO{N, FT}; scale=1, cells=20_000, special_values=()) where {N, FT}
+    cᵐⁱⁿ, cᵐᵃˣ = scheme.bounds.minimum_value, scheme.bounds.maximum_value
+    c = StencilsOfACell(Ref(zero(FT)), zeros(FT, 3, 15))
+    any_size(from, to) = rand(rng, (-1, 1)) * FT(2)^(from + (to - from) * rand(rng, FT))
+    different, left_out = 0, 0
+
+    for n in 1:cells
+        c.center[] = cᵢ = (any_size(-56, 4),                                                   # about what tracers are
+                           any_size(-110, -66),                                                # below ε₂
+                           rand(rng, (cᵐⁱⁿ, zero(FT), -zero(FT), isfinite(cᵐᵃˣ) ? cᵐᵃˣ : zero(FT))), # at a bound
+                           (isfinite(cᵐᵃˣ) ? cᵐᵃˣ : zero(FT)) + any_size(-24, 0),              # close to a bound, on either side
+                           any_size(10, 90))[mod1(n, 5)]
+        slope = scale * Oceananigans.Advection.harmless_slope(scheme, cᵢ)
+        for d in 1:3, m in 1:15
+            corner = cᵢ + rand(rng, (-1, -1, 0, 1, 1, 2rand(rng, FT) - 1)) * abs(m - 8) * slope
+            far = rand(rng) < 0.02
+            c.arms[d, m] = far ? cᵢ * (1 + 3rand(rng, FT)) : corner
+            isempty(special_values) || rand(rng) < 0.05 && (c.arms[d, m] = rand(rng, special_values))
+        end
+
+        reference = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), nothing)
+        limiter = bounds_preserving_limiter(8, 8, 8, grid, scheme, c, Val(false), FT(slope))
+        different += !isequal(reference, limiter)
+        left_out += count(1:3) do d
+            ψₛ = Oceananigans.Advection.centered_stencil_values(8, 8, 8, grid, scheme, Val(d), c, cᵢ)
+            Oceananigans.Advection.is_harmless(ψₛ, cᵢ, FT(slope))
+        end
+    end
+
+    return different, left_out / 3cells
+end
+
+@testset "Stencils close to their cell are left out, and no limiter changes [$FT, order $order, $bounds]" for FT in (Float32, Float64), order in (3, 5, 7, 9),
+                                                                                    (bounds, maximum_courant_number) in (((0.0, Inf), 5//18), ((0.0, 1.0), 5//18), ((-1.0, 1.0), 0.1), ((0.2, 0.7), 0.45), ((-Inf, 0.5), 5//18))
+    grid = RectilinearGrid(CPU(), FT; size=(15, 15, 15), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Bounded))
+    scheme = WENO(FT; order, bounds, maximum_courant_number, weight_computation=Oceananigans.Utils.NormalDivision)
+    rng = MersenneTwister(order)
+
+    different, left_out = limiters_beside_harmless_stencils(rng, grid, scheme)
+    @test different == 0
+    @test left_out > 0.5
+
+    # infinities, NaN, zeros of both signs, denormals, and values whose squares overflow
+    special_values = FT.((NaN, Inf, -Inf, 0, -0.0, 1e-45, 1e19, 1e30))
+    different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; special_values)
+    @test different == 0
+
+    # the window is about as wide as it can be, so these tests would see one that is too wide
+    different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; scale=1.2, cells=100_000)
+    @test different > 0
+
+    # nothing is left out where the stencil doesn't fit into the domain
+    c = CenterField(grid)
+    set!(c, 0.3)
+    @test bounds_preserving_limiter(8, 8, 1, grid, scheme, c) == bounds_preserving_limiter(8, 8, 1, grid, scheme, c, Val(false), nothing)
+end
+
 @testset "The limiter is that of the upwind cell, also without wind and beside cells without a value" begin
     for FT in float_types, topology in ((Periodic, Periodic, Periodic), (Bounded, Bounded, Bounded))
         grid = RectilinearGrid(CPU(), FT; size=(4, 5, 6), halo=(4, 4, 3), extent=(1, 1, 1), topology)
