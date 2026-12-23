@@ -11,6 +11,7 @@ using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries, immersed_ce
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization
 using Oceananigans.Operators: Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ
 using Oceananigans.Utils: SumOfArrays
+using Adapt: Adapt
 using KernelAbstractions: @kernel, @index
 using KernelInterface: KernelInterface
 using Random
@@ -791,6 +792,30 @@ function limiter_is_upwind(grid, scheme, velocity, c, i, j, k)
                 limited_by_index(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, side, c), velocity, (i, j-1, k), (i, j, k), c, θ)) &&
            same(upwind_reconstructed_tracer_z(i, j, k, grid, scheme, velocity, c),
                 limited_by_index(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, side, c), velocity, (i, j, k-1), (i, j, k), c, θ))
+end
+
+# Arguments of a kernel go through `Adapt.adapt` on a GPU, and on a CPU they don't. So each number and array has to be in the same field after it
+@testset "An adapted bounds-preserving scheme is the same scheme [$FT]" for FT in (Float32, Float64)
+    grid = RectilinearGrid(CPU(), FT; size=(12, 12, 12), halo=(6, 6, 6), extent=(1, 1, 1), topology=(Periodic, Periodic, Periodic))
+    scheme = materialize_advection(WENO(FT; order=5, bounds=(0, 1000), maximum_courant_number=0.4), grid)
+    c, U = CenterField(grid), (u = XFaceField(grid), v = YFaceField(grid), w = ZFaceField(grid))
+    set!(c, (x, y, z) -> x < 0.4 ? 0 : exp(3x) * (1 + sinpi(6y) * cospi(4z) / 2))
+    foreach((field, value) -> set!(field, value), U, (1, 0.7, -0.3))
+    foreach(fill_halo_regions!, (c, U...))
+    update_bounds_preserving_limiter!(scheme, grid, c)
+    fill_halo_regions!(scheme.bounds.limiter)
+    @test any(<(1), interior(scheme.bounds.limiter))
+
+    adapted = Adapt.adapt(Array, scheme)
+    for name in (:minimum_value, :maximum_value, :maximum_courant_number, :harmless_distance)
+        @test getfield(adapted.bounds, name) === getfield(scheme.bounds, name)
+    end
+    @test adapted.bounds.limiter isa AbstractArray && parent(adapted.bounds.limiter) == parent(scheme.bounds.limiter)
+    @test isnothing(adapted.bounds.lines)
+    for i in 1:12, j in 1:12, k in (1, 6, 12)
+        @test bounds_preserving_limiter(i, j, k, grid, adapted, c) === bounds_preserving_limiter(i, j, k, grid, scheme, c)
+        @test div_Uc(i, j, k, grid, adapted, U, c) === div_Uc(i, j, k, grid, scheme, U, c)
+    end
 end
 
 # Three stencils through the cell (8, 8, 8), as an array

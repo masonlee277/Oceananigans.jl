@@ -4,7 +4,7 @@ using Oceananigans.Utils: launch!
 using KernelAbstractions: @index, @kernel
 
 """
-    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, lines = nothing)
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number; limiter = nothing, lines = nothing)
 
 The interval a tracer is restricted to, the Courant number ``ω̂₁`` up to which the bound holds, and the field
 `limiter` holding the cell-wise rescaling factor ``θ``. `limiter` is `nothing` until the scheme is materialized
@@ -19,7 +19,8 @@ struct BoundsPreservation{FT, L, Z}
     lines :: Z
 end
 
-BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, lines=nothing) =
+# (with keywords, so that no call can take one field for another)
+BoundsPreservation(minimum_value, maximum_value, maximum_courant_number; limiter=nothing, lines=nothing) =
     BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, harmless_distance(maximum_courant_number), limiter, lines)
 
 # How far c⁻ and c⁺ may be from a cell, as a part of its distance from the nearer bound, so that no candidate reaches the bound: p̃ is
@@ -34,7 +35,8 @@ Adapt.adapt_structure(to, bounds::BoundsPreservation) =
                        Adapt.adapt(to, bounds.maximum_value),
                        Adapt.adapt(to, bounds.maximum_courant_number),
                        Adapt.adapt(to, bounds.harmless_distance),
-                       Adapt.adapt(to, bounds.limiter))
+                       Adapt.adapt(to, bounds.limiter),
+                       nothing)
 
 Architectures.on_architecture(to, bounds::BoundsPreservation) =
     BoundsPreservation(on_architecture(to, bounds.minimum_value),

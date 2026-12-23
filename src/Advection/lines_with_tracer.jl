@@ -382,7 +382,7 @@ with_tracer_lines(scheme, grid) = scheme
 function with_tracer_lines(scheme::WENO{3, FT, WCT, <:Any, <:BoundsPreservation}, grid) where {FT, WCT}
     b = scheme.bounds
     leaves_out_lines(b, grid) || return scheme
-    bounds = BoundsPreservation(b.minimum_value, b.maximum_value, b.maximum_courant_number, b.limiter, TracerLines(grid))
+    bounds = BoundsPreservation(b.minimum_value, b.maximum_value, b.maximum_courant_number; b.limiter, lines=TracerLines(grid))
     return WENO{3, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
 end
 
