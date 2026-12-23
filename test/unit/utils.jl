@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using KernelAbstractions: KernelAbstractions, @kernel, @index
+using KernelAbstractions: KernelAbstractions, @kernel, @index, @localmem, @synchronize
 using Oceananigans.Architectures: convert_to_device
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
                           StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints, join_backends, with_accuracy,
@@ -11,7 +11,7 @@ using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_inte
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, atomic_increment!
+                          supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -259,6 +259,21 @@ end
     if lane == 1 && mask != UInt32(0)
         slot = atomic_increment!(count)
         @inbounds masks[slot] = (UInt32(j), mask)
+    end
+end
+
+@inline row_and_mask(n, mask, first_row) = (UInt32(first_row + n - 1), mask)
+
+# The warps of a workgroup, one for each row, list themselves together. Lane `n` of row `j` has work if bit `n - 1` of `works[j]` is set
+@kernel function _test_list_warps_together_kernel!(list, count, works, ::Val{rows}) where rows
+    i, j = @index(Global, NTuple)
+    lane, row = @index(Local, NTuple)
+    masks = @localmem UInt32 (rows,)
+    mask = warp_ballot(@inbounds(works[j] >>> (lane - 1)) & UInt32(1) != UInt32(0))
+    lane == 1 && (@inbounds masks[row] = mask)
+    @synchronize()
+    if lane == 1 && row == 1
+        list_active_warps!(row_and_mask, list, count, masks, 1:min(rows, length(works) - j + 1), j)
     end
 end
 
@@ -1923,6 +1938,20 @@ end
         @test atomic_increment!(counter) === Int32(1)
         @test counter[1] === Int32(1)
 
+        # The warps of a group get their entries with one addition. The fourth lies outside of the grid.
+        masks, counter, list = UInt32[0x1, 0x0, 0x3, 0x7], Int32[2], zeros(UInt32, 6)
+        list_active_warps!((warp, mask, factor) -> UInt32(factor * warp) | mask, list, counter, masks, 1:3, 16)
+        @test counter[1] == 4
+        @test list == [0x00, 0x00, 0x11, 0x33, 0x00, 0x00]
+        list_active_warps!((warp, mask) -> error("No warp has work"), list, counter, zeros(UInt32, 4), 1:4)
+        @test counter[1] == 4
+        @test list_workgroup_size(device(CPU())) == 256
+        # As many as an SM has registers for, at most 512
+        for (maxregs, threads) in (64 => 512, 128 => 512, 160 => 256, 255 => 256)
+            @test list_workgroup_size(with_kernel_hints(CUDA.CUDABackend(); maxregs)) == threads
+        end
+        @test list_workgroup_size(CUDA.CUDABackend()) == 256
+
         for arch in archs
             if supports_warp_compaction(arch)
                 masks = on_architecture(arch, Vector{Tuple{UInt32, UInt32}}(undef, 3))
@@ -1934,6 +1963,18 @@ end
                 @test Array(gpu_count)[1] === Int32(2)
                 collected = sort(Array(masks)[1:2]; by = first)
                 @test collected == [(UInt32(1), UInt32(0x55555555)), (UInt32(2), UInt32(0xffff0000))]
+
+                # Six rows in groups of four: the last group is half outside, and no row of its other half has work
+                for works in (UInt32[0x1, 0x0, 0xf0000000, 0x7, 0x0, 0x80000000], UInt32[0x1, 0x2, 0x3, 0x4, 0x0, 0x0], zeros(UInt32, 6))
+                    masks = on_architecture(arch, fill((UInt32(0), UInt32(0)), 7))
+                    gpu_count = on_architecture(arch, zeros(Int32, 1))
+                    _test_list_warps_together_kernel!(device(arch), (32, 4))(masks, gpu_count, on_architecture(arch, works), Val(4); ndrange = (32, 6))
+                    Oceananigans.Utils.sync_device!(arch)
+                    expected = [(UInt32(j), work) for (j, work) in enumerate(works) if work != 0]
+                    @test Array(gpu_count)[1] == length(expected)
+                    @test sort(Array(masks)[1:length(expected)]; by = first) == expected
+                    @test all(==((UInt32(0), UInt32(0))), Array(masks)[length(expected)+1:end])
+                end
             end
         end
     end

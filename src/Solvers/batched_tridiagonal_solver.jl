@@ -25,14 +25,43 @@ the pivots `β` and the lower diagonal `a`, evaluated once by [`compute_factoriz
 The elimination ratios `t` are kept in the solver's scratch array. Together these are the
 factors `A = L U` of each system, where `L` has diagonal `β` and sub-diagonal `a`, and `U` is unit
 upper triangular with super-diagonal `t`.
+
+`identity[m₁, m₂]` is `true` for a system whose matrix is the identity and whose other factors are not
+stored, see [`is_identity`](@ref). It is `nothing` if the solver doesn't look for such systems.
 """
-struct TridiagonalFactors{B, A}
+struct TridiagonalFactors{B, A, I}
     β :: B
     a :: A
+    identity :: I
 end
 
 Adapt.adapt_structure(to, factors::TridiagonalFactors) =
-    TridiagonalFactors(adapt(to, factors.β), adapt(to, factors.a))
+    TridiagonalFactors(adapt(to, factors.β), adapt(to, factors.a), adapt(to, factors.identity))
+
+"""
+    is_identity(identity, m₁, m₂)
+
+Whether system `(m₁, m₂)` of a factorized solver with `factors.identity` is its own solution. Its other factors
+are not stored then. Systems that a GPU factors side by side in one warp agree, so a kernel may branch on it.
+"""
+@inline is_identity(::Nothing, m₁, m₂) = false
+@inline is_identity(identity, m₁, m₂) = @inbounds identity[m₁, m₂]
+
+"""
+    can_be_identity(diagonal)
+
+Whether many of the systems with the main diagonal `diagonal` are expected to have the identity as their matrix.
+Listing `F36` in the environment variable `AEOLUS_INFRA_DISABLE` factors and solves them like all others.
+"""
+can_be_identity(diagonal) = false
+
+# One number for each system, in the two dimensions in which the solver is batched
+function identity_flags(grid, diagonal, tridiagonal_direction)
+    can_be_identity(diagonal) && !switched_off("F36") || return nothing
+    batch = [worksize(grid)...]
+    deleteat!(batch, dimension(tridiagonal_direction))
+    return zeros(architecture(grid), Bool, batch...)
+end
 
 function Base.summary(solver::BatchedTridiagonalSolver)
     dirstr = prettysummary(solver.tridiagonal_direction)
@@ -107,7 +136,8 @@ The caller calls `compute_factorization!` before the first `solve!` and again wh
 coefficients change, including through `args`. A factorized `solve!` does not detect changed
 coefficients and solves the system that was last factored. The factorization uses the same
 floating-point operations as the unfactored sweep, so the solution is bitwise identical to that of
-the default, `factorized = false`.
+the default, `factorized = false`. Only a negative zero in the right-hand side can have another sign in the
+solution of a system that is left out because its matrix is the identity ([`can_be_identity`](@ref)).
 
 """
 function BatchedTridiagonalSolver(grid;
@@ -119,7 +149,11 @@ function BatchedTridiagonalSolver(grid;
                                   tridiagonal_direction = ZDirection(),
                                   factorized = false)
 
-    factors = factorized ? TridiagonalFactors(similar(scratch), similar(scratch)) : nothing
+    factors = if factorized
+        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction))
+    else
+        nothing
+    end
 
     return BatchedTridiagonalSolver(lower_diagonal, diagonal, upper_diagonal,
                                     scratch, grid, parameters, tridiagonal_direction, factors)
@@ -251,7 +285,39 @@ end
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
-    compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+    if !store_identity!(factors.identity, m₁, m₂, N, grid, a, b, c, p, args, tridiagonal_direction)
+        compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+    end
+end
+
+@inline store_identity!(::Nothing, args...) = false
+
+# A warp factors all of its systems or none, so that those who solve them don't diverge either
+@inline function store_identity!(identity, m₁, m₂, N, grid, a, b, c, p, args, tridiagonal_direction)
+    differs = !is_identity_matrix(m₁, m₂, N, grid, a, b, c, p, tridiagonal_direction, args...)
+    left_out = warp_ballot(differs) == 0
+    @inbounds identity[m₁, m₂] = left_out
+    return left_out
+end
+
+"""
+    is_identity_matrix(m₁, m₂, N, grid, a, b, c, p, tridiagonal_direction, args...)
+
+Whether the diagonal `b` of system `(m₁, m₂)` is 1 in all `N` rows and its off-diagonals `a` and `c` are 0.
+Coefficients of which more is known can extend it to find out with fewer loads.
+"""
+@inline function is_identity_matrix(m₁, m₂, N, grid, a, b, c, p, tridiagonal_direction, args...)
+    i, j, k = column_index(1, m₁, m₂, tridiagonal_direction)
+    is_identity = get_coefficient(i, j, k, grid, b, p, tridiagonal_direction, args...) == 1
+    for n = 2:N
+        i⁻, j⁻, k⁻ = column_index(n-1, m₁, m₂, tridiagonal_direction)
+        i,  j,  k  = column_index(n,   m₁, m₂, tridiagonal_direction)
+        aᵏ⁻¹ = get_coefficient(i⁻, j⁻, k⁻, grid, a, p, tridiagonal_direction, args...)
+        cᵏ⁻¹ = get_coefficient(i⁻, j⁻, k⁻, grid, c, p, tridiagonal_direction, args...)
+        bᵏ = get_coefficient(i, j, k, grid, b, p, tridiagonal_direction, args...)
+        is_identity &= (aᵏ⁻¹ == 0) & (cᵏ⁻¹ == 0) & (bᵏ == 1)
+    end
+    return is_identity
 end
 
 @inline Utils.kernel_backend(arch, grid, ::typeof(compute_batched_tridiagonal_factorization_kernel!)) =
@@ -284,7 +350,14 @@ end
 @kernel function solve_batched_tridiagonal_system_kernel!(ϕ, a, b, c, f, t, grid, p, args, tridiagonal_direction, factors)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
-    solve_batched_tridiagonal_system!(m₁, m₂, N, ϕ, a, b, c, f, t, grid, p, args, tridiagonal_direction, factors)
+    if !isnothing(factors) && is_identity(factors.identity, m₁, m₂)
+        for n = 1:N
+            i, j, k = column_index(n, m₁, m₂, tridiagonal_direction)
+            solve_first_level!(i, j, k, grid, ϕ, f, p, tridiagonal_direction, args, one(eltype(t)))
+        end
+    else
+        solve_batched_tridiagonal_system!(m₁, m₂, N, ϕ, a, b, c, f, t, grid, p, args, tridiagonal_direction, factors)
+    end
 end
 
 @inline function solve_first_level!(i, j, k, grid, ϕ, f, p, tridiagonal_direction, args, β)

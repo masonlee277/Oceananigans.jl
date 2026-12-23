@@ -1,3 +1,4 @@
+using KernelInterface: KernelInterface as KI
 using Oceananigans.TimeSteppers: time_discretization
 
 #####
@@ -86,6 +87,83 @@ end
     M⁺ = ℑxᶠᵃᵃ(i+1, j, k, grid, ρ) * Axᶠᶜᶜ(i+1, j, k, grid) * u⁺
     M⁻ = ℑxᶠᵃᵃ(i,   j, k, grid, ρ) * Axᶠᶜᶜ(i,   j, k, grid) * u⁻
     return batch_flux_div_x_step(i, j, k, grid, schemes, fields, M⁻, M⁺, u⁻, u⁺)
+end
+
+#####
+##### Values at faces in x that a thread takes from the thread beside it
+#####
+#
+# Where the `W` threads of a subgroup (a warp) are neighbors in x, each of them reconstructs the tracers at the western face of its cell
+# only. The value at the eastern face is the western one of the next thread. The last thread has no neighbor: the subgroup computes its
+# eastern values together, each thread that of one tracer on one of the next `levels_ahead` levels, so this takes one more pass for
+# `W ÷ levels_ahead` tracers and that many levels.
+#
+# Values are exchanged and not fluxes, so that the difference of two fluxes is rounded as in a thread that computes both.
+
+const levels_ahead = 8
+
+struct SharedXFaces{W} end
+
+# The thread that computes the eastern value of tracer `n` on level `k`, and what a thread computes, for levels from `k₀` on
+@inline eastern_thread(n, k, k₀) = levels_ahead * (n - 1) + (k - k₀) + 1
+@inline eastern_task(thread, k₀) = (thread - 1) ÷ levels_ahead + 1, k₀ + (thread - 1) % levels_ahead
+
+@inline nth(n, elements::Tuple{Any}) = first(elements)
+@inline nth(n, elements::Tuple) = ifelse(n == 1, first(elements), nth(n - 1, Base.tail(elements)))
+
+# The value at the western face of cell `i₀`, the first one behind the subgroup, for the tracer and level of this thread. (Threads without
+# a task repeat that of the last tracer or level.)
+@inline function eastern_value(thread, i₀, j, k₀, grid, schemes, u, fields)
+    n, k = eastern_task(thread, k₀)
+    k = min(k, size(grid, 3))
+    return upwind_reconstructed_tracer_x(i₀, j, k, grid, nth(n, schemes), @inbounds(u[i₀, j, k]), nth(n, fields))
+end
+
+@inline western_values(i, j, k, grid, ::Tuple{}, u⁻, ::Tuple{}) = ()
+@inline western_values(i, j, k, grid, schemes::Tuple, u⁻, fields::Tuple) =
+    (upwind_reconstructed_tracer_x(i, j, k, grid, first(schemes), u⁻, first(fields)),
+     western_values(i, j, k, grid, Base.tail(schemes), u⁻, Base.tail(fields))...)
+
+@inline eastern_values(::SharedXFaces, thread, k, k₀, of_last_thread, ::Tuple{}, n) = ()
+@inline function eastern_values(shared::SharedXFaces{W}, thread, k, k₀, of_last_thread, western::Tuple, n) where W
+    c⁺ = ifelse(thread == W, KI.shfl(of_last_thread, eastern_thread(n, k, k₀)), KI.shfl_down(first(western), 1))
+    return (c⁺, eastern_values(shared, thread, k, k₀, of_last_thread, Base.tail(western), n + 1)...)
+end
+
+# The horizontal part of the divergence along x, and what is known about later levels
+@inline batch_flux_div_x(::Nothing, i, j, k, grid, schemes, ρ, u, fields, later) =
+    batch_flux_div_x(i, j, k, grid, schemes, ρ, u, fields), later
+
+@inline function batch_flux_div_x(shared::SharedXFaces{W}, i, j, k, grid, schemes, ρ, u, fields, later) where W
+    thread = KI.get_sub_group_local_id()
+    k₀ = k - (k - 1) % levels_ahead
+    of_last_thread = k == k₀ ? eastern_value(thread, i - thread + W + 1, j, k₀, grid, schemes, u, fields) : later
+
+    u⁺ = @inbounds u[i+1, j, k]
+    u⁻ = @inbounds u[i,   j, k]
+    M⁺ = ℑxᶠᵃᵃ(i+1, j, k, grid, ρ) * Axᶠᶜᶜ(i+1, j, k, grid) * u⁺
+    M⁻ = ℑxᶠᵃᵃ(i,   j, k, grid, ρ) * Axᶠᶜᶜ(i,   j, k, grid) * u⁻
+    western = western_values(i, j, k, grid, schemes, u⁻, fields)
+    eastern = eastern_values(shared, thread, k, k₀, of_last_thread, western, 1)
+    return map(@inline((c⁺, c⁻) -> M⁺ * c⁺ - M⁻ * c⁻), eastern, western), of_last_thread
+end
+
+# Listing `F122` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+shares_x_faces() = true
+
+@inline first_threads(::Any) = 0
+@inline first_threads(::Val{W}) where W = first(W)
+
+# Kernels don't see the boundary conditions of a field
+have_one_type(elements) = allequal(map(element -> typeof(Adapt.adapt(nothing, element)), elements))
+
+# Every subgroup has to be full, because its threads wait for each other, and a thread chooses its tracer from arrays of one type
+function shared_x_faces(arch, grid, workgroup, schemes::NTuple{K, Any}, fields) where K
+    W = first_threads(workgroup)
+    (shares_x_faces() && W ≥ levels_ahead * K && size(grid, 1) % W == 0) || return nothing
+    have_one_type(schemes) && have_one_type(fields) || return nothing
+    dev = device(arch)
+    return KI.sub_group_size(dev) == W && KI.supports_shuffle(dev, eltype(grid)) ? SharedXFaces{W}() : nothing
 end
 
 @inline batch_add_flux_div_y_step(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, M⁻, M⁺, v⁻, v⁺) = ()
@@ -197,9 +275,10 @@ end
 
 @kernel function _zstream_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                    ρ, u, v, w, offset, fields::NTuple{K, Any},
-                                                   sign::Val, accumulate::Val) where K
+                                                   sign::Val, accumulate::Val, x_faces) where K
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
+    later = zero(grid)
 
     stencils = init_z6_stencils(i, j, fields)
     θ⁻ = load_z_limiters(i, j, 0, schemes)
@@ -208,7 +287,7 @@ end
     F⁻ = face_streaming_z_fluxes(i, j, 1, grid, schemes, ρ, w, offset, fields, stencils, θ⁻, θ⁰)
 
     for k in 1:Nz
-        totals = batch_flux_div_x(i, j, k, grid, schemes, ρ, u, fields)
+        totals, later = batch_flux_div_x(x_faces, i, j, k, grid, schemes, ρ, u, fields, later)
         totals = batch_add_flux_div_y(i, j, k, grid, totals, schemes, ρ, v, fields)
 
         stencils = advance_z6_stencils(i, j, k, stencils, fields)
@@ -346,6 +425,11 @@ end
 @inline Utils.kernel_backend(arch, grid, ::typeof(_zstream_batched_flux_divergence!)) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
 
+# With fewer registers more warps fit, but a thread waits more often on each level, because `ptxas` spreads its loads. On an H100
+# with 96 registers, 3 scalars have 6 waits per level and 20 warps, and 4 scalars 10 waits. 4 scalars with 112 have 6 waits and 16 warps.
+# Listing `F112` in the environment variable `AEOLUS_INFRA_DISABLE` gives all of them 96.
+zstream_registers(::Val{K}) where K = K > 3 && !Utils.switched_off("F112") ? 112 : 96
+
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                U, fields::NTuple{K, Any}, density, offset,
                                                sign::Val, accumulate::Val) where K
@@ -354,11 +438,13 @@ end
     shared = !(offset isa Tuple) &&
              all_same_vertical_time_discretization(time_discretization(first(schemes)), Base.tail(schemes))
     zstream = use_zstream_advection(grid, schemes) && (shared ? K <= 4 : K <= 3)
+    maxregs = zstream_registers(Val(K))
+    x_faces = zstream ? shared_x_faces(arch, grid, workgroup, schemes, fields) : nothing
 
     if shared
         if zstream
             launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate, x_faces; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
@@ -367,7 +453,7 @@ end
         offsets = offset isa Tuple ? offset : ntuple(_ -> offset, Val(K))
         if zstream
             launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
-                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)
+                    Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate, x_faces; workgroup, maxregs)
         else
             launch!(arch, grid, :xyz, _xyz_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offsets, fields, sign, accumulate; workgroup)

@@ -241,17 +241,48 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
 
 #####
+##### Several kernels in one launch
+#####
+
+# The pass that reads the notes below, and refuses a joined kernel if threads would see each other. The package KernelPasses has it.
+const CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
+const GPUCompiler = CUDACore.GPUCompiler
+const compiler_passes = isdefined(GPUCompiler, :registered_passes) ? GPUCompiler.registered_passes : Ref(())
+UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && GPUCompiler.is_enabled(pass), compiler_passes[])
+UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError}
+
+@static isdefined(CUDACore, :device_type) && (UT.device_type(::CUDAGPU, T) = CUDACore.device_type(T))
+
+# Comments in the assembly. They touch no memory, so that they are in no optimization's way
+note(text, types, parameters) = ("""
+    define void @entry($types) alwaysinline {
+        call void asm sideeffect "$text", "$(isempty(types) ? "" : "r")"($parameters) readnone nounwind
+        ret void
+    }""", "entry")
+
+@eval begin
+    CUDA.@device_override @inline UT.note_position(position::Int32) =
+        Base.llvmcall($(note("// joined launches", "i32", "i32 %0")), Cvoid, Tuple{Int32}, position)
+
+    CUDA.@device_override @inline UT.note_other_cell() =
+        Base.llvmcall($(note("// a cell of another thread", "", "")), Cvoid, Tuple{})
+
+    CUDA.@device_override @inline UT.note_stored(stored::Bool) =
+        Base.llvmcall($(note("// stored", "i32", "i32 %0")), Cvoid, Tuple{Int32}, stored % Int32)
+end
+
+#####
 ##### Kernels that divide in different ways as one
 #####
 
-@static if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore.CUDAKernels, :joined_backend)
+@static if isdefined(CUDACore, :CUDAKernels) && isdefined(CUDACore.CUDAKernels, :joined_backend)
     function UT.join_backends(backends::CUDABackend...)
-        allequal(backends) || CUDA.CUDACore.GPUCompiler.is_enabled("F123") || return nothing
-        joined = CUDA.CUDACore.CUDAKernels.joined_backend(backends...)
+        allequal(backends) || GPUCompiler.is_enabled("F123") || return nothing
+        joined = CUDACore.CUDAKernels.joined_backend(backends...)
         return isnothing(joined) ? nothing : (first(joined), map(Val, last(joined)))
     end
 
-    CUDA.@device_override @inline UT.with_accuracy(f, accuracy::Val, args...) = CUDA.CUDACore.GPUCompiler.with_math(f, accuracy, args...)
+    CUDA.@device_override @inline UT.with_accuracy(f, accuracy::Val, args...) = GPUCompiler.with_math(f, accuracy, args...)
 end
 
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
@@ -1920,6 +1951,18 @@ function AD.launch_streaming_momentum_weno_flux_divergence!(arch::CUDAGPU, grid,
 end
 
 UT.supports_warp_compaction(::CUDAGPU) = true
+
+const REGISTERS_PER_SM = 65536      # for one lane each, on every GPU from the Volta generation to Blackwell
+
+# As many threads as fit on an SM with the register limit of the kernel, up to 512 (measured on an H100 with a kernel whose code is
+# twice as long as the instruction cache: 256 threads 1.04 times as fast as 128, 512 threads 1.05 times). 256 always fit.
+# Listing `F49` in the environment variable `AEOLUS_INFRA_DISABLE` turns it off.
+function UT.list_workgroup_size(dev::CUDABackend)
+    UT.switched_off("F49") && return 128
+    maxregs = @static HAS_CUDA_MAXREGS ? dev.maxregs : nothing
+    return isnothing(maxregs) ? 256 : prevpow(2, clamp(REGISTERS_PER_SM ÷ maxregs, 256, 512))
+end
+
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
 end # module OceananigansCUDAExt
