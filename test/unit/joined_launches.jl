@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using KernelAbstractions: KernelAbstractions as KA, @index, @kernel
 using Oceananigans.Architectures: device
-using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernels, UnstoredArray, gather!, is_exchangeable
+using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernels, gather!, is_exchangeable
 using Random: MersenneTwister, shuffle
 
 @kernel function _double!(b, a)
@@ -21,9 +21,11 @@ end
     @inbounds b[i, j, k] = a[i, j, k] + a[i, j, max(k - 1, 1)]
 end
 
-@kernel function _set_top!(d, b, Nz)
-    i, j, k = @index(Global, NTuple)
-    @inbounds d[i, j, k] = k > Nz ? zero(eltype(d)) : b[i, j, k]
+@kernel function _sum_column!(c, b, Nz)
+    i, j = @index(Global, NTuple)
+    @inbounds for k in 2:Nz
+        c[i, j, k] = c[i, j, k-1] + b[i, j, k]
+    end
 end
 
 # An array as a kernel on a GPU gets it: a pointer
@@ -48,16 +50,15 @@ end
 KA.__index_Global_NTuple(cell::OneCell) = cell.index
 KA.__validindex(::OneCell) = true
 
-# What the device's compiler would find in the code: a cell of another thread, or a store that only some threads make
+# What the device's compiler would find in the code: a cell of another thread
 const OTHER_CELLS = Ref(0)
-const STORED = Set{Bool}()
 @eval Utils note_other_cell() = ($OTHER_CELLS[] += 1; nothing)
 
-function join_kernels(launches, sizes; unstored = ())
+function join_kernels(launches, size; unstored = ())
     values, known = Any[], IdDict{Any, Any}()
     layouts = map(((_, args),) -> map(arg -> gather!(values, known, CPU(), arg), args), launches)
     functions = Tuple{map(((kernel!, _),) -> typeof(kernel!(CPU() |> device).f), launches)...}
-    return JoinedKernels{functions, layouts, sizes, map(a -> known[a], unstored)}(), Tuple(values), layouts
+    return JoinedKernels{functions, layouts, size, map(a -> known[a], unstored)}(), Tuple(values), layouts
 end
 
 function run_threads(kernel, values, size; seed)
@@ -88,26 +89,17 @@ end
         a, b, c = rand(N...), zeros(N...), rand(N...)
         expected_b = 2a
         expected_c = c + expected_b
-        kernel, values, _ = join_kernels(((_double!, PointerArray.((b, a))), (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(b), 0))), (N, N))
+        kernel, values, _ = join_kernels(((_double!, PointerArray.((b, a))), (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(b), 0))), N)
         GC.@preserve a b c run_threads(kernel, values, N; seed)
         @test b == expected_b
         @test c == expected_c
-    end
-
-    @testset "Launches of different sizes" begin
-        a, b, d = rand(N...), zeros(N...), fill(7.0, 6, 5, 5)
-        kernel, values, _ = join_kernels(((_double!, PointerArray.((b, a))), (_set_top!, (PointerArray(d), PointerArray(b), 4))), (N, (6, 5, 5)))
-        GC.@preserve a b d run_threads(kernel, values, (6, 5, 5); seed = 1)
-        @test b == 2a
-        @test d[:, :, 1:4] == 2a
-        @test all(iszero, d[:, :, 5])
     end
 
     @testset "Arrays that aren't stored" begin
         a, b, c = rand(N...), rand(N...), rand(N...)
         before, expected = copy(b), c + 2a
         arguments = ((_double!, PointerArray.((b, a))), (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(b), 0)))
-        kernel, values, _ = join_kernels(arguments, (N, N); unstored = (PointerArray(b),))
+        kernel, values, _ = join_kernels(arguments, N; unstored = (PointerArray(b),))
         GC.@preserve a b c run_threads(kernel, values, N; seed = 1)
         @test b == before
         @test c == expected
@@ -115,23 +107,16 @@ end
 
         # a neighbor's new value isn't there
         arguments = (first(arguments), (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(b), 1)))
-        kernel, values, _ = join_kernels(arguments, (N, N); unstored = (PointerArray(b),))
+        kernel, values, _ = join_kernels(arguments, N; unstored = (PointerArray(b),))
         GC.@preserve a b c run_threads(kernel, values, N .- (1, 0, 0); seed = 1)
         @test OTHER_CELLS[] > 0
 
         # but its old one is, before the launch that stores it
         c .= 0
-        kernel, values, _ = join_kernels((last(arguments), first(arguments)), (N, N); unstored = (PointerArray(b),))
+        kernel, values, _ = join_kernels((last(arguments), first(arguments)), N; unstored = (PointerArray(b),))
         GC.@preserve a b c run_threads(kernel, values, N .- (1, 0, 0); seed = 1)
         @test OTHER_CELLS[] == 0
         @test c[1:5, :, :] == before[2:6, :, :]
-
-        # a thread that leaves the first launch out can't know what it has stored
-        lonely = UnstoredArray(b, (2, 2, 2), true)
-        OTHER_CELLS[] = 0
-        @test lonely[2, 2, 2] == b[2, 2, 2] && OTHER_CELLS[] == 0
-        lonely[1, 2, 2]
-        @test OTHER_CELLS[] == 1
     end
 
     for arch in archs
@@ -153,6 +138,7 @@ end
         @testset "Same results as one after the other [$(summary(arch))]" begin
             independent = ((:xyz, _double!, b, a), (:xyz, _add_neighbor!, (; c), b, 0))
             @test together(independent...) == one_after_the_other(independent...)
+            # launches that can't be one: other sizes, and other dimensions
             in_two_sizes = ((:xyz, _double!, b, a), ((40, 12, 5), _add_neighbor!, (; c), b, 0))
             @test together(in_two_sizes...) == one_after_the_other(in_two_sizes...)
             # each cell needs what its neighbor has just stored
@@ -161,8 +147,8 @@ end
             # and here what its neighbor overwrites
             overwritten = ((:xyz, _sum_below!, b, a), (:xyz, _double!, a, b))
             @test together(overwritten...) == one_after_the_other(overwritten...)
-            # launches that can't be one: other dimensions
-            @test together((:xyz, _double!, b, a), ((40, 12, 6), _double!, c, b), (:xy, _double!, b, c)) isa Tuple
+            in_two_shapes = ((:xyz, _double!, b, a), (:xy, _sum_column!, c, b, 6))
+            @test together(in_two_shapes...) == one_after_the_other(in_two_shapes...)
 
             _, expected_b, expected_c = one_after_the_other(independent...)
             _, _, c_without_b = together(independent...; unread = (b,))

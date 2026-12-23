@@ -27,17 +27,15 @@ refused_to_join(arch, err) = false
 device_type(arch, T) = T
 
 # An array that nobody reads after the launch. What a thread stores to its cell stays in a register. Before the
-# first store, a thread sees the array as it was before the launch, and afterwards only its own cell. A thread
-# that leaves out a kernel can't know what the others have stored (`isolated`), and only sees its own cell.
+# first store, a thread sees the array as it was before the launch, and afterwards only its own cell.
 mutable struct UnstoredArray{T, N, A <: AbstractArray{T, N}} <: AbstractArray{T, N}
     before :: A
     cell :: NTuple{N, Int}
-    isolated :: Bool
     value :: T
     stored :: Bool
 
-    UnstoredArray(before::A, cell::NTuple{N, Int}, isolated) where {T, N, A <: AbstractArray{T, N}} =
-        new{T, N, A}(before, cell, isolated, zero(T), false)
+    UnstoredArray(before::A, cell::NTuple{N, Int}) where {T, N, A <: AbstractArray{T, N}} =
+        new{T, N, A}(before, cell, zero(T), false)
 end
 
 Base.size(a::UnstoredArray) = size(a.before)
@@ -46,7 +44,7 @@ Base.axes(a::UnstoredArray) = axes(a.before)
 @inline is_own_cell(a::UnstoredArray{T, N}, i::NTuple{N, Integer}) where {T, N} = reduce(&, map(==, i, a.cell))
 
 Base.@propagate_inbounds function Base.getindex(a::UnstoredArray{T, N}, i::Vararg{Integer, N}) where {T, N}
-    (a.stored | a.isolated) && !is_own_cell(a, i) && note_other_cell()
+    a.stored && !is_own_cell(a, i) && note_other_cell()
     return a.stored ? a.value : a.before[i...]
 end
 
@@ -103,31 +101,23 @@ holds(::FromFields{T, L}, n) where {T, L} = any(l -> holds(l, n), L)
 ##### The joined kernel
 #####
 
-# `F`: the kernel functions. `L`: where each one finds its arguments. `S`: the size of each launch. `U`: which values are unstored arrays
+# `F`: the kernel functions. `L`: where each one finds its arguments. `S`: the last indices of the launch. `U`: which values are unstored arrays
 struct JoinedKernels{F, L, S, U} end
 
 # KernelAbstractions asks which arguments are never written
 (::JoinedKernels)(::KA.ConstArgs, values) = nothing
 
 @generated function (::JoinedKernels{F, L, S, U})(context, values) where {F, L, S, U}
-    shared = map(min, S...)
-    calls = [:($(f.instance)(context, $(map(l -> place_of(l, :arguments), layout)...))) for (f, layout) in zip(F.parameters, L)]
+    arguments = [n in U ? :(UnstoredArray(values[$n], index)) : :(values[$n]) for n in 1:fieldcount(values)]
     whether_stored = [:(note_stored(arguments[$n].stored)) for n in U]
-    behind = [Expr(:block, whether_stored..., call) for call in calls]
-
-    arguments = [n in U ? :(UnstoredArray(values[$n], index, isolated)) : :(values[$n]) for n in 1:fieldcount(values)]
-    extent = map(max, S...)
-
-    # The cells of some launches only get code of their own, so that the code for all others has no branches in between
-    beyond = [:(all(map(<=, index, $(S[n]))) && $(behind[n])) for n in eachindex(calls) if S[n] != shared]
-    body = :(let isolated = false, arguments = ($(arguments...),); $(behind...); end)
-    isempty(beyond) || (body = :(all(map(<=, index, $shared)) ? $body : let isolated = true, arguments = ($(arguments...),); $(beyond...); end))
+    calls = [:($(f.instance)(context, $(map(l -> place_of(l, :arguments), layout)...))) for (f, layout) in zip(F.parameters, L)]
 
     return quote
         Base.@_inline_meta
         index = KA.__index_Global_NTuple(context)
-        note_position(linear_position(index, $extent))
-        $body
+        note_position(linear_position(index, $S))
+        arguments = ($(arguments...),)
+        $([Expr(:block, whether_stored..., call) for call in calls]...)
         return nothing
     end
 end
@@ -139,8 +129,7 @@ end
 const REFUSED_JOINS = Set{DataType}()
 const REFUSED_JOINS_LOCK = ReentrantLock()
 
-last_indices(worksize::StaticSize) = map(range -> Int(last(range)), NDIteration.get(worksize))
-first_indices(worksize::StaticSize) = map(range -> range isa Integer ? 1 : Int(first(range)), NDIteration.get(worksize))
+index_ranges(worksize::StaticSize) = map(range -> range isa Integer ? (1:Int(range)) : (Int(first(range)):Int(last(range))), NDIteration.get(worksize))
 
 # The configured kernel and its device arguments, as `launch!` launches them
 function configured_launch(arch, grid, workspec, kernel!, kernel_args...)
@@ -154,20 +143,18 @@ function join_launches(arch, grid, launches, unread)
     configured = map(launch -> configured_launch(arch, grid, launch...), launches)
     loops, worksizes = map(first, configured), map(launch -> launch[2], configured)
 
-    all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(first_indices, worksizes)) || return nothing
+    all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(index_ranges, worksizes)) || return nothing
     allequal(map(loop! -> (loop!.backend, workgroupsize(loop!)), loops)) && workgroupsize(first(loops)) <: StaticSize || return nothing
-    sizes = map(last_indices, worksizes)
-    all(>(0), minimum(map(minimum, sizes))) || return nothing
-    largest = findfirst(==(map(max, sizes...)), sizes)
-    isnothing(largest) && return nothing
+    ranges = index_ranges(first(worksizes))
+    any(isempty, ranges) && return nothing
 
     values, known = Any[], IdDict{Any, Any}()
     layouts = map(((_, _, args),) -> map(arg -> gather!(values, known, arch, arg), args), configured)
     places = filter(!isnothing, map(array -> get(known, array, nothing), Architectures.convert_to_device(arch, Tuple(unread))))
-    all(n -> n isa Int && ndims(values[n]) == length(first(sizes)) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
+    all(n -> n isa Int && ndims(values[n]) == length(ranges) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
 
     functions = Tuple{map(loop! -> typeof(loop!.f), loops)...}
-    return similar(loops[largest], JoinedKernels{functions, layouts, sizes, places}()), Tuple(values)
+    return similar(first(loops), JoinedKernels{functions, layouts, map(last, ranges), places}()), Tuple(values)
 end
 
 function launches_joined!(arch, grid, launches, unread)
