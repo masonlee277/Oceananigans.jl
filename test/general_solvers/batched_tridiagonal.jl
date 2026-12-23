@@ -358,7 +358,8 @@ function round_trips_reproduce_solve(arch, FT, Nx, Ny, Nz, E, P, N)
     end
 
     arrays = ntuple(_ -> (a = random(Nz-1), b = random(Nz) .+ 3, c = random(Nz-1), f = right_hand_side()), Val(E))
-    conducting = ntuple(_ -> (g = conductance(), f = right_hand_side()), Val(E))
+    g = conductance() # all systems share this array
+    conducting = ntuple(_ -> (; g, f = right_hand_side()), Val(E))
     as_arrays = map(conducting) do (; g, f)
         off_diagonal = .-g[:, :, 2:Nz]
         below = copy(g)
@@ -448,6 +449,14 @@ end
             @test !isnothing(Solvers.round_trip(storage, Float32, 32, 3, 125)) && isnothing(Solvers.round_trip(storage, Float32, 32, 3, 126))
             @test isnothing(Solvers.round_trip(storage, Float64, 32, 3, 100))
             @test isnothing(Solvers.round_trip(storage, Float32, 32, 3, 3))
+        end
+
+        # While rows are eliminated, those of the next round are put down in other places. A processor that runs the warps
+        # one after the other hides it if they aren't.
+        for (P, N) in ((6, 2), (2, 1)), round in 1:4
+            trip = Solvers.RoundTrip{4, P, N, 2, 100}()
+            now, next = Solvers.places_before(round, trip), Solvers.places_before(round + 1, trip)
+            @test abs(next - now) ≥ P * N
         end
     end
 end

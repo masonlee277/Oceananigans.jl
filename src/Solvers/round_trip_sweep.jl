@@ -59,23 +59,11 @@ registers_per_item(storage, trip::RoundTrip{W}) where W = 8 * (storage.registers
 ##### Rows
 #####
 
-# Several systems at once. A type that holds systems with arguments in common has a method of its own, which loads those once: if each system
-# brought its own copy of a number into the next round, the compiler wouldn't see that they are the same, and compute with each of them.
+# Several systems at once. Loads from an array that several of them have are merged by the compiler, which knows it from `ArraysOnce`
 @inline load_rows(i, j, k, grid, systems::Tuple, N) =
     first(load_rows(i, j, k, grid, first(systems), N)), map(columns -> last(load_rows(i, j, k, grid, columns, N)), systems)
 
-@inline all_rows(i, j, k, (grid, systems), N, at_top) =
-    map(columns -> rows_from_below(i, j, k, grid, columns, N, at_top), tuple_of_systems(systems))
-
-# Tell the compiler that `condition` holds
-@inline assume(condition::Bool) = Base.llvmcall(("""
-    declare void @llvm.assume(i1)
-    define void @entry(i8 %x) #0 {
-        %condition = trunc i8 %x to i1
-        call void @llvm.assume(i1 %condition)
-        ret void
-    }
-    attributes #0 = { alwaysinline }""", "entry"), Cvoid, Tuple{Bool}, condition)
+@inline all_rows(i, j, k, (grid, systems), N, at_top) = map(columns -> rows_from_below(i, j, k, grid, columns, N, at_top), systems)
 
 has_levels(T) = T <: LoadedLevels || any(has_levels, fieldtypes(T))
 
@@ -87,7 +75,9 @@ before. The compiler can choose between loaded levels only if it knows how far a
 comes from the round before, but it does for `here`, whose own loads nobody needs then.
 """
 @generated function take_levels(here::T, loaded::T) where T
-    T <: LoadedLevels && return :($(Expr(:meta, :inline)); LoadedLevels(loaded.levels, here.i, here.j, here.k₀, here.array))
+    # (its array has loaded levels, too, if a neighbor was loaded before)
+    T <: LoadedLevels &&
+        return :($(Expr(:meta, :inline)); LoadedLevels(loaded.levels, here.i, here.j, here.k₀, take_levels(here.array, loaded.array)))
     has_levels(T) || return :($(Expr(:meta, :inline)); here)
     fields = [:(take_levels(getfield(here, $n), getfield(loaded, $n))) for n = 1:fieldcount(T)]
     return :($(Expr(:meta, :inline)); $(T <: Tuple ? Expr(:tuple, fields...) : Expr(:new, T, fields...)))
@@ -97,7 +87,7 @@ end
 struct NoLevels end
 
 @inline Adapt.adapt(::NoLevels, array::AbstractArray) = array
-@inline Adapt.adapt(::NoLevels, loaded::LoadedLevels) = LoadedLevels(map(zero, loaded.levels), loaded.i, loaded.j, loaded.k₀, loaded.array)
+@inline Adapt.adapt(to::NoLevels, loaded::LoadedLevels) = LoadedLevels(map(zero, loaded.levels), loaded.i, loaded.j, loaded.k₀, adapt(to, loaded.array))
 @inline Adapt.adapt(to::NoLevels, sum::SumOfArrays{N}) where N = SumOfArrays{N}(map(array -> adapt(to, array), sum.arrays)...)
 
 @inline function rows_from_below(i, j, k, grid, columns, N, at_top)
@@ -126,9 +116,6 @@ end
 # Row `k` has the place `slot`.
 @inline function put_rows_below_top!(scratch, waiting, lane, slot, i, j, k, top, grid, systems, loaded, trip::RoundTrip{W, P, N}) where {W, P, N}
     k⁻ = min(k, top - N)
-    # No row here is the first or the last one, so nothing in it has to ask whether its faces are inside
-    assume(k⁻ ≥ 2)
-    assume(k⁻ + N ≤ size(grid, 3))
     rows = all_rows(i, j, k⁻, take_levels(load_rows(i, j, k⁻, grid, systems, Val(N)), loaded), Val(N), Val(false))
     ntuple(Val(N)) do n
         @inline
@@ -196,9 +183,10 @@ end
     return nothing
 end
 
-@kernel function _solve_columns_in_round_trips!(ϕ, systems, grid, trip::RoundTrip{W, P, N, E, Levels}) where {W, P, N, E, Levels}
+@kernel function _solve_columns_in_round_trips!(ϕ, systems_once, grid, trip::RoundTrip{W, P, N, E, Levels}) where {W, P, N, E, Levels}
     item, m, j = @index(Global, NTuple)
     lane, warp = mod1(item, W), (item - 1) ÷ W + 1
+    systems = tuple_of_systems(Utils.each_array_once(systems_once))
 
     # (the constant `Levels` only gives the local memory its size, see `solve_column_locally!`)
     @uniform bottom, top = 1, size(grid, 3)
@@ -212,7 +200,7 @@ end
 
     computes_rows = warp ≤ P
     if warp == 1
-        put_first_row_of_all!(scratch, lane, i, j, grid, tuple_of_systems(systems))
+        put_first_row_of_all!(scratch, lane, i, j, grid, systems)
     elseif warp == 2
         top_rows = all_rows(i, j, top, load_rows(i, j, top, grid, systems, Val(1)), Val(1), Val(true))
         put_row_of_all!(scratch, waiting, lane, top, 2P * N + 1, 1, top_rows)
@@ -279,7 +267,7 @@ function solve_columns_in_round_trips!(ϕ::Tuple, systems, grid; hints = (;))
     storage = processor_storage(child_architecture(arch))
     E = length(ϕ)
     !isnothing(storage) && E > 1 && all(ϕ -> ϕ isa AbstractArray, ϕ) || return false
-    all(has_state_below, tuple_of_systems(systems)) && keeps_all_digits(grid, systems, Val(E)) || return false
+    all(has_state_below, tuple_of_systems(systems)) && keeps_all_digits(grid, tuple_of_systems(systems), Val(E)) || return false
 
     W = KernelInterface.sub_group_size(device(arch))
     Nx, Ny, Nz = size(grid)
@@ -294,6 +282,6 @@ function launch_round_trips!(ϕ, systems, grid, trip::RoundTrip{W}; hints...) wh
     Nx, Ny, _ = size(grid)
     items = W * warps(trip)
     launch!(architecture(grid), grid, (items, cld(Nx, W), Ny), HintedKernel(_solve_columns_in_round_trips!, values(hints)),
-            ϕ, systems, grid, trip; workgroup = Val((items, 1, 1)))
+            ϕ, Utils.ArraysOnce(systems), grid, trip; workgroup = Val((items, 1, 1)))
     return nothing
 end
