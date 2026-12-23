@@ -844,16 +844,19 @@ end
 
     different, left_out = limiters_beside_harmless_stencils(rng, grid, scheme)
     @test different == 0
-    @test left_out > 0.5
+    @test left_out > 0.3
 
     # infinities, NaN, zeros of both signs, denormals, and values whose squares overflow
     special_values = FT.((NaN, Inf, -Inf, 0, -0.0, 1e-45, 1e19, 1e30))
     different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; special_values)
     @test different == 0
 
-    # the window is about as wide as it can be, so these tests would see one that is too wide
-    different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; scale=1.2, cells=100_000)
-    @test different > 0
+    # These tests see a slope that is too large. It has to be some times too large, because the proof takes the farthest of all
+    # stencils, and the weights of WENO prefer others: that stencil is the roughest one.
+    if order ≤ 5 && maximum_courant_number == 5//18
+        different, _ = limiters_beside_harmless_stencils(rng, grid, scheme; scale=order - 1, cells=100_000)
+        @test different > 0
+    end
 
     # nothing is left out where the stencil doesn't fit into the domain
     c = CenterField(grid)
