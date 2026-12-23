@@ -410,6 +410,7 @@ end
 # When there are KernelParameters, we use the `offset_work_layout` function
 @inline function configure_kernel(arch, grid, workspec::KernelParameters, kernel!::F, ::Val;
                                   reduced_dimensions = (),
+                                  workgroup = nothing,
                                   always_inline = nothing,
                                   fastmath = nothing,
                                   maxregs = nothing,
@@ -418,8 +419,9 @@ end
                                   kwargs...) where F
 
     dev = with_kernel_hints(kernel_backend(arch, grid, kernel!); always_inline, fastmath, maxregs, codegen, clustersize)
-    workgroup, worksize = offset_work_layout(dev, grid, workspec, reduced_dimensions)
-    loop = kernel!(dev, workgroup, worksize)
+    default_workgroup, worksize = offset_work_layout(dev, grid, workspec, reduced_dimensions)
+    chosen_workgroup = select_workgroup(workgroup, default_workgroup, worksize)
+    loop = kernel!(dev, chosen_workgroup, worksize)
 
     return loop, worksize::StaticSize
 end
