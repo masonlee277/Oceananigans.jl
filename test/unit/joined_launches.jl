@@ -2,7 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using KernelAbstractions: KernelAbstractions as KA, @index, @kernel
 using Oceananigans.Architectures: device
-using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable
+using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable,
+                          StoredBeside, SumOfArrays
 using Random: MersenneTwister, shuffle
 
 @kernel function _double!(b, a)
@@ -120,6 +121,25 @@ end
         @test c[1:5, :, :] == before[2:6, :, :]
     end
 
+    # One kernel replaces `a` beside it, and the next one still needs what a neighbor has in `a`
+    @testset "An array that isn't stored, within another one" begin
+        a, b, c = rand(N...), rand(N...), rand(N...)
+        before, added = copy(b), a[2:6, :, :]
+        expected = c[1:5, :, :] + 2a[1:5, :, :] + a[2:6, :, :]
+        beside = StoredBeside(PointerArray(a), PointerArray(b))
+        arguments = ((_double!, (beside, beside)), (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(b), 0)),
+                     (_add_neighbor!, ((; c = PointerArray(c)), PointerArray(a), 1)))
+        kernel, values, layouts = join_kernels(arguments, N; unstored = (PointerArray(b),))
+        @test all(layout -> all(l -> is_exchangeable(l, only(findall(==(PointerArray(b)), values))), layout), layouts)
+        GC.@preserve a b c run_threads(kernel, values, N .- (1, 0, 0); seed = 1)
+        @test b == before
+        @test c[1:5, :, :] ≈ expected
+        @test OTHER_CELLS[] == 0
+        # a sum holds arrays of the types that it was made for
+        known, values = IdDict{Any, Any}(), Any[]
+        @test !is_exchangeable(gather!(values, known, CPU(), SumOfArrays{2}(PointerArray(a), PointerArray(b))), known[PointerArray(b)])
+    end
+
     for arch in archs
         grid = RectilinearGrid(arch, Float32; size = (40, 12, 6), extent = (1, 1, 1))
         a, b, c = CenterField(grid), CenterField(grid), CenterField(grid)
@@ -154,6 +174,17 @@ end
             _, expected_b, expected_c = one_after_the_other(independent...)
             _, _, c_without_b = together(independent...; unread = (b,))
             @test c_without_b == expected_c
+
+            # `a` is replaced beside it, in `b`, and its neighbors still read it as a term of a sum
+            beside = StoredBeside(a, b)
+            replaced = ((:xyz, _double!, beside, beside), (:xyz, _add_neighbor!, (; c), SumOfArrays{2}(a, a), 1), (:xyz, _add_neighbor!, (; c), b, 0))
+            expected_a, _, expected_sum = one_after_the_other(replaced...)
+            for unread in ((), (b,))
+                refused = length(Utils.REFUSED_JOINS)
+                same_a, _, same_sum = together(replaced...; unread)
+                @test (same_a, same_sum) == (expected_a, expected_sum)
+                @test length(Utils.REFUSED_JOINS) == refused
+            end
 
             if joins_launches(arch)
                 refused = length(Utils.REFUSED_JOINS)

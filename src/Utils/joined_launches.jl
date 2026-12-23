@@ -88,12 +88,16 @@ function place_of(::FromFields{T, L}, tuple) where {T, L}
     fields = [place_of(l, tuple) for l in L]
     T <: Tuple && return Expr(:tuple, fields...)
     T <: NamedTuple && return :(NamedTuple{$(QuoteNode(fieldnames(T)))}($(Expr(:tuple, fields...))))
+    takes_any_array(T) && return :($(Base.typename(T).wrapper)($(fields...)))
     return Expr(:new, T, fields...)
 end
 
+# Structs that hold arrays of any type, and are made from their fields. So a joined kernel can put an unstored array into them.
+takes_any_array(::Type) = false
+
 # Whether an array of the tuple can be exchanged for one of another type wherever it is
 is_exchangeable(l, n) = true
-is_exchangeable(::FromFields{T, L}, n) where {T, L} = T <: Union{Tuple, NamedTuple} ? all(l -> is_exchangeable(l, n), L) : !holds(FromFields{T, L}(), n)
+is_exchangeable(::FromFields{T, L}, n) where {T, L} = T <: Union{Tuple, NamedTuple} || takes_any_array(T) ? all(l -> is_exchangeable(l, n), L) : !holds(FromFields{T, L}(), n)
 holds(l, n) = l === n
 holds(::FromFields{T, L}, n) where {T, L} = any(l -> holds(l, n), L)
 

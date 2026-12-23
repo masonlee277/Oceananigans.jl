@@ -12,6 +12,8 @@ struct SumOfArrays{N, F}
     SumOfArrays{N}(arrays...) where N = new{N, typeof(arrays)}(arrays)
 end
 
+Base.eltype(s::SumOfArrays) = promote_type(map(eltype, s.arrays)...)
+
 @propagate_inbounds function Base.getindex(s::SumOfArrays{N}, i...) where N
     first = getindex(SumOfArrays{3}(s.arrays[1], s.arrays[2], s.arrays[3]), i...)
     last = getindex(SumOfArrays{N - 3}(s.arrays[4:N]...), i...)
