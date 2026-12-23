@@ -310,22 +310,52 @@ end
 #####
 
 # Memory that the hardware compresses without loss: `CU_MEM_ALLOCATION_COMP_GENERIC`, "Compressible Memory" in NVIDIA's CUDA
-# Programming Guide. What a kernel stores is packed on its way to the L2 cache, two lines of 128 bytes together, if their numbers
-# are zeros or alike, so fewer bytes come back from memory. An array takes as much memory as before, and its type stays the same.
-# Such memory comes in pages of 2 MiB, and one page more for the end of an array is at most an eighth from this size on.
+# Programming Guide. A line of 128 bytes that a warp stores as a whole is packed on its way to the L2 cache if its numbers have the
+# same upper bits, so that memory moves a half or a quarter of it. Lines that are stored in parts stay as they are. An array takes as
+# much memory as before, and its type stays the same.
+# Such memory comes in pages of 2 MiB. The last one of an array is at most an eighth of it from this size on.
 const smallest_compressed_array = 2^24    # bytes
+const compressed_page = 2^21
+
+# Listing `F126` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+compresses_large_arrays() = HAS_CUDA_VMM && !UT.switched_off("F126") && CUDA.CUDACore.supports_generic_compression()
 
 function allocate_cuda_array(::Type{FT}, dims::Dims{N}; compressed::Bool = false) where {FT, N}
     @static if HAS_CUDA_VMM
-        compressed |= UT.switched_on("F126")
-        if compressed && isbitstype(FT) && prod(dims) * sizeof(FT) >= smallest_compressed_array
+        large = isbitstype(FT) && prod(dims) * sizeof(FT) >= smallest_compressed_array
+        if large && (compressed || compresses_large_arrays())
             return CUDA.zeros_vmm(FT, dims; as_device_memory = true)
         end
     end
     return CUDA.zeros(FT, dims...)
 end
 
-Base.zeros(::CUDAGPU, FT, N...) = allocate_cuda_array(GD.unwrapped_eltype(FT), map(Int, N))
+GD.working_zeros(::CUDAGPU, FT, N...) = allocate_cuda_array(GD.unwrapped_eltype(FT), map(Int, N))
+
+# The chip has to know how each line is packed, and keeps that at hand for a part of the memory only. As long as the groups that run
+# at the same time are in fewer pages than this, nothing is lost. With twice as many, an H100 reads up to six times as many bytes as
+# were asked for (measured: 566 pages are fine, 1,132 are not).
+const open_pages = 600
+
+compressed_pages(x) = 0
+compressed_pages(x::Union{Tuple, NamedTuple}) = sum(compressed_pages, x; init = 0)
+compressed_pages(x::FD.AbstractField) = compressed_pages(x.data)
+compressed_pages(x::CuArray) = CUDA.CUDACore.is_compressed(x) ? cld(sizeof(x), compressed_page) : 0
+compressed_pages(x::UT.CoWPointerSwapArray) = compressed_pages(UT.active_data(x))
+function compressed_pages(x::AbstractArray)
+    storage = hasproperty(x, :storage) ? x.storage : parent(x)
+    return storage === x ? 0 : compressed_pages(storage)
+end
+
+# Groups that go up whole columns are soon on all levels, and so in all pages of their arrays. In blocks of fewer levels they are in
+# that part of them.
+function UT.levels_in_a_block(::CUDAGPU, grid, arrays; multiple_of = 1)
+    compresses_large_arrays() || return nothing
+    pages = compressed_pages(arrays)
+    pages > open_pages || return nothing
+    levels = open_pages * size(grid, 3) ÷ pages
+    return max(1, levels ÷ multiple_of) * multiple_of
+end
 
 function allocate_cuda_field_with_layout(::Type{FT}, Tsz, offsets, layout::Symbol, compressed::Bool) where FT
     data = UT.allocate_layout((T, dims...) -> allocate_cuda_array(T, dims; compressed), FT, Tsz, offsets, layout)
@@ -340,7 +370,7 @@ function GD.allocate_field_data(arch::CUDAGPU, ::Type{FT}, Tsz::NTuple{3, Int}, 
     vmm_mode = GD.vmm_compress_mode()
     compressed = (vmm_mode === :all) || (ctx !== nothing && ctx.compressed && vmm_mode !== :off)
     if layout === :legacy && !compressed
-        return UT.StaticStridesOffsetArray(zeros(arch, FT, Tsz...), offsets...)
+        return UT.StaticStridesOffsetArray(GD.working_zeros(arch, FT, Tsz...), offsets...)
     end
     return allocate_cuda_field_with_layout(FT, Tsz, offsets, layout, compressed)
 end

@@ -480,11 +480,10 @@ end
             schemes = ntuple(_ -> materialize_advection(WENO(FT; order=5, bounds=(zero(FT), one(FT)), time_discretization), row), 4)
             update_bounds_preserving_limiters!(schemes, row, tracers)
 
-            function divergences(K, x_faces)
+            function divergences(K, x_faces, levels_in_a_block = nothing)
                 Gs = ntuple(_ -> CenterField(row), K)
-                Oceananigans.Utils.launch!(arch, row, :xy, Oceananigans.Advection._zstream_batched_flux_divergence!,
-                                           Gs, row, schemes[1:K], 1, U.u, U.v, U.w, nothing, tracers[1:K], Val(-1), Val(false), x_faces;
-                                           workgroup=Val((W, 1)))
+                Oceananigans.Advection.launch_zstream!(levels_in_a_block, arch, row, Gs, row, schemes[1:K], 1, U.u, U.v, U.w, nothing,
+                                                       tracers[1:K], Val(-1), Val(false), x_faces; workgroup=Val((W, 1)))
                 return map(G -> Array(interior(G)), Gs)
             end
             for K in 1:min(4, W ÷ levels)
@@ -495,6 +494,9 @@ end
                 else
                     @test shared == computed
                 end
+                # columns in blocks of levels, whose lowest face is computed again, and whose number doesn't divide the height
+                @test divergences(K, nothing, 4) == computed
+                @test divergences(K, Oceananigans.Advection.SharedXFaces{W}(), levels) == shared
             end
 
             # only where every warp is full, and all tracers have arrays of the same type

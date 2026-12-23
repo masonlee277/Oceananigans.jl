@@ -34,7 +34,7 @@ using Oceananigans.Operators: ∂t_σ, Ax_qᶠᶜᶜ, Axᶠᶜᶜ, Ay_qᶜᶠᶜ
                               δxᶜᵃᵃ, δxᶠᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
                               FirstDerivative, Primitive, SecondDerivative, calc_reconstruction_stencil, stencil_coefficients,
                               vorticity_flux_xᶠᶜᶜ, vorticity_flux_yᶜᶠᶜ
-using Oceananigans.Utils: Utils, StaticStridesOffsetArray, SIGNATURES, TYPEDSIGNATURES, getvalue
+using Oceananigans.Utils: Utils, KernelParameters, StaticStridesOffsetArray, SIGNATURES, TYPEDSIGNATURES, getvalue
 
 
 abstract type AbstractAdvectionScheme{B, FT, TD} end

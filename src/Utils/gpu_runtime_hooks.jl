@@ -13,6 +13,15 @@ switched_off(optimization) = lists("AEOLUS_INFRA_DISABLE", optimization)
 switched_on(optimization) = lists("AEOLUS_INFRA_ENABLE", optimization)
 
 """
+    levels_in_a_block(arch, grid, arrays; multiple_of = 1)
+
+How many levels a launch block of a kernel that goes up the columns and touches `arrays` should do, or `nothing`
+if it should do whole columns. An architecture asks for blocks if its memory is slow when many parts of it are in
+use at the same time. `arrays` is a tuple of fields, arrays, numbers and further tuples.
+"""
+levels_in_a_block(arch, grid, arrays; multiple_of = 1) = nothing
+
+"""
     abstract type DeviceRuntimeObject
 
 Supertype of objects through which a model controls its device, such as streams and contexts.
