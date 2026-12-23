@@ -85,6 +85,14 @@ function SO.local_scratch_size(::CUDAGPU)
     return Int(CUDA.attribute(CUDA.device(), limit))
 end
 
+# Visits of whole columns are timed on compute capability 9.0 only, where they have to be asked for. Every GPU since Volta has 256 KiB of
+# registers per processor.
+function SO.processor_storage(::CUDAGPU)
+    UT.switched_on("F139") || return nothing
+    local_memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+    return (; local_memory, reserved = 1024, registers = 2^16)
+end
+
 function UT.versioninfo_with_gpu(::CUDAGPU)
     gpu_name = CUDA.CuDevice(0) |> CUDA.name
     return "CUDA GPU: $gpu_name"
@@ -117,6 +125,24 @@ AC.array_type(::AC.GPU{CUDABackend}) = CuArray
 
 AC.architecture(::StaticDeviceArray) = CUDAGPU()
 AC.architecture(::Type{StaticDeviceArray}) = CUDAGPU()
+
+CUDA.@device_override @inline UT.rounded_product(a::T, b::T) where T <: Union{Float32, Float64} = CUDA.mul_rn(a, b)
+
+# The quotient that `shared_recip = :rcp_2nr_markstein_all` makes of a division, for a single one. (`readnone`: an instruction without it
+# counts as a store, and what was loaded before it is loaded again.)
+CUDA.@device_override @inline function UT.corrected_quotient(a::Float32, d::Float32)
+    r = Base.llvmcall(("""
+        define float @entry(float %d) #0 {
+          %r = call float asm "rcp.approx.f32 \$0, \$1;", "=f,f"(float %d) #1
+          ret float %r
+        }
+        attributes #0 = { alwaysinline }
+        attributes #1 = { nounwind readnone }""", "entry"), Float32, Tuple{Float32}, d)
+    r = fma(fma(-d, r, 1f0), r, r)
+    r = fma(fma(-d, r, 1f0), r, r)
+    q = CUDA.mul_rn(a, r)
+    return fma(r, fma(-d, q, a), q)
+end
 
 CUDA.@device_override @inline UT.static_arrayref(a::StaticDeviceArray{T}, i::Integer) where {T} = Base.unsafe_load(a.ptr, i, datatype_alignment(T))
 
