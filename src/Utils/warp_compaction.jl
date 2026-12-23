@@ -38,7 +38,7 @@ warp_ballot(true), warp_ballot(false)
 """
 $(TYPEDSIGNATURES)
 
-Atomically increment `counter[1]` by one and return the incremented 1-based value.
+Atomically add `n`, one by default, to `counter[1]` and return the new value.
 Other memory accesses are not ordered relative to the increment. A thread that uses the value to read what
 another one wrote before its increment, in the same launch, needs `@atomic` with the default ordering instead.
 
@@ -46,10 +46,57 @@ another one wrote before its increment, in the same launch, needs `@atomic` with
 using Oceananigans.Utils: atomic_increment!
 
 counter = Int32[0]
-atomic_increment!(counter), counter[1]
+atomic_increment!(counter), atomic_increment!(counter, 3), counter[1]
 
 # output
-(1, 1)
+(1, 4, 4)
 ```
 """
-@inline atomic_increment!(counter) = @inbounds @atomic :monotonic counter[1] += one(eltype(counter))
+@inline atomic_increment!(counter, n=1) = @inbounds @atomic :monotonic counter[1] += convert(eltype(counter), n)
+
+"""
+$(TYPEDSIGNATURES)
+
+Append `entry(warp, mask, args...)` to `list` for each of the `warps` of a workgroup, a range, whose mask isn't zero.
+`counter[1]` is the length of the list, and grows with one atomic addition for all of them.
+
+A kernel over 32-lane warps lists with it those that a second kernel has to visit: each warp leaves its mask (`warp_ballot`)
+in `@localmem`, and after a `@synchronize()` one thread calls this function. If each warp listed itself, each would wait for
+the counter. `entry` can't be a closure over the variables of the kernel, so these are its `args`.
+
+```jldoctest
+using Oceananigans.Utils: list_active_warps!
+
+masks, counter, list = UInt32[0x1, 0x0, 0x3, 0x7], Int32[2], zeros(Int, 5)
+list_active_warps!((warp, mask, offset) -> warp + offset, list, counter, masks, 1:3, 10)
+list, Int(counter[1])
+
+# output
+([0, 0, 11, 13, 0], 4)
+```
+"""
+@inline function list_active_warps!(entry::F, list, counter, masks, warps, args...) where F
+    active = Int32(0)
+    for warp in warps
+        active += (@inbounds masks[warp]) != zero(UInt32)
+    end
+    active == 0 && return nothing
+    slot = atomic_increment!(counter, active) - active
+    for warp in warps
+        mask = @inbounds masks[warp]
+        if mask != zero(UInt32)
+            slot += Int32(1)
+            @inbounds list[slot] = entry(warp, mask, args...)
+        end
+    end
+    return nothing
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Return the number of threads in a workgroup of a kernel that visits a list on the device `dev`. Such threads share no data that
+a small group would keep together. They share the kernel's code: the warps of a group start at the same time, and what one of them
+fetches serves the others.
+"""
+list_workgroup_size(dev) = 256

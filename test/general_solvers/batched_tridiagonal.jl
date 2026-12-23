@@ -213,6 +213,48 @@ function factorized_solve_reproduces_solve(arch, FT, Nx, Ny, Nz; tridiagonal_dir
     return same
 end
 
+# A diagonal whose systems can have the identity as their matrix
+struct OftenOnes{B}
+    b :: B
+end
+
+Adapt.adapt_structure(to, diagonal::OftenOnes) = OftenOnes(adapt(to, diagonal.b))
+Solvers.can_be_identity(::OftenOnes) = true
+@inline Solvers.get_coefficient(i, j, k, grid, diagonal::OftenOnes, p, tridiagonal_direction, args...) = @inbounds diagonal.b[i, j, k]
+
+# Every fourth system has the identity as its matrix, and the others differ from it in all rows, in the first or in the last two
+function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "")
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a, b, c = zeros(FT, Nx, Ny, Nz), ones(FT, Nx, Ny, Nz), zeros(FT, Nx, Ny, Nz)
+    dimension = tridiagonal_direction isa XDirection ? 1 : tridiagonal_direction isa YDirection ? 2 : 3
+    N = size(grid, dimension)
+    for index in CartesianIndices(b)
+        n = index[dimension]
+        kind = mod(sum(Tuple(index)) - n, 4)
+        coupled = kind == 1 || kind == 2 && n == 1 || kind == 3 && n == N - 1
+        coupled && (a[index] = rand(FT); c[index] = rand(FT))
+        (kind == 1 || kind == 3 && n == N) && (b[index] = 3 + rand(FT))
+    end
+    a, b, c = on_architecture(arch, a), OftenOnes(on_architecture(arch, b)), on_architecture(arch, c)
+
+    solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction)
+    factorized_solver = withenv("AEOLUS_INFRA_DISABLE" => disabled) do
+        BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
+    end
+
+    # What isn't stored must not be read
+    foreach(factor -> fill!(factor, NaN), (factorized_solver.factors.β, factorized_solver.factors.a, factorized_solver.t))
+    compute_factorization!(factorized_solver)
+    left_out = count(isnan, Array(factorized_solver.factors.β)) ÷ N
+
+    f = on_architecture(arch, rand(FT, Nx, Ny, Nz))
+    ϕ, ψ, ψ₁, ψ₂ = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), 4)
+    solve!(ϕ, solver, f)
+    solve!(ψ, factorized_solver, f)
+    solve!((ψ₁, ψ₂), factorized_solver, (f, f))
+    return left_out, all(ψ -> Array(ψ) == Array(ϕ), (ψ, ψ₁, ψ₂))
+end
+
 function multi_rhs_tuple_solve_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; tridiagonal_direction = ZDirection(), factorized = false)
     ArrayType = array_type(arch)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
@@ -292,24 +334,29 @@ end
 function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_block = 4, coefficient_type = FT)
     ArrayType = array_type(arch)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
-    a = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
-    b = ArrayType(3 .+ rand(coefficient_type, Nx, Ny, Nz))
-    c = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
-    f = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz)), num_rhs)
     t = zeros(arch, FT, Nx, Ny, Nz)
+    zero_solutions(M) = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), M)
+    sizes(M) = (Val(4), Val(M + 1), Val(levels_per_block))
 
-    ϕ = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
-    launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+    # Two systems with other matrices and numbers of right-hand sides
+    systems = map((num_rhs, 2)) do M
+        a, c = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz-1)), 2)
+        b = ArrayType(3 .+ rand(coefficient_type, Nx, Ny, Nz))
+        f = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz)), M)
+        Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
+    end
+    solutions = map(systems) do (; a, b, c, f)
+        ϕ = zero_solutions(length(f))
+        launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+        map(Array, ϕ)
+    end
 
-    # Alone, and as both systems of a batch
-    alone, first_of_batch, second_of_batch = ntuple(_ -> ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs), 3)
-    columns = Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
-    sizes = (Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block))
-    launch!(arch, grid, :xy, Solvers.solve_tridiagonal_columns_locally!, alone, columns, grid, sizes...; workgroup = Val((4, 1)))
-    launch!(arch, grid, (Nx, Ny, 2), Solvers.solve_batch_of_columns_locally!, (first_of_batch, second_of_batch), (columns, columns), grid,
-            sizes...; workgroup = Val((4, 1, 1)))
+    alone = zero_solutions(num_rhs)
+    Solvers.launch_columns_locally!((alone,), systems[1:1], grid, sizes(num_rhs)...)
+    batch = map(system -> zero_solutions(length(system.f)), systems)
+    Solvers.launch_columns_locally!(batch, systems, grid, sizes(max(num_rhs, 2))...)
 
-    return all(solutions -> map(Array, solutions) == map(Array, ϕ), (alone, first_of_batch, second_of_batch))
+    return map(Array, alone) == solutions[1] && all(map((ϕ, solution) -> map(Array, ϕ) == solution, batch, solutions))
 end
 
 # Diffusion with the conductance `g[k]` at the lower face of level `k`, which a row takes from the row below it
@@ -406,6 +453,13 @@ end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
             @test factorized_solve_reproduces_solve(arch, FT, 5, 6, 7; tridiagonal_direction)
+        end
+
+        for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
+            left_out, same = leaves_out_identity_systems(arch, FT, 8, 8, 8; tridiagonal_direction)
+            @test same
+            @test arch isa GPU || left_out == 16 # a warp leaves out all of its systems or none
+            @test leaves_out_identity_systems(arch, FT, 8, 8, 8; tridiagonal_direction, disabled = "F36") == (0, true)
         end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection()), factorized in (false, true), num_rhs in (1, 4)
