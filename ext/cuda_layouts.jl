@@ -309,14 +309,23 @@ end
 ##### 6. CUDA Field Allocators (AlignedPitched, ColBlk32z, and VMM Compression)
 #####
 
+# Memory that the hardware compresses without loss: `CU_MEM_ALLOCATION_COMP_GENERIC`, "Compressible Memory" in NVIDIA's CUDA
+# Programming Guide. What a kernel stores is packed on its way to the L2 cache, two lines of 128 bytes together, if their numbers
+# are zeros or alike, so fewer bytes come back from memory. An array takes as much memory as before, and its type stays the same.
+# Such memory comes in pages of 2 MiB, and one page more for the end of an array is at most an eighth from this size on.
+const smallest_compressed_array = 2^24    # bytes
+
 function allocate_cuda_array(::Type{FT}, dims::Dims{N}; compressed::Bool = false) where {FT, N}
     @static if HAS_CUDA_VMM
-        if compressed && isbitstype(FT) && prod(dims) > 0
-            return CUDA.zeros_vmm(FT, dims; compress = true, fallback = true)
+        compressed |= UT.switched_on("F126")
+        if compressed && isbitstype(FT) && prod(dims) * sizeof(FT) >= smallest_compressed_array
+            return CUDA.zeros_vmm(FT, dims; as_device_memory = true)
         end
     end
     return CUDA.zeros(FT, dims...)
 end
+
+Base.zeros(::CUDAGPU, FT, N...) = allocate_cuda_array(GD.unwrapped_eltype(FT), map(Int, N))
 
 function allocate_cuda_field_with_layout(::Type{FT}, Tsz, offsets, layout::Symbol, compressed::Bool) where FT
     data = UT.allocate_layout((T, dims...) -> allocate_cuda_array(T, dims; compressed), FT, Tsz, offsets, layout)
