@@ -266,8 +266,8 @@ end
 ##### A substepper collects, once per baroclinic step, everything that does not change from substep to substep.
 
 # Fixed arities: a vararg splat boxes the argument list on every launch
-@inline apply_barotropic_kernel!(kernel, worksize, args, w₁, w₂)     = kernel(w₁, w₂, args...; ndrange = Utils.launch_ndrange(worksize))
-@inline apply_barotropic_kernel!(kernel, worksize, args, w₁, w₂, w₃) = kernel(w₁, w₂, w₃, args...; ndrange = Utils.launch_ndrange(worksize))
+@inline apply_barotropic_kernel!(kernel, worksize, args, w₁, w₂)     = kernel(w₁, w₂, args...; ndrange = Utils.launch_ndrange(kernel, worksize))
+@inline apply_barotropic_kernel!(kernel, worksize, args, w₁, w₂, w₃) = kernel(w₁, w₂, w₃, args...; ndrange = Utils.launch_ndrange(kernel, worksize))
 
 function barotropic_substepper(timestepper::ForwardBackwardScheme, free_surface, arch, grid, parameters, substep_arguments)
 

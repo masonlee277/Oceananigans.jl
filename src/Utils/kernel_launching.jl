@@ -199,6 +199,56 @@ end
     return workgroup, StaticSize(range)
 end
 
+#####
+##### Launches over halos: rows that begin where a cache line begins
+#####
+##### Rows of an array begin at a cache line with the first cell of the interior, so a launch over `0:Nx+1` would put
+##### each group of threads across two lines: each load reads two of them, and each line is written by two groups.
+##### `RowsOfLines` begins such a launch at the first line inside of its range instead. The threads past the end of a row,
+##### of which the last group has enough, compute the cells in front of that line. It is the same number of groups.
+#####
+
+"""
+    RowsOfLines{O, L, P}
+
+Mapping of an `NDRange` whose rows begin at a cache line. Its indices are offset by `O`, and in the first dimension
+those behind the `L`ast one are moved back by `P`, the padded length of a row.
+"""
+struct RowsOfLines{O, L, P} end
+
+"""
+$(TYPEDSIGNATURES)
+
+`Val(i)` with the index `i` in the first dimension at which arrays begin a cache line on the device `dev`, or `nothing`.
+"""
+@inline line_start(dev) = nothing
+
+# The mapping for a launch over `worksize` in groups of the size `workgroup`, or `nothing` if its rows begin at a line anyway
+@inline rows_of_lines(::Nothing, workgroup, worksize) = nothing
+
+@generated function rows_of_lines(::Val{start}, ::StaticSize{W}, ::StaticSize{S}) where {start, W, S}
+    offsets, extents = NDIteration.offsets(S), NDIteration.extents(S)
+    shift = mod(start - 1 - first(offsets), first(W))
+    shift == 0 && return nothing
+    last_cell, padded_row = first(offsets) + first(extents), first(W) * cld(first(extents), first(W))
+    return RowsOfLines{(first(offsets) + shift, Base.tail(offsets)...), last_cell, padded_row}()
+end
+
+const NDRangeOfLines{O, L, P, N} = NDRange{N, <:Any, <:Any, <:Any, <:Any, RowsOfLines{O, L, P}}
+
+function KA.partition(kernel::Kernel{<:Any, <:StaticSize, <:StaticSize}, rows::RowsOfLines, ingroupsize)
+    iterspace, dynamic = KA.partition(kernel, nothing, ingroupsize)
+    blocks, items = typeof(iterspace).parameters[2:3]
+    return NDRange{ndims(iterspace), blocks, items}(iterspace.blocks, iterspace.workitems, rows), dynamic
+end
+
+KA.cartesian(::RowsOfLines) = nothing
+
+@inline function KA.expand(ndrange::NDRangeOfLines{O, L, P, N}, groupidx::CartesianIndex{N}, idx::CartesianIndex{N}) where {O, L, P, N}
+    I = map((group, item, width, offset) -> (group - 1) * width + item + offset, groupidx.I, idx.I, size(workitems(ndrange)), O)
+    return CartesianIndex(ifelse(I[1] > L, I[1] - P, I[1]), Base.tail(I)...)
+end
+
 """
 $(TYPEDSIGNATURES)
 
@@ -506,7 +556,7 @@ end
             GC.@preserve kernel_args begin
                 device_args = Architectures.convert_to_device(arch, kernel_args)
                 launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(loop!), worksize), Val(N))
-                loop!(launch_args...; ndrange = launch_ndrange(worksize))
+                loop!(launch_args...; ndrange = launch_ndrange(loop!, worksize))
             end
         end
     end
@@ -553,9 +603,12 @@ Base.@propagate_inbounds Base.getindex(m::IndexMap{N}, p::Integer) where N = Car
 
 Adapt.adapt_structure(to, m::IndexMap{N}) where N = IndexMap{N}(Adapt.adapt(to, m.map))
 
-# `ndrange` to launch a configured kernel with: `nothing` for a static worksize, the index map for an active cells map
-@inline launch_ndrange(worksize) = nothing
-@inline launch_ndrange(map::IndexMap) = map
+# `ndrange` to launch a configured kernel with: the index map for an active cells map, and for a static worksize
+# `nothing`, or a mapping whose rows begin at cache lines
+@inline launch_ndrange(loop!, worksize) = nothing
+@inline launch_ndrange(loop!::Kernel{<:Any, <:StaticSize}, worksize::StaticSize) =
+    rows_of_lines(line_start(KA.backend(loop!)), workgroupsize(loop!)(), worksize)
+@inline launch_ndrange(loop!, map::IndexMap) = map
 
 # `CartesianIndex` returned for a work item past the end of the map
 @inline invalid_index(::Val{N}) where N = CartesianIndex(ntuple(_ -> typemin(Int), Val(N)))
