@@ -620,6 +620,14 @@ end
         @test sum(view(u, 2, :)) == 17
     end
     @test !(first(Utils.cow_pair(zeros(2), zeros(2))) isa AbstractGPUArray)
+
+    # reductions read by the position in memory, for example a simulation that looks for NaN
+    arrays = CUDA.functional() ? (Array, CUDA.CuArray) : (Array,)
+    for A in arrays
+        u, u0 = Utils.cow_pair(A(Float32[1 2; 3 4]), A(zeros(Float32, 2, 2)))
+        @test !any(isnan, u) && sum(u) == 10 && maximum(u) == 4
+        A === Array && @test u[3] == 2 && first(Utils.cow_pair([1, 2], [3, 4]))[2] == 2
+    end
 end
 
 @kernel function _mark_active_rows!(mask, active)
