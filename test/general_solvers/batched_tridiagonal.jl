@@ -467,12 +467,16 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         # 24 groups in place of 16. With 96 registers only 20 of them fit, so more levels stay, and with 104 only the 16
         @test levels(Float32, 50, 1) == 17 && levels(Float32, 50, 1, 96) == 25 && isnothing(levels(Float32, 50, 1, 104))
 
+        # 32 groups in place of 31 aren't worth it
+        @test isnothing(levels(Float32, 10, 4))
+
         for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200)
             K = levels(FT, Nz, fields, registers)
             isnothing(K) && continue
             groups(numbers) = Solvers.groups_beside_each_other(TestChip(), 32, 32 * numbers * sizeof(FT), registers)
             @test 1 ≤ K < Nz - 1 && (Nz - 1 - K) % Solvers.levels_per_block_down(TestChip()) == 0
-            @test groups(Nz + fields * K) > groups(Nz + fields * Nz)
+            @test groups(Nz + fields * K) ≥ 1.25groups(Nz + fields * Nz)
+            @test Nz + fields * K ≥ 0.55Nz * (1 + fields)
         end
     end
 end
