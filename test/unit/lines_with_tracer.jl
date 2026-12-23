@@ -259,9 +259,10 @@ for arch in archs, FT in (Float32,)
         @test all(getfield(in_a_kernel, name).array === getfield(lines, name) for name in fieldnames(TracerLines) if name !== :owner)
         @test isnothing(in_a_kernel.owner)
 
-        bounds = BoundsPreservation(FT(1), FT(2), FT(3), [FT(4)], lines)
+        bounds = BoundsPreservation(FT(1), FT(2), FT(1//3); limiter=[FT(4)], lines)
         in_a_kernel = Adapt.adapt(Wrapping(), bounds)
-        @test (in_a_kernel.minimum_value, in_a_kernel.maximum_value, in_a_kernel.maximum_courant_number) === (FT(1), FT(2), FT(3))
+        @test all(getfield(in_a_kernel, name) === getfield(bounds, name) for name in fieldnames(BoundsPreservation) if name ∉ (:limiter, :lines))
+        @test allunique(getfield(bounds, name) for name in fieldnames(BoundsPreservation) if name ∉ (:limiter, :lines))
         @test in_a_kernel.limiter.array === bounds.limiter
         @test isnothing(in_a_kernel.lines)
     end
