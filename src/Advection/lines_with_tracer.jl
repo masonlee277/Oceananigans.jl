@@ -14,8 +14,8 @@
 #####     to its two ends are zero. The rest of the stencil doesn't matter. (A halo cell
 #####     below or above counts, too.)
 #####
-##### "Zero" are the bits of +0. The bits of a tracer are found when its limiter is computed and belong to the same
-##### values as the limiter, which the fluxes need to be up to date anyway.
+##### "Zero" are the bits of +0. The kernel that computes the limiter of a tracer finds out which lines are empty, from
+##### the values that it loads anyway. So the bits are as up to date as the limiter, on which the fluxes rely.
 #####
 
 using KernelAbstractions: @atomic
@@ -55,93 +55,47 @@ Adapt.adapt_structure(to, lines::TracerLines) =
     TracerLines(map(name -> Adapt.adapt(to, getfield(lines, name)), fieldnames(TracerLines))...)
 
 #####
-##### Find the lines
-#####
-##### A warp goes up its line of columns and asks at each level whether any of its cells holds something. The answers of
-##### $LEVELS_PER_WORD levels are the bits of a word, and all that follows are operations on whole words.
+##### What the cells of a line hold, as bits
 #####
 
-# What the threads of a warp find in their cells at a level: is there anything, is there in the first cell, in the last?
-@inline function ask_line(c, i, j, k)
-    cells = Utils.warp_ballot(holds_something(@inbounds c[i, j, k]))
+# What the threads of a warp have found in the cells of their line: is there anything, is there in the first cell, in the last?
+@inline function ask_line(value, ::Val{true})
+    cells = Utils.warp_ballot(holds_something(value))
     return cells != 0, cells & 1 != 0, cells >> 31 != 0
 end
 
-# Without warps, a thread asks all cells of a line. (`i` is any of them)
-@inline function ask_line_alone(c, i, j, k)
-    i₁ = LINE_LENGTH * (line_index(i) - 1) + 1
-    something = false
-    for n in i₁:i₁+LINE_LENGTH-1
-        something |= holds_something(@inbounds c[n, j, k])
-    end
-    return something, holds_something(@inbounds c[i₁, j, k]), holds_something(@inbounds c[i₁ + LINE_LENGTH - 1, j, k])
+# Without warps each thread only knows its own cell. `_mark_lines_without_warps!` asks the lines then
+@inline ask_line(value, ::Val{false}) = (holds_something(value), false, false)
+
+const NO_BITS = (zero(LevelBits), zero(LevelBits), zero(LevelBits))
+@inline set_bits(words, answers, n) = map(@inline((word, yes) -> word | LevelBits(yes) << n), words, answers)
+
+@inline function store_words!(lines, (occupied, first_cell, last_cell), word, line, row)
+    @inbounds lines.occupied[word, line, row] = occupied
+    @inbounds lines.first_cells[word, line, row] = first_cell
+    @inbounds lines.last_cells[word, line, row] = last_cell
+    return nothing
 end
 
-@inline ask_line(c, i, j, k, ::Val{true}) = ask_line(c, i, j, k)
-@inline ask_line(c, i, j, k, ::Val{false}) = ask_line_alone(c, i, j, k)
-
-@inline ask_lines(::Tuple{}, i, j, k, warps) = ()
-@inline ask_lines(fields::Tuple, i, j, k, warps) = (ask_line(first(fields), i, j, k, warps), ask_lines(Base.tail(fields), i, j, k, warps)...)
-
-@inline set_bits(::Tuple{}, ::Tuple{}, n) = ()
-@inline set_bits(words::Tuple, answers::Tuple, n) =
-    (map(@inline((word, yes) -> word | LevelBits(yes) << n), first(words), first(answers)), set_bits(Base.tail(words), Base.tail(answers), n)...)
-
-@inline no_bits(::Tuple{}) = ()
-@inline no_bits(fields::Tuple) = ((zero(LevelBits), zero(LevelBits), zero(LevelBits)), no_bits(Base.tail(fields))...)
-
-@inline store_words!(::Tuple{}, ::Tuple{}, word, line, row) = nothing
-@inline function store_words!(lines::Tuple, words::Tuple, word, line, row)
-    l, (occupied, first_cell, last_cell) = first(lines), first(words)
-    @inbounds l.occupied[word, line, row] = occupied
-    @inbounds l.first_cells[word, line, row] = first_cell
-    @inbounds l.last_cells[word, line, row] = last_cell
-    return store_words!(Base.tail(lines), Base.tail(words), word, line, row)
-end
-
-@inline store_beyond!(::Tuple{}, ::Tuple{}, line, row) = nothing
-@inline function store_beyond!(lines::Tuple, words::Tuple, line, row)
-    @inbounds first(lines).beyond[line, row] = first(first(words))
-    return store_beyond!(Base.tail(lines), Base.tail(words), line, row)
-end
+# Something can also come in through the bottom and the top, where a halo cell holds it
+@inline store_beyond!(lines, below, above, line, row) = (@inbounds lines.beyond[line, row] = LevelBits(below) | LevelBits(above) << 1; nothing)
 
 @inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
 
-@inline function mark_lines!(i, j, stores, lines, fields, Nz, warps)
-    line = line_index(i)
+@kernel function _mark_lines_without_warps!(lines, c, Nz)
+    line, j = @index(Global, NTuple)
+    i₁ = LINE_LENGTH * (line - 1) + 1
+    anything(k) = any(@inline(n -> holds_something(@inbounds c[i₁ + n - 1, j, k])), 1:LINE_LENGTH)
     for word in 1:cld(Nz, LEVELS_PER_WORD)
         k₁, k₂ = first_and_last_level(word, Nz)
-        words = no_bits(fields)
+        words = NO_BITS
         for k in k₁:k₂
-            words = set_bits(words, ask_lines(fields, i, j, k, warps), k - k₁)
+            ends = holds_something(@inbounds c[i₁, j, k]), holds_something(@inbounds c[i₁ + LINE_LENGTH - 1, j, k])
+            words = set_bits(words, (anything(k), ends...), k - k₁)
         end
-        stores && store_words!(lines, words, word, line, j)
+        store_words!(lines, words, word, line, j)
     end
-    # Something can also come in through the bottom and the top, where a halo cell holds it
-    words = set_bits(no_bits(fields), ask_lines(fields, i, j, 0, warps), 0)
-    words = set_bits(words, ask_lines(fields, i, j, Nz + 1, warps), 1)
-    stores && store_beyond!(lines, words, line, j)
-    return nothing
-end
-
-@kernel function _mark_lines!(lines, fields, Nz)
-    i, j = @index(Global, NTuple)
-    mark_lines!(i, j, (i - 1) % LINE_LENGTH == 0, lines, fields, Nz, Val(true))
-end
-
-@kernel function _mark_lines_without_warps!(lines, fields, Nz)
-    line, j = @index(Global, NTuple)
-    mark_lines!(LINE_LENGTH * line, j, true, lines, fields, Nz, Val(false))
-end
-
-function mark_lines!(arch, grid, lines, fields)
-    if supports_warp_compaction(child_architecture(arch))       # each warp has the cells of one line
-        launch!(arch, grid, :xy, _mark_lines!, lines, fields, size(grid, 3); workgroup = Val((LINE_LENGTH, 4)))
-    else
-        parameters = KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0))
-        launch!(arch, grid, parameters, _mark_lines_without_warps!, lines, fields, size(grid, 3))
-    end
-    return nothing
+    store_beyond!(lines, anything(0), anything(Nz + 1), line, j)
 end
 
 # Beyond a periodic boundary comes the line at the other end. What is beyond any other boundary isn't known, so
@@ -183,6 +137,10 @@ end
     (word == 1) & (line == 1) & (row == 1) && for_each_tracer(reset_counts!, lines)
 end
 
+# The counts choose between two forms with the same result, so a sample is enough
+counted_rows(grid) = size(grid, 2) < 256 ? 1 : 8
+counted_lines(grid) = cld(size(grid, 2), counted_rows(grid)) * (size(grid, 1) ÷ LINE_LENGTH) * size(grid, 3)
+
 @inline function count_lines!(row, lines)
     occupied = reached = zero(LevelBits)
     for line in axes(lines.occupied, 2), word in axes(lines.occupied, 1)
@@ -194,21 +152,22 @@ end
     return nothing
 end
 
-@kernel function _count_lines!(lines)
-    row = @index(Global)
-    for_each_tracer(count_lines!, lines, row)
+@kernel function _count_lines!(lines, stride)
+    n = @index(Global)
+    for_each_tracer(count_lines!, lines, stride * (n - 1) + 1)
 end
 
 """
 $(TYPEDSIGNATURES)
 
-Find out which lines hold something of each of the `fields`, and which ones their advection can reach.
+Find out which lines the advection of each tracer can reach, from the ones that hold something of it.
 """
-function find_lines_with_tracer!(lines::Tuple, grid, fields::Tuple)
+function find_reached_lines!(lines::Tuple, grid)
+    isempty(lines) && return nothing
     arch = architecture(grid)
-    mark_lines!(arch, grid, lines, fields)
     launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
-    launch!(arch, grid, KernelParameters((size(grid, 2),), (0,)), _count_lines!, lines)
+    stride = counted_rows(grid)
+    launch!(arch, grid, KernelParameters((cld(size(grid, 2), stride),), (0,)), _count_lines!, lines, stride)
     return nothing
 end
 
@@ -224,7 +183,7 @@ end
 @inline total_count(::Tuple{}, ::Val) = 0
 @inline total_count(counts::Tuple, ::Val{kind}) where kind = Int(@inbounds first(counts)[kind]) + total_count(Base.tail(counts), Val(kind))
 @inline visit_lines(counts::NTuple{K, Any}, kind::Val, grid) where K =
-    100 * total_count(counts, kind) <= most_lines(kind) * K * (prod(size(grid)) ÷ LINE_LENGTH)
+    100 * total_count(counts, kind) <= most_lines(kind) * K * counted_lines(grid)
 
 #####
 ##### Visit the levels of a line whose bit is set
@@ -326,21 +285,58 @@ end
     end
 end
 
-# The limiter is computed in the first halo cells, too. Those of a periodic direction hold what the other end holds
-@kernel function _visit_limiter!(θ, grid::AbstractGrid{FT, TX, TY}, scheme, c, occupied, counts) where {FT, TX, TY}
-    shifted, row = @index(Global, NTuple)
-    i, j = shifted - LINE_LENGTH, row - 1        # from a whole line of halo cells on, so that a warp has one line
-    Nx, Ny, Nz = size(grid)
-    if visit_lines(counts, Val(OCCUPIED), grid)
-        line, line_known = beside(line_index(i), Nx ÷ LINE_LENGTH, TX)
-        j′, row_known = beside(j, Ny, TY)
-        has_limiter = (0 <= i) & (i <= Nx + 1) & (j <= Ny + 1)
-        for k in 1:Nz
-            visited = !(line_known & row_known) || is_set(occupied, k, line, j′)
-            if has_limiter
-                @inbounds θ[i, j, k] = visited ? bounds_preserving_limiter(i, j, k, grid, scheme, c, Val(true)) : zero(FT)
+#####
+##### The limiter, which finds the empty lines
+#####
+##### A warp goes up its line of columns and keeps the values of five levels. Each new value is that of the level after
+##### next, and with it the warp learns whether that line is empty, long before it gets there. In an empty line the limiter
+##### is zero, and none of its neighbors is loaded. If too many lines are occupied, a batch computes the limiter, and this
+##### kernel only looks which lines are empty. The counts that choose are those of the stage before.
+#####
+
+@kernel function _limit_and_mark!(θ, grid, scheme, c, lines, counts, warps)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    line = line_index(i)
+    computes = visit_lines(counts, Val(OCCUPIED), grid)
+    stores = warps === Val(true) && (i - 1) % LINE_LENGTH == 0
+
+    ψ = @inbounds (c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2], c[i, j, 3])      # of the levels k - 2 to k + 2
+    below = first(ask_line(ψ[2], warps))
+    here, next, second_next = ask_line(ψ[3], warps), ask_line(ψ[4], warps), ask_line(ψ[5], warps)
+
+    for word in 1:cld(Nz, LEVELS_PER_WORD)
+        k₁, k₂ = first_and_last_level(word, Nz)
+        words = NO_BITS
+        for k in k₁:k₂
+            new = @inbounds c[i, j, k + 3]
+            words = set_bits(words, here, k - k₁)
+            if computes
+                @inbounds θ[i, j, k] = first(here) ? bounds_preserving_limiter(i, j, k, grid, scheme, c, ψ) : zero(grid)
             end
+            ψ = (Base.tail(ψ)..., new)
+            here, next, second_next = next, second_next, ask_line(new, warps)
         end
+        stores && store_words!(lines, words, word, line, j)
+    end
+    stores && store_beyond!(lines, below, first(here), line, j)
+end
+
+# The limiter of the first halo cells beside the interior: in two rows, with their corners, and in two columns between them
+@inline halo_column(n, side, grid, ::Val{:rows})    = n - 1, ifelse(side == 1, 0, size(grid, 2) + 1)
+@inline halo_column(n, side, grid, ::Val{:columns}) = ifelse(side == 1, 0, size(grid, 1) + 1), n
+
+@inline limit_halo_cell!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}) = nothing
+@inline function limit_halo_cell!(i, j, k, grid, limiters::Tuple, schemes::Tuple, fields::Tuple)
+    @inbounds first(limiters)[i, j, k] = bounds_preserving_limiter(i, j, k, grid, first(schemes), first(fields), Val(true))
+    return limit_halo_cell!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields))
+end
+
+@kernel function _limit_halo_cells!(limiters, grid, schemes, fields, which::Val)
+    n, side = @index(Global, NTuple)
+    i, j = halo_column(n, side, grid, which)
+    for k in 1:size(grid, 3)
+        limit_halo_cell!(i, j, k, grid, limiters, schemes, fields)
     end
 end
 
@@ -351,7 +347,7 @@ end
 @inline Utils.kernel_backend(arch, grid, ::typeof(_visit_flux_divergence!)) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 64)
 
-@inline Utils.kernel_backend(arch, grid, ::typeof(_visit_limiter!)) =
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_mark!), typeof(_limit_halo_cells!)}) =
     Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 """
@@ -375,14 +371,14 @@ $(TYPEDSIGNATURES)
 
 Whether the limiter and the fluxes of a tracer with these `bounds` can leave out the lines where it is zero: on GPUs whose
 warps can vote, for grids that the column kernels are for and whose rows are made of whole lines. (With fewer than
-four rows, `launch!` wouldn't give a warp one line.) The proof needs a
+eight rows, `launch!` wouldn't give a warp one line.) The proof needs a
 lower bound of zero. `F119` in `AEOLUS_INFRA_DISABLE` switches it off.
 """
 function leaves_out_lines(bounds, grid)
     arch = architecture(grid)
     return !switched_off("F119") && supports_warp_compaction(child_architecture(arch)) && iszero(bounds.minimum_value) &&
            use_zstream_advection(grid, ()) && topology(grid, 3) === Bounded &&
-           size(grid, 1) % LINE_LENGTH == 0 && size(grid, 2) >= 4
+           size(grid, 1) % LINE_LENGTH == 0 && size(grid, 2) >= 8
 end
 
 @inline tracer_lines(scheme) = nothing
@@ -397,11 +393,9 @@ end
     return map((x, rest) -> (x, rest...), heads, with), without
 end
 
-function find_lines_of_schemes!(schemes, grid, fields)
-    (schemes, fields), _ = split_by_lines(schemes, schemes, fields)
-    lines = map(tracer_lines, schemes)
-    isempty(lines) || find_lines_with_tracer!(lines, grid, fields)
-    return nothing
+function lines_of_schemes(schemes)
+    (schemes,), _ = split_by_lines(schemes, schemes)
+    return map(tracer_lines, schemes)
 end
 
 @inline line_counts(lines) = map(l -> l.counts, lines)
@@ -426,12 +420,16 @@ column_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:
 function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, grid, schemes, fields, lines) where K
     arch = architecture(grid)
     counts = line_counts(lines)
-    # one line of halo cells on each side in x, and rows in groups of four
-    columns = KernelParameters((size(grid, 1) + 2LINE_LENGTH, 4cld(size(grid, 2) + 2, 4)), (0, 0))
-    workgroup = Val((LINE_LENGTH, 4))
+    warps = supports_warp_compaction(child_architecture(arch))
     ntuple(Val(K)) do n
-        launch!(arch, grid, columns, _visit_limiter!, limiters[n], grid, schemes[n], fields[n], lines[n].occupied, counts; workgroup)
+        # The shape of the group gives each warp the cells of one line. Without that the bits would be wrong
+        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], counts, Val(warps);
+                workgroup = Val((LINE_LENGTH, 8)))
+        warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
+                         _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
     end
+    launch!(arch, grid, KernelParameters((size(grid, 1) + 2, 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:rows))
+    launch!(arch, grid, KernelParameters((size(grid, 2), 2), (0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields, Val(:columns))
     launch!(arch, grid, column_parameters(parameters), _compute_limiter_unless_lines_are_visited!, limiters, grid, schemes, fields, counts)
     return nothing
 end

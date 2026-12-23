@@ -1,10 +1,9 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Oceananigans.Advection: materialize_advection, batched_tracer_flux_divergence!, compute_bounds_preserving_limiters!, update_bounds_preserving_limiter!,
-                              BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, find_lines_with_tracer!, visit_lines,
-                              launch_visits_or_batch!, launch_limiter_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, OCCUPIED, REACHED
+                              BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, visit_lines,
+                              launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, OCCUPIED, REACHED
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
-using Oceananigans.Grids: horizontally_extended_interior_kernel_parameters
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization
 using CUDA: @allowscalar
 
@@ -22,6 +21,15 @@ function scheme_with_lines(grid)
     bounds = BoundsPreservation(b.minimum_value, b.maximum_value, b.maximum_courant_number, b.limiter, TracerLines(grid))
     N, WCT = 3, typeof(scheme).parameters[3]
     return WENO{N, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
+end
+
+# The kernel that computes the limiter finds the lines. The counts choose how each of the two next kernels works. If none are
+# given, both visit lines
+function limit!(scheme, grid, c; counts = 0)
+    copyto!(scheme.bounds.lines.counts, UInt32[counts, counts])
+    compute_bounds_preserving_limiters!((scheme,), grid, (c,))
+    fill_bottom_and_top_halo!((scheme.bounds.limiter,))
+    return nothing
 end
 
 test_grid(arch, FT; topology = (Periodic, Periodic, Bounded), Nz = 70) =
@@ -89,13 +97,11 @@ for arch in archs, FT in (Float32,)
     with_first_halo(θ) = vcat(vec(Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:Nz+6))),
                               vec(Array(view(parent(θ), 7:Nx+6, 7:Ny+6, 6:6))), vec(Array(view(parent(θ), 7:Nx+6, 7:Ny+6, Nz+7:Nz+7))))
 
-    function limiter_and_tendency(c, scheme, plain; counts = nothing)
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
-        isnothing(counts) || copyto!(scheme.bounds.lines.counts, UInt32[counts, counts])
+    function limiter_and_tendency(c, scheme, plain; counts = 0)
         lines, θ, G = scheme.bounds.lines, scheme.bounds.limiter, CenterField(grid)
         fill!(parent(θ), NaN); fill!(parent(G), NaN)
-        launch_limiter_visits_or_batch!(horizontally_extended_interior_kernel_parameters(grid), (θ,), grid, (scheme,), (c,), (lines,))
-        fill_bottom_and_top_halo!((θ,))
+        limit!(scheme, grid, c; counts)
+        copyto!(lines.counts, UInt32[counts, counts])
         launch_visits_or_batch!(arch, grid, (G,), (scheme,), U, (c,), ρ, wˢ, (lines,), Val(-1), Val(false))
 
         G₀ = CenterField(grid)
@@ -112,13 +118,15 @@ for arch in archs, FT in (Float32,)
 
     @testset "Lines with tracer [$(typeof(arch)), $FT]: $name" for (name, values) in somewhere
         c = tracer(grid, values)
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
         lines = scheme.bounds.lines
         occupied, reached = lines_by_definition(grid, c)
-        @test unpacked(lines.occupied) == occupied
-        @test all(unpacked(lines.reached) .>= reached)              # never too few
-        @test unpacked(lines.reached) == reached                    # and not more than needed
-        @test Array(lines.counts) == [count(occupied), count(reached)]
+        for counts in (0, 3Ny * Nz)                                     # also when a batch computes the limiter
+            limit!(scheme, grid, c; counts)
+            @test unpacked(lines.occupied) == occupied
+            @test all(unpacked(lines.reached) .>= reached)              # never too few
+            @test unpacked(lines.reached) == reached                    # and not more than needed
+            @test Array(lines.counts) == [count(occupied), count(reached)]
+        end
 
         θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain)
         @test !any(isnan, θ) && !any(isnan, G)
@@ -146,18 +154,17 @@ for arch in archs, FT in (Float32,)
         wet, dry = tracer(grid, somewhere["everywhere"]), tracer(grid, somewhere["one cell"])
         lines, θ, G = scheme.bounds.lines, scheme.bounds.limiter, CenterField(grid)
         for c in (wet, dry)         # the outputs of the first stage are in place when the second one begins
-            find_lines_with_tracer!((lines,), grid, (c,))
-            launch_limiter_visits_or_batch!(horizontally_extended_interior_kernel_parameters(grid), (θ,), grid, (scheme,), (c,), (lines,))
-            fill_bottom_and_top_halo!((θ,))
+            limit!(scheme, grid, c)
             launch_visits_or_batch!(arch, grid, (G,), (scheme,), U, (c,), ρ, wˢ, (lines,), Val(-1), Val(false))
         end
+        θ = with_first_halo(θ)
         θ₁, θ₀, G₁, G₀ = limiter_and_tendency(dry, scheme, plain)
         @test any(!iszero, G₀) && same(Array(interior(G)), G₀)
-        @test same(with_first_halo(θ), θ₀)
+        @test same(θ, θ₀)
     end
 
     @testset "The limiter of a single tracer finds its lines, too [$(typeof(arch)), $FT]" begin
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (tracer(grid, ()),))
+        limit!(scheme, grid, tracer(grid, ()))
         c = tracer(grid, somewhere["the seams"])
         update_bounds_preserving_limiter!(scheme, grid, c)
         @test unpacked(scheme.bounds.lines.reached) == last(lines_by_definition(grid, c))
@@ -167,7 +174,7 @@ for arch in archs, FT in (Float32,)
     # tracer moves through the last face of a warp, where a thread has no neighbor to take a value from
     @testset "Levels that begin no block of 8 or 32 [$(typeof(arch)), $FT]" for k in (4, 15, 22, 30, 38, 46, 54, 62, 68)
         c = tracer(grid, ((L, 4, k) => 1, (L + 1, 4, k) => 2))
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
+        limit!(scheme, grid, c)
         visited = findall(unpacked(scheme.bounds.lines.reached)[:, 1, 4])
         @test visited == k-1:k+1 && !any(k -> k % 8 == 1, visited)
         θ, θ₀, G, G₀ = limiter_and_tendency(c, scheme, plain)
@@ -194,7 +201,7 @@ for arch in archs, FT in (Float32,)
 
     @testset "A line that the map forgets is found by these tests [$(typeof(arch)), $FT]" begin
         c = tracer(grid, somewhere["one cell"])
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
+        limit!(scheme, grid, c)
         lines, G, G₀ = scheme.bounds.lines, CenterField(grid), CenterField(grid)
         compute_bounds_preserving_limiters!((plain,), grid, (c,))
         fill_bottom_and_top_halo!((plain.bounds.limiter,))
@@ -207,8 +214,9 @@ for arch in archs, FT in (Float32,)
 
     @testset "Nothing is known about what lies beyond a wall [$(typeof(arch)), $FT]" begin
         channel = test_grid(arch, FT; topology = (Bounded, Bounded, Bounded))
-        lines = TracerLines(channel)
-        find_lines_with_tracer!((lines,), channel, (tracer(channel, ()),))
+        scheme = scheme_with_lines(channel)
+        limit!(scheme, channel, tracer(channel, ()))
+        lines = scheme.bounds.lines
         reached = unpacked(lines.reached)
         @test all(reached[:, [1, 3], :]) && all(reached[:, :, [1, Ny]]) && !any(reached[:, 2, 2:Ny-1])
         @test !any(unpacked(lines.occupied))
@@ -217,7 +225,7 @@ for arch in archs, FT in (Float32,)
     @testset "What a halo cell below or above holds can come in [$(typeof(arch)), $FT]" begin
         c = tracer(grid, ())
         @allowscalar (c[40, 3, 0] = 1; c[70, 6, Nz + 1] = 1)
-        find_lines_with_tracer!((scheme.bounds.lines,), grid, (c,))
+        limit!(scheme, grid, c)
         reached = findall(unpacked(scheme.bounds.lines.reached))
         @test reached == [CartesianIndex(1, 2, 3), CartesianIndex(Nz, 3, 6)]
     end
