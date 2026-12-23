@@ -219,19 +219,19 @@ struct RowsOfLines{O, L, P} end
 """
 $(TYPEDSIGNATURES)
 
-The index in the first dimension at which arrays begin a cache line on the device `dev`, or `nothing`.
+`Val(i)` with the index `i` in the first dimension at which arrays begin a cache line on the device `dev`, or `nothing`.
 """
 @inline line_start(dev) = nothing
 
+# The mapping for a launch over `worksize` in groups of the size `workgroup`, or `nothing` if its rows begin at a line anyway
 @inline rows_of_lines(::Nothing, workgroup, worksize) = nothing
-@inline rows_of_lines(start, ::StaticSize{W}, ::StaticSize{S}) where {W, S} = rows_of_lines(start, first(W), map(NDIteration.axis, S))
 
-@inline function rows_of_lines(start::Int, width::Int, ranges::Tuple)
-    row = first(ranges)
-    shift = mod(start - first(row), width)
+@generated function rows_of_lines(::Val{start}, ::StaticSize{W}, ::StaticSize{S}) where {start, W, S}
+    offsets, extents = NDIteration.offsets(S), NDIteration.extents(S)
+    shift = mod(start - 1 - first(offsets), first(W))
     shift == 0 && return nothing
-    offsets = map(range -> first(range) - 1, ranges)
-    return RowsOfLines{(offsets[1] + shift, Base.tail(offsets)...), last(row), width * cld(length(row), width)}()
+    last_cell, padded_row = first(offsets) + first(extents), first(W) * cld(first(extents), first(W))
+    return RowsOfLines{(first(offsets) + shift, Base.tail(offsets)...), last_cell, padded_row}()
 end
 
 const NDRangeOfLines{O, L, P, N} = NDRange{N, <:Any, <:Any, <:Any, <:Any, RowsOfLines{O, L, P}}

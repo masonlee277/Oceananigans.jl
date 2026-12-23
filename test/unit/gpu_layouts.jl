@@ -898,8 +898,9 @@ end
     offsets = map(range -> first(range) - 1, ranges)
     worksize, workgroup = KernelAbstractions.StaticSize(ranges), KernelAbstractions.StaticSize((W, 4))
     kernel! = _group_of_each_cell!(KernelAbstractions.CPU(), workgroup, worksize)
-    rows = @inferred Utils.rows_of_lines(1, workgroup, worksize)
+    rows = @inferred Utils.rows_of_lines(Val(1), workgroup, worksize)
     @test isnothing(rows) == (mod(first(row) - 1, W) == 0)
+    @test isnothing(Utils.rows_of_lines(Val(1), workgroup, KernelAbstractions.StaticSize((length(row), 6, 3)))) # begins at 1
     @test isnothing(Utils.launch_ndrange(kernel!, worksize)) # no such lines are known on a CPU
 
     function launch_it(ndrange)

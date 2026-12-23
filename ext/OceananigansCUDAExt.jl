@@ -241,7 +241,7 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 
 # Aligned arrays begin a cache line with the first cell of the interior in each row (see `aligned_pitch_params`), and so do groups of threads
 # in launches over halos. Listing `F99` or `F116` in `AEOLUS_INFRA_DISABLE` when Julia starts turns it off, and so do arrays of other layouts.
-@inline UT.line_start(::CUDABackend) = 1
+@inline UT.line_start(::CUDABackend) = Val(1)
 
 # Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
