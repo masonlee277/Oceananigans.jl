@@ -355,7 +355,12 @@ end
 const smallest_compressed_array = 2^24    # bytes
 
 # Listing `F126` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
-UT.compress_memory!(::CUDAGPU, x) = isdefined(CUDA.CUDACore, :compress!) && !UT.switched_off("F126") ? compress_arrays!(x) : nothing
+function UT.compress_memory!(::CUDAGPU, x)
+    isdefined(CUDA.CUDACore, :compress!) && !UT.switched_off("F126") || return nothing
+    compress_arrays!(x)
+    CUDA.reclaim()      # else CUDA's pool keeps the memory that the arrays have left
+    return nothing
+end
 
 compress_arrays!(x) = nothing
 compress_arrays!(x::Union{Tuple, NamedTuple}) = foreach(compress_arrays!, x)
