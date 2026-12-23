@@ -10,8 +10,10 @@ using Oceananigans.Advection: AdaptiveImplicitVerticalAdvection,
                               implicit_advection_upper_diagonal,
                               implicit_advection_lower_diagonal,
                               implicit_advection_diagonal
+using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: Center, Face, znode
 using Oceananigans.Operators: volume, ℑzᵃᵃᶠ
+using Oceananigans.Solvers: BatchedTridiagonalSolver, compute_factorization!, solve!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization,
                                  RungeKutta3TimeStepper, time_discretization, implicit_step!, reset!,
                                  SSPRungeKutta3TimeStepper, SplitRungeKuttaTimeStepper, QuasiAdamsBashforth2TimeStepper
@@ -308,6 +310,43 @@ end
         # The upwind operator is flux-form, so a closed column conserves ∑ V q (uniform V here).
         @test sum(interior(q)) ≈ mass₀ rtol=1e-10
     end
+end
+
+@testset "Columns without implicit advection are neither factored nor solved [$(typeof(arch)), $FT]" for arch in archs, FT in float_types
+    Nz = 16
+    grid = RectilinearGrid(arch, FT; size=(8, 4, Nz), x=(0, 1), y=(0, 1), z=[1000 * (k / Nz)^2 for k in 0:Nz], topology=(Periodic, Periodic, Bounded))
+    Δt = FT(50)
+    td = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.3)
+    td.Δt[] = Δt
+    scheme = UpwindBiased(FT; order=1, time_discretization=td)
+
+    # Nearly explicit everywhere, and then implicit at one face of three columns: the lowest, one inside and the highest
+    W = zeros(FT, 8, 4, Nz + 1)
+    Δzᶠ = [500 * ((k + 1)^2 - (k - 1)^2) / Nz^2 for k in 0:Nz]
+    W[:, :, 2:Nz] .= reshape(FT(0.29) * Δzᶠ[2:Nz] / Δt, 1, 1, Nz - 1)
+    W[2, 1, 2] *= 2
+    W[5, 3, 9] *= -2
+    W[8, 4, Nz] *= 2
+    w, ρ, q = ZFaceField(grid), CenterField(grid), CenterField(grid)
+    set!(w, on_architecture(arch, W)); set!(ρ, (x, y, z) -> 1 - z / 2000); set!(q, (x, y, z) -> cospi(z / 300) + x * y)
+    fill_halo_regions!((w, ρ, q))
+
+    solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
+    factorized_solver = BatchedTridiagonalSolver(grid; lower_diagonal=solver.a, diagonal=solver.b, upper_diagonal=solver.c, factorized=true)
+    foreach(factor -> fill!(factor, NaN), (factorized_solver.factors.β, factorized_solver.factors.a, factorized_solver.t))
+
+    bcs = q.boundary_conditions
+    args = (nothing, nothing, Val(1), Center(), Center(), Center(), Δt, Clock(grid), (;), scheme, w, ρ, bcs.top, bcs.bottom, bcs.immersed, q, nothing)
+    solution, factorized_solution = CenterField(grid), CenterField(grid)
+    solve!(solution, solver, q, args...)
+    compute_factorization!(factorized_solver, args...)
+    solve!(factorized_solution, factorized_solver, q)
+
+    @test Array(interior(factorized_solution)) == Array(interior(solution))
+    changed = any(Array(interior(solution)) .!= Array(interior(q)); dims=3)
+    @test findall(changed[:, :, 1]) == [CartesianIndex(2, 1), CartesianIndex(5, 3), CartesianIndex(8, 4)]
+    factored = .!any(isnan, Array(factorized_solver.factors.β); dims=3)
+    @test arch isa GPU || factored == changed
 end
 
 @testset "AIVA solve with explicit and implicit closure tuples" begin
