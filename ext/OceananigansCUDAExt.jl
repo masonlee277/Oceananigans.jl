@@ -235,6 +235,35 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 # Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))
 
+#####
+##### Several kernels in one launch
+#####
+
+# The pass that reads the notes below, and refuses a joined kernel if threads would see each other. The package KernelPasses has it.
+const compiler_passes = isdefined(CUDA.GPUCompiler, :registered_passes) ? CUDA.GPUCompiler.registered_passes : Ref(())
+UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && CUDA.GPUCompiler.is_enabled(pass), compiler_passes[])
+UT.refused_to_join(::CUDAGPU, err) = err isa Union{CUDA.GPUCompiler.KernelError, CUDA.InvalidIRError}
+
+@static isdefined(CUDA.CUDACore, :device_type) && (UT.device_type(T) = CUDA.CUDACore.device_type(T))
+
+# Comments in the assembly. They touch no memory, so that they are in no optimization's way
+note(text, types, parameters) = ("""
+    define void @entry($types) alwaysinline {
+        call void asm sideeffect "$text", "$(isempty(types) ? "" : "r")"($parameters) readnone nounwind
+        ret void
+    }""", "entry")
+
+@eval begin
+    CUDA.@device_override @inline UT.note_position(position::Int32) =
+        Base.llvmcall($(note("// joined launches", "i32", "i32 %0")), Cvoid, Tuple{Int32}, position)
+
+    CUDA.@device_override @inline UT.note_other_cell() =
+        Base.llvmcall($(note("// a cell of another thread", "", "")), Cvoid, Tuple{})
+
+    CUDA.@device_override @inline UT.note_stored(stored::Bool) =
+        Base.llvmcall($(note("// stored", "i32", "i32 %0")), Cvoid, Tuple{Int32}, stored % Int32)
+end
+
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
 const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
 const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
