@@ -89,4 +89,11 @@ include("cell_advection_timescale.jl")
 include("adapt_advection_order.jl")
 include("materialize_advection.jl")
 
+# Redefining a function recompiles its callers, which packages can't do while they are precompiled
+function __init__()
+    precompiling = ccall(:jl_generating_output, Cint, ()) == 1
+    !precompiling && Utils.switched_off("F122") && @eval shares_x_faces() = false
+    return nothing
+end
+
 end # module

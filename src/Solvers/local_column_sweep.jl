@@ -279,10 +279,9 @@ end
     solve_column_locally!(i, j, grid, ϕ, columns, memory, lane, Val(Nz), Val(B))
 end
 
-# Every workgroup solves one of the systems. Those of the same columns are neighbors in the launch, so that they run at the
-# same time and find the arrays that their matrices have in common in the cache.
+# Every workgroup solves one of the systems
 @kernel function solve_batch_of_columns_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
-    i, n, j = @index(Global, NTuple)
+    i, j, n = @index(Global, NTuple)
     lane = @index(Local, Linear)
     memory = @localmem eltype(grid) (W, Nz, S)
     solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), memory, lane, Val(Nz), Val(B))
@@ -301,7 +300,8 @@ end
     solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
-`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. `hints` are keywords of `Utils.with_kernel_hints`.
+`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. The systems are solved at the same time and
+in any order, so none may read what another one solves for, also not in the coefficients of its boundary conditions. `hints` are keywords of `Utils.with_kernel_hints`.
 To have the bits of a sweep in global memory, divide like its kernel.
 """
 function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
@@ -311,16 +311,23 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
     width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
 
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(slots), Val(levels_per_block(arch)); hints)
+    return true
+end
+
+# In groups of `W` columns with `S` numbers per level in local memory, which solve the rows of `B` levels at a time
+function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;)) where {W, S, B}
+    arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
-    sizes = (Val(width), Val(Nz), Val(slots), Val(levels_per_block(arch)))
+    sizes = (Val(W), Val(Nz), Val(S), Val(B))
     if length(ϕ) == 1
         launch!(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
-                first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((width, 1)))
+                first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
     else
-        launch!(arch, grid, (Nx, length(ϕ), Ny), HintedKernel(solve_batch_of_columns_locally!, hints),
-                ϕ, systems, grid, sizes...; workgroup = Val((width, 1, 1)))
+        launch!(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_batch_of_columns_locally!, hints),
+                ϕ, systems, grid, sizes...; workgroup = Val((W, 1, 1)))
     end
-    return true
+    return nothing
 end
 
 has_eltype(ϕ, FT) = eltype(ϕ) === FT
