@@ -94,6 +94,7 @@ include("materialize_advection.jl")
 function __init__()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && Utils.switched_off("F122") && @eval shares_x_faces() = false
+    !precompiling && Utils.switched_off("F132") && @eval leaves_out_harmless_stencils() = false
     return nothing
 end
 
