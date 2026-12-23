@@ -272,7 +272,7 @@ end
     return batch_store_zstream!(i, j, k, V⁻¹, Base.tail(Gs), Base.tail(totals), Base.tail(F⁻), Base.tail(F⁺), sign, accumulate)
 end
 
-@kernel function _zstream_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
+@accuracy approximate_divisions @kernel function _zstream_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                    ρ, u, v, w, offset, fields::NTuple{K, Any},
                                                    sign::Val, accumulate::Val, x_faces) where K
     i, j = @index(Global, NTuple)
@@ -280,7 +280,7 @@ end
 end
 
 # The same, unless each of the tracers visits its own lines (see `TracerLines`)
-@kernel function _zstream_unless_lines_are_visited!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
+@accuracy approximate_divisions @kernel function _zstream_unless_lines_are_visited!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                     ρ, u, v, w, offset, fields::NTuple{K, Any}, counts,
                                                     sign::Val, accumulate::Val, x_faces) where K
     i, j = @index(Global, NTuple)
@@ -420,7 +420,7 @@ end
                                               x_metrics, y_metrics, z_metrics, tail_offset(offset), sign, accumulate)
 end
 
-@kernel function _xyz_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
+@accuracy approximate_divisions @kernel function _xyz_batched_flux_divergence!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
                                                ρ, u, v, w, offset, fields::NTuple{K, Any},
                                                sign::Val, accumulate::Val) where K
     i, j, k = @index(Global, NTuple)
@@ -433,11 +433,11 @@ end
 end
 
 @inline Utils.kernel_backend(arch, grid, ::typeof(_xyz_batched_flux_divergence!)) =
-    Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true)
+    Utils.with_kernel_hints(device(arch); dual_scalar_slp = true)
 
 # Nothing spills with 96 registers. With 64, up to 440 bytes do.
 @inline Utils.kernel_backend(arch, grid, ::Union{typeof(_zstream_batched_flux_divergence!), typeof(_zstream_unless_lines_are_visited!)}) =
-    Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
+    Utils.with_kernel_hints(device(arch); dual_scalar_slp = true, maxregs = 96)
 
 # With fewer registers more warps fit, but a thread waits more often on each level, because `ptxas` spreads its loads. On an H100
 # with 96 registers, 3 scalars have 8 waits per level and 20 warps, and 4 scalars 13 waits. 4 scalars with 128 have 8 waits and 16 warps.
@@ -546,13 +546,10 @@ end
     return step_batched_limiters!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields))
 end
 
-@kernel function _compute_batched_bounds_preserving_limiter!(limiters::NTuple{K, Any}, grid, schemes::NTuple{K, Any}, fields::NTuple{K, Any}) where K
+@accuracy approximate @kernel function _compute_batched_bounds_preserving_limiter!(limiters::NTuple{K, Any}, grid, schemes::NTuple{K, Any}, fields::NTuple{K, Any}) where K
     i, j, k = @index(Global, NTuple)
     step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
 end
-
-@inline Utils.kernel_backend(arch, grid, ::typeof(_compute_batched_bounds_preserving_limiter!)) =
-    Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 @inline function launch_limiter_batch!(schemes::NTuple{K, BoundsPreservingWENO}, grid, fields::NTuple{K, Any}) where K
     limiters = map(scheme -> scheme.bounds.limiter, schemes)

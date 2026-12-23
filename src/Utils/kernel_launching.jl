@@ -272,17 +272,63 @@ have the same accuracy.
 function approximate_math!(approximate::Bool = true)
     approximate != APPROXIMATE_MATH[] && APPROXIMATE_MATH_IS_FIXED[] &&
         throw(ArgumentError("`approximate_math!` has to be called before the first kernel is launched"))
+    name_accuracies!(approximate)
     return APPROXIMATE_MATH[] = approximate
 end
 
-@inline function approximates_math()
-    APPROXIMATE_MATH_IS_FIXED[] = true
-    return APPROXIMATE_MATH[]
-end
+# Tells the compiler of a GPU backend what the names of `Accuracy` are
+name_accuracies!(approximate) = nothing
 
-# Compile hints for kernels with many divisions, and for kernels which also have powers, logarithms or square roots
-@inline division_hints() = (; codegen = :nvvm, prec_div = approximates_math() ? 0 : nothing)
-@inline math_hints() = (; division_hints()..., math_diet = approximates_math() ? :sfu_diet_keep_pow : :exact_0ulp)
+#####
+##### Calculations that say how accurate their divisions are
+#####
+
+const ACCURACIES = (:exact, :approximate, :approximate_divisions, :corrected_divisions)
+
+"""
+    Accuracy{name}
+
+How accurate the divisions, roots and powers of a calculation in GPU kernels are, wherever it is called: see [`@accuracy`](@ref).
+"""
+struct Accuracy{name} end
+
+begin_accuracy(::Accuracy) = nothing
+end_accuracy() = nothing
+
+"""
+    @accuracy name @kernel function kernel!(...)
+    @accuracy name begin ... end
+
+Give the calculation in a kernel, or in a part of one, an accuracy of its own on NVIDIA GPUs. `name` is
+
+- `exact`: divisions and roots are correctly rounded;
+- `approximate`: if [`approximate_math!`](@ref) was called, the approximate instructions are used, and else it is exact;
+- `approximate_divisions`: the same for divisions only;
+- `corrected_divisions`: divisions by the same number share its reciprocal and are corrected afterwards. The results are nearly always correctly rounded.
+
+The accuracy belongs to the calculation and not to the kernel. A kernel can be renamed, or have several calculations with different accuracies,
+and each of them still computes the same bits. What isn't in such a calculation is exact. A function is called with an accuracy by [`with_accuracy`](@ref).
+
+```julia
+@accuracy approximate @kernel function ratio!(c, a, b)
+    i = @index(Global)
+    @inbounds c[i] = a[i] / b[i]
+end
+```
+"""
+macro accuracy(name, calculation)
+    name in ACCURACIES || throw(ArgumentError("`$name` is no accuracy. There are: $(join(ACCURACIES, ", "))"))
+    begins, ends = :($begin_accuracy($(Accuracy{name}()))), :($end_accuracy())
+    if Meta.isexpr(calculation, :block)
+        result = gensym(:result)
+        return esc(Expr(:block, begins, :($result = $calculation), ends, result))
+    end
+    definition = Meta.isexpr(calculation, :macrocall) ? last(calculation.args) : nothing
+    Meta.isexpr(definition, :function) || throw(ArgumentError("`@accuracy` takes a block or a `@kernel function`. Call other functions through `with_accuracy`"))
+    body = definition.args[2]
+    definition.args[2] = Expr(:block, begins, body.args..., ends)
+    return esc(calculation)
+end
 
 """
 $(SIGNATURES)
@@ -296,10 +342,17 @@ join_backends(backends...) = allequal(backends) ? (first(backends), map(_ -> Val
 """
 $(SIGNATURES)
 
-`f(args...)` inside of a kernel, with divisions, roots and functions of another accuracy than the rest of the kernel.
-Only [`join_backends`](@ref) makes an `accuracy`. Types can't be among `args`.
+`f(args...)` inside of a kernel, with divisions, roots and functions of another accuracy than the rest of the kernel. The `accuracy` is
+an [`Accuracy`](@ref), or one that [`join_backends`](@ref) has made, and then types can't be among `args`.
 """
 @inline with_accuracy(f, accuracy, args...) = f(args...)
+
+@inline function with_accuracy(f, accuracy::Accuracy, args...)
+    begin_accuracy(accuracy)
+    result = f(args...)
+    end_accuracy()
+    return result
+end
 
 @inline function validate_maxregs(maxregs)
     if maxregs !== nothing

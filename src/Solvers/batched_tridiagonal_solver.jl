@@ -282,7 +282,7 @@ end
 
 @inline pivot(i, j, k, grid, factors::TridiagonalFactors, args...) = @inbounds factors.β[i, j, k]
 
-@kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+@accuracy corrected_divisions @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
     if !store_identity!(factors.identity, m₁, m₂, N, grid, a, b, c, p, args, tridiagonal_direction)
@@ -319,9 +319,6 @@ Coefficients of which more is known can extend it to find out with fewer loads.
     end
     return is_identity
 end
-
-@inline Utils.kernel_backend(arch, grid, ::typeof(compute_batched_tridiagonal_factorization_kernel!)) =
-    Utils.with_kernel_hints(device(arch); codegen = :llvmgpu, lsr = false, shared_recip = :rcp_2nr_markstein_all)
 
 # The forward recurrence of the sweep, without a right-hand side: stores `β`, `t`, and `a`
 @inline function compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args,
