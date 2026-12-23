@@ -346,3 +346,31 @@ function GD.allocate_vmm_field_data(::CUDAGPU, ::Type{FT}, Tsz::NTuple{3, Int}, 
     resolved_layout = layout === :default ? GD.gpu_layout_mode() : layout
     return allocate_cuda_field_with_layout(FT, Tsz, offsets, resolved_layout, true)
 end
+
+#####
+##### 7. Moving arrays into memory that the hardware compresses
+#####
+
+# Such memory comes in pages of 2 MiB. The end of a smaller array would waste more than an eighth of it.
+const smallest_compressed_array = 2^24    # bytes
+
+# Listing `F126` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
+UT.compress_memory!(::CUDAGPU, x) = isdefined(CUDA.CUDACore, :compress!) && !UT.switched_off("F126") ? compress_arrays!(x) : nothing
+
+compress_arrays!(x) = nothing
+compress_arrays!(x::Union{Tuple, NamedTuple}) = foreach(compress_arrays!, x)
+compress_arrays!(x::FD.Field) = compress_arrays!(x.data)
+compress_arrays!(x::SO.BatchedTridiagonalSolver) = compress_arrays!((x.t, x.factors))
+compress_arrays!(x::SO.TridiagonalFactors) = compress_arrays!((x.β, x.a))
+compress_arrays!(x::UT.CoWPointerSwapArray) = foreach(slot -> compress_arrays!(slot.data), x.pool.slots)     # both arrays that change places
+
+function compress_arrays!(x::AbstractArray)
+    storage = hasproperty(x, :storage) ? x.storage : parent(x)
+    storage === x || compress_arrays!(storage)
+    return nothing
+end
+
+function compress_arrays!(x::CuArray)
+    sizeof(x) < smallest_compressed_array || CUDA.CUDACore.compress!(x)
+    return nothing
+end

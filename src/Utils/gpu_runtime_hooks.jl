@@ -13,6 +13,18 @@ switched_off(optimization) = lists("AEOLUS_INFRA_DISABLE", optimization)
 switched_on(optimization) = lists("AEOLUS_INFRA_ENABLE", optimization)
 
 """
+    compress_memory!(arch, x)
+
+Move the large arrays of `x` into memory that the hardware compresses without loss, where `arch` has it, so that fewer bytes come from
+memory. `x` is a field, an array, a solver, or a tuple of them. Their values stay as they are, and they take as much memory as before.
+
+Choose arrays whose neighbors in x have nearly the same value, or are zero. The others gain nothing. And choose few for a kernel that goes
+up the columns: it is up to four times as slow if all it touches at once is more than about 1 GB of such memory. Call this before a time
+step is captured as a graph.
+"""
+compress_memory!(arch, x) = nothing
+
+"""
     abstract type DeviceRuntimeObject
 
 Supertype of objects through which a model controls its device, such as streams and contexts.
