@@ -86,9 +86,20 @@ end
 @inline constant_stencil(::Tuple{}, cᵢ) = true
 @inline constant_stencil(ψₛ::Tuple, cᵢ) = (first(ψₛ) == cᵢ) & constant_stencil(Base.tail(ψₛ), cᵢ)
 
-@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, ω̂₁, α)
+# With `loads_first` the values along all directions are loaded before the first one is looked at. That takes one wait for
+# memory and not three, but also loads values for nothing where a stencil doesn't fit into the domain
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{false}) = (nothing, nothing, nothing)
+@inline centered_stencils(i, j, k, grid, scheme, c, cᵢ, ::Val{true}) =
+    (centered_stencil_values(i, j, k, grid, scheme, Val(1), c, cᵢ),
+     centered_stencil_values(i, j, k, grid, scheme, Val(2), c, cᵢ),
+     centered_stencil_values(i, j, k, grid, scheme, Val(3), c, cᵢ))
+
+@inline loaded_stencil(ψₛ::Tuple, i, j, k, grid, scheme, dir, c, cᵢ) = ψₛ
+@inline loaded_stencil(::Nothing, i, j, k, grid, scheme, dir, c, cᵢ) = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
+
+@inline function reconstruction_extrema(i, j, k, grid, scheme, dir, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing)
     if centered_stencil_has_data(i, j, k, grid, scheme, dir)
-        ψₛ = centered_stencil_values(i, j, k, grid, scheme, dir, c, cᵢ)
+        ψₛ = loaded_stencil(ψₛ, i, j, k, grid, scheme, dir, c, cᵢ)
         constant_stencil(ψₛ, cᵢ) && return m, M
         c⁻, c⁺ = paired_weno_reconstructions(scheme, ψₛ)
     else
@@ -101,11 +112,11 @@ end
 end
 
 # Support for Flat directions
-@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
-@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁, α) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::XFG, scheme, ::Val{1}, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::YFG, scheme, ::Val{2}, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing) = (m, M)
+@inline reconstruction_extrema(i, j, k, ::ZFG, scheme, ::Val{3}, c, cᵢ, m, M, ω̂₁, α, ψₛ = nothing) = (m, M)
 
-@inline function bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c)
+@inline function bounds_preserving_limiter(i, j, k, grid, scheme::BoundsPreservingWENO, c, loads_first = Val(false))
     FT = eltype(c)
     ε₂ = convert(FT, _ε₂)
 
@@ -116,10 +127,11 @@ end
 
     cᵢ = @inbounds c[i, j, k]
 
+    ψx, ψy, ψz = centered_stencils(i, j, k, grid, scheme, c, cᵢ, loads_first)
     m, M = cᵢ, cᵢ
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁, α)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁, α)
-    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁, α)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(1), c, cᵢ, m, M, ω̂₁, α, ψx)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ω̂₁, α, ψy)
+    m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ω̂₁, α, ψz)
 
     θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
     θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))

@@ -21,6 +21,8 @@
 using KernelAbstractions: @atomic
 
 const LINE_LENGTH = 32
+const LevelBits = UInt32
+const LEVELS_PER_WORD = 8sizeof(LevelBits)
 const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
 
 @inline line_index(i) = (i - 1) >> 5 + 1
@@ -30,78 +32,116 @@ const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
     TracerLines(grid)
 
 Which lines of $LINE_LENGTH cells along x hold something of a tracer (`occupied`), and which ones its advection can
-reach (`reached`). Bit `k` of the 64-bit words of a line stands for level `k`. `counts` has the number of lines of
-each kind.
+reach (`reached`). Bit `k` of the $LEVELS_PER_WORD-bit words of a line stands for level `k`. `counts` has the number
+of lines of each kind.
 """
-struct TracerLines{M, B, C}
-    marks :: M     # (level, line, row): 1 if the line holds something, 2 if its first cell does, 4 if its last cell does
-    occupied :: B  # (word, line, row)
+struct TracerLines{B, H, C}
+    occupied :: B      # (word, line, row): does the line hold something?
+    first_cells :: B   # does its first cell?
+    last_cells :: B    # does its last cell?
+    beyond :: H        # (line, row): bit 1, does the halo below the first level hold something? Bit 2, the one above the last?
     reached :: B
     counts :: C
 end
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
-    arch = architecture(grid)
-    bits() = on_architecture(arch, zeros(UInt64, cld(Nz, 64), Nx ÷ LINE_LENGTH, Ny))
-    marks = on_architecture(arch, zeros(UInt8, Nz, Nx ÷ LINE_LENGTH, Ny))
-    return TracerLines(marks, bits(), bits(), on_architecture(arch, zeros(UInt32, 2)))
+    zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
+    bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
+    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
-    TracerLines(Adapt.adapt(to, lines.marks), Adapt.adapt(to, lines.occupied),
-                Adapt.adapt(to, lines.reached), Adapt.adapt(to, lines.counts))
+    TracerLines(map(name -> Adapt.adapt(to, getfield(lines, name)), fieldnames(TracerLines))...)
 
 #####
 ##### Find the lines
 #####
+##### A warp goes up its line of columns and asks at each level whether any of its cells holds something. The answers of
+##### $LEVELS_PER_WORD levels are the bits of a word, and all that follows are operations on whole words.
+#####
 
-@inline store_mark!(lines, i, j, k, mark) = (@inbounds lines.marks[k, line_index(i), j] = mark; nothing)
-
-# The threads of a warp have the cells of one line
-@inline mark_lines!(i, j, k, ::Tuple{}, ::Tuple{}) = nothing
-@inline function mark_lines!(i, j, k, lines::Tuple, fields::Tuple)
-    cells = Utils.warp_ballot(holds_something(@inbounds first(fields)[i, j, k]))
-    mark = UInt8(cells != 0) | UInt8(cells & 1) << 1 | UInt8(cells >> 31) << 2
-    (i - 1) % LINE_LENGTH == 0 && store_mark!(first(lines), i, j, k, mark)
-    return mark_lines!(i, j, k, Base.tail(lines), Base.tail(fields))
+# What the threads of a warp find in their cells at a level: is there anything, is there in the first cell, in the last?
+@inline function ask_line(c, i, j, k)
+    cells = Utils.warp_ballot(holds_something(@inbounds c[i, j, k]))
+    return cells != 0, cells & 1 != 0, cells >> 31 != 0
 end
 
-@kernel function _mark_lines!(lines, fields)
-    i, j, k = @index(Global, NTuple)
-    mark_lines!(i, j, k, lines, fields)
-end
-
-# Without warps, one thread for each line
-@kernel function _mark_lines_one_by_one!(lines, c)
-    line, j, k = @index(Global, NTuple)
-    i₁ = LINE_LENGTH * (line - 1) + 1
+# Without warps, a thread asks all cells of a line. (`i` is any of them)
+@inline function ask_line_alone(c, i, j, k)
+    i₁ = LINE_LENGTH * (line_index(i) - 1) + 1
     something = false
-    for i in i₁:i₁+LINE_LENGTH-1
-        something |= holds_something(@inbounds c[i, j, k])
+    for n in i₁:i₁+LINE_LENGTH-1
+        something |= holds_something(@inbounds c[n, j, k])
     end
-    first_cell = holds_something(@inbounds c[i₁, j, k])
-    last_cell = holds_something(@inbounds c[i₁ + LINE_LENGTH - 1, j, k])
-    store_mark!(lines, i₁, j, k, UInt8(something) | UInt8(first_cell) << 1 | UInt8(last_cell) << 2)
+    return something, holds_something(@inbounds c[i₁, j, k]), holds_something(@inbounds c[i₁ + LINE_LENGTH - 1, j, k])
 end
 
-function mark_lines!(arch, grid, lines, fields)
-    if supports_warp_compaction(arch)
-        launch!(arch, grid, :xyz, _mark_lines!, lines, fields; workgroup = Val((LINE_LENGTH, 4)))
-    else
-        parameters = KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2), size(grid, 3)), (0, 0, 0))
-        foreach((l, c) -> launch!(arch, grid, parameters, _mark_lines_one_by_one!, l, c), lines, fields)
+@inline ask_line(c, i, j, k, ::Val{true}) = ask_line(c, i, j, k)
+@inline ask_line(c, i, j, k, ::Val{false}) = ask_line_alone(c, i, j, k)
+
+@inline ask_lines(::Tuple{}, i, j, k, warps) = ()
+@inline ask_lines(fields::Tuple, i, j, k, warps) = (ask_line(first(fields), i, j, k, warps), ask_lines(Base.tail(fields), i, j, k, warps)...)
+
+@inline set_bits(::Tuple{}, ::Tuple{}, n) = ()
+@inline set_bits(words::Tuple, answers::Tuple, n) =
+    (map(@inline((word, yes) -> word | LevelBits(yes) << n), first(words), first(answers)), set_bits(Base.tail(words), Base.tail(answers), n)...)
+
+@inline no_bits(::Tuple{}) = ()
+@inline no_bits(fields::Tuple) = ((zero(LevelBits), zero(LevelBits), zero(LevelBits)), no_bits(Base.tail(fields))...)
+
+@inline store_words!(::Tuple{}, ::Tuple{}, word, line, row) = nothing
+@inline function store_words!(lines::Tuple, words::Tuple, word, line, row)
+    l, (occupied, first_cell, last_cell) = first(lines), first(words)
+    @inbounds l.occupied[word, line, row] = occupied
+    @inbounds l.first_cells[word, line, row] = first_cell
+    @inbounds l.last_cells[word, line, row] = last_cell
+    return store_words!(Base.tail(lines), Base.tail(words), word, line, row)
+end
+
+@inline store_beyond!(::Tuple{}, ::Tuple{}, line, row) = nothing
+@inline function store_beyond!(lines::Tuple, words::Tuple, line, row)
+    @inbounds first(lines).beyond[line, row] = first(first(words))
+    return store_beyond!(Base.tail(lines), Base.tail(words), line, row)
+end
+
+@inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
+
+@inline function mark_lines!(i, j, stores, lines, fields, Nz, warps)
+    line = line_index(i)
+    for word in 1:cld(Nz, LEVELS_PER_WORD)
+        k₁, k₂ = first_and_last_level(word, Nz)
+        words = no_bits(fields)
+        for k in k₁:k₂
+            words = set_bits(words, ask_lines(fields, i, j, k, warps), k - k₁)
+        end
+        stores && store_words!(lines, words, word, line, j)
     end
+    # Something can also come in through the bottom and the top, where a halo cell holds it
+    words = set_bits(no_bits(fields), ask_lines(fields, i, j, 0, warps), 0)
+    words = set_bits(words, ask_lines(fields, i, j, Nz + 1, warps), 1)
+    stores && store_beyond!(lines, words, line, j)
     return nothing
 end
 
-# Levels `k₁` to `k₂` of a line, one bit each: `bit` of its marks
-@inline function level_bits(marks, k₁, k₂, line, row, bit)
-    word = zero(UInt64)
-    for k in k₁:k₂
-        word |= UInt64((@inbounds(marks[k, line, row]) >> bit) & 0x01) << (k - k₁)
+@kernel function _mark_lines!(lines, fields, Nz)
+    i, j = @index(Global, NTuple)
+    mark_lines!(i, j, (i - 1) % LINE_LENGTH == 0, lines, fields, Nz, Val(true))
+end
+
+@kernel function _mark_lines_without_warps!(lines, fields, Nz)
+    line, j = @index(Global, NTuple)
+    mark_lines!(LINE_LENGTH * line, j, true, lines, fields, Nz, Val(false))
+end
+
+function mark_lines!(arch, grid, lines, fields)
+    if supports_warp_compaction(child_architecture(arch))       # each warp has the cells of one line
+        launch!(arch, grid, :xy, _mark_lines!, lines, fields, size(grid, 3); workgroup = Val((LINE_LENGTH, 4)))
+    else
+        parameters = KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0))
+        launch!(arch, grid, parameters, _mark_lines_without_warps!, lines, fields, size(grid, 3))
     end
-    return word
+    return nothing
 end
 
 # Beyond a periodic boundary comes the line at the other end. What is beyond any other boundary isn't known, so
@@ -109,67 +149,45 @@ end
 @inline beside(n, N, ::Type{Periodic}) = (n < 1 ? n + N : n > N ? n - N : n), true
 @inline beside(n, N, T) = clamp(n, 1, N), 1 <= n <= N
 
-@inline bits_beside(marks, k₁, k₂, line, row, bit, known) =
-    known ? level_bits(marks, k₁, k₂, line, row, bit) : ~zero(UInt64) >> (63 - (k₂ - k₁))
+@inline word_beside(bits, word, line, row, known) = known ? @inbounds(bits[word, line, row]) : ~zero(LevelBits)
 
-# Something can also come in through the bottom and the top, where a halo cell holds it
-@inline function halo_holds_something(c, line, j, k)
-    something = false
-    for i in LINE_LENGTH*(line-1)+1:LINE_LENGTH*line
-        something |= holds_something(@inbounds c[i, j, k])
-    end
-    return something
-end
-
-@inline find_reached_lines!(word, line, row, grid, ::Tuple{}, ::Tuple{}) = nothing
-@inline function find_reached_lines!(word, line, row, grid, lines::Tuple, fields::Tuple)
-    find_reached_lines!(word, line, row, grid, first(lines), first(fields))
-    return find_reached_lines!(word, line, row, grid, Base.tail(lines), Base.tail(fields))
-end
-
-@inline function find_reached_lines!(word, line, row, grid::AbstractGrid{FT, TX, TY}, lines::TracerLines, c) where {FT, TX, TY}
-    marks = lines.marks
+@inline function find_reached_lines!(word, line, row, grid::AbstractGrid{FT, TX, TY}, lines::TracerLines) where {FT, TX, TY}
     Nx, Ny, Nz = size(grid)
-    k₁ = 64 * (word - 1) + 1
-    k₂ = min(k₁ + 63, Nz)
-
+    k₁, k₂ = first_and_last_level(word, Nz)
     west,  west_known  = beside(line - 1, Nx ÷ LINE_LENGTH, TX)
     east,  east_known  = beside(line + 1, Nx ÷ LINE_LENGTH, TX)
     south, south_known = beside(row - 1, Ny, TY)
     north, north_known = beside(row + 1, Ny, TY)
 
-    own = level_bits(marks, k₁, k₂, line, row, 0)
-    below = UInt64(k₁ > 1  ? @inbounds(marks[k₁ - 1, line, row]) & 0x01 != 0 : halo_holds_something(c, line, row, 0))
-    above = UInt64(k₂ < Nz ? @inbounds(marks[k₂ + 1, line, row]) & 0x01 != 0 : halo_holds_something(c, line, row, Nz + 1)) << (k₂ - k₁)
-    inside = ~zero(UInt64) >> (63 - (k₂ - k₁))
-    vertical = (own << 1 | below | own >> 1 | above) & inside
-
-    @inbounds lines.occupied[word, line, row] = own
-    @inbounds lines.reached[word, line, row] = own | vertical |
-        bits_beside(marks, k₁, k₂, west, row, 2, west_known) | bits_beside(marks, k₁, k₂, east, row, 1, east_known) |
-        bits_beside(marks, k₁, k₂, line, south, 0, south_known) | bits_beside(marks, k₁, k₂, line, north, 0, north_known)
+    own, beyond = @inbounds lines.occupied[word, line, row], lines.beyond[line, row]
+    below = k₁ > 1  ? @inbounds(lines.occupied[word - 1, line, row]) >> (LEVELS_PER_WORD - 1) : beyond & 1
+    above = k₂ < Nz ? @inbounds(lines.occupied[word + 1, line, row]) & 1 : beyond >> 1
+    reached = own | own << 1 | below | own >> 1 | above << (k₂ - k₁) |
+              word_beside(lines.last_cells, word, west, row, west_known) | word_beside(lines.first_cells, word, east, row, east_known) |
+              word_beside(lines.occupied, word, line, south, south_known) | word_beside(lines.occupied, word, line, north, north_known)
+    @inbounds lines.reached[word, line, row] = reached & (~zero(LevelBits) >> (LEVELS_PER_WORD - 1 - (k₂ - k₁)))
     return nothing
 end
 
 @inline for_each_tracer(f::F, ::Tuple{}, args...) where F = nothing
 @inline function for_each_tracer(f::F, lines::Tuple, args...) where F
-    f(first(lines), args...)
+    f(args..., first(lines))
     return for_each_tracer(f, Base.tail(lines), args...)
 end
 
-@inline reset_counts!(lines) = (@inbounds lines.counts[1] = lines.counts[2] = zero(UInt32); nothing)
+@inline reset_counts!(lines) = (@inbounds lines.counts[1] = lines.counts[2] = zero(LevelBits); nothing)
 
-@kernel function _find_reached_lines!(lines, fields, grid)
+@kernel function _find_reached_lines!(lines, grid)
     word, line, row = @index(Global, NTuple)
-    find_reached_lines!(word, line, row, grid, lines, fields)
+    for_each_tracer(find_reached_lines!, lines, word, line, row, grid)
     (word == 1) & (line == 1) & (row == 1) && for_each_tracer(reset_counts!, lines)
 end
 
-@inline function count_lines!(lines, row)
-    occupied = reached = zero(UInt32)
+@inline function count_lines!(row, lines)
+    occupied = reached = zero(LevelBits)
     for line in axes(lines.occupied, 2), word in axes(lines.occupied, 1)
-        occupied += count_ones(@inbounds lines.occupied[word, line, row]) % UInt32
-        reached += count_ones(@inbounds lines.reached[word, line, row]) % UInt32
+        occupied += count_ones(@inbounds lines.occupied[word, line, row]) % LevelBits
+        reached += count_ones(@inbounds lines.reached[word, line, row]) % LevelBits
     end
     @inbounds @atomic lines.counts[1] += occupied
     @inbounds @atomic lines.counts[2] += reached
@@ -189,7 +207,7 @@ Find out which lines hold something of each of the `fields`, and which ones thei
 function find_lines_with_tracer!(lines::Tuple, grid, fields::Tuple)
     arch = architecture(grid)
     mark_lines!(arch, grid, lines, fields)
-    launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, fields, grid)
+    launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
     launch!(arch, grid, KernelParameters((size(grid, 2),), (0,)), _count_lines!, lines)
     return nothing
 end
@@ -212,30 +230,86 @@ end
 ##### Visit the levels of a line whose bit is set
 #####
 
-@inline is_set(bits, k, line, row) = (@inbounds(bits[(k - 1) >> 6 + 1, line, row]) >> ((k - 1) & 63)) & 1 != 0
+@inline is_set(bits, k, line, row) =
+    (@inbounds(bits[(k - 1) ÷ LEVELS_PER_WORD + 1, line, row]) >> ((k - 1) % LEVELS_PER_WORD)) & 1 != 0
 
 # `f(k, state)` for each level `k` of the line with a set bit, from the bottom to the top
 @inline function visit_levels(f::F, state, bits, line, row) where F
     for word in axes(bits, 1)
         left = @inbounds bits[word, line, row]
         while left != 0
-            state = f(64 * (word - 1) + trailing_zeros(left) + 1, state)
+            state = f(LEVELS_PER_WORD * (word - 1) + trailing_zeros(left) + 1, state)
             left &= left - 1
         end
     end
     return state
 end
 
-@inline function lower_tracer_flux(i, j, k, grid, scheme, ρ, w, offset, c)
-    wᵀ = add_vertical_offset(@inbounds(w[i, j, k]), offset, i, j, k)
+# All values of a level are loaded before anything is computed, so that a warp waits for them once. From here on, `c` is
+# only asked for what an extrapolation at a wall needs.
+@inline values_along(c, i, j, k, dir, c₀) =
+    @inbounds (c[shifted_indices(i, j, k, dir, -3)...], c[shifted_indices(i, j, k, dir, -2)...], c[shifted_indices(i, j, k, dir, -1)...], c₀,
+               c[shifted_indices(i, j, k, dir, 1)...], c[shifted_indices(i, j, k, dir, 2)...], c[shifted_indices(i, j, k, dir, 3)...])
+
+@inline limiters_along(θ, i, j, k, dir, θ₀) = @inbounds (θ[shifted_indices(i, j, k, dir, -1)...], θ₀, θ[shifted_indices(i, j, k, dir, 1)...])
+
+# The value at the lower face of (i, j, k) along `dir`, from the three cells on each side
+@inline function limited_face_value(i, j, k, grid, scheme, dir, velocity, ψ::NTuple{6, Any}, θ⁻, θ⁺, c)
+    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, scheme, dir, (Center(), Center(), Center()), c)
+    ĉ = weno_reconstruct_stencil(ψₛ, grid, scheme, bias(velocity))
+    return @inbounds rescaled_upwind_reconstruction(ĉ, velocity, θ⁻, θ⁺, ψ[3], ψ[4])
+end
+
+@inline lower_face(ψ::NTuple{7, Any}) = Base.front(ψ)
+@inline upper_face(ψ::NTuple{7, Any}) = Base.tail(ψ)
+
+@inline function flux_difference(i, j, k, grid, scheme, dir, M⁻, M⁺, u⁻, u⁺, ψ, θ, c)
+    c⁻ = @inbounds limited_face_value(i, j, k, grid, scheme, dir, u⁻, lower_face(ψ), θ[1], θ[2], c)
+    c⁺ = @inbounds limited_face_value(shifted_indices(i, j, k, dir, 1)..., grid, scheme, dir, u⁺, upper_face(ψ), θ[2], θ[3], c)
+    return M⁺ * c⁺ - M⁻ * c⁻
+end
+
+@inline function vertical_tracer_flux(i, j, k, grid, scheme, ρAz, wᵀ, ψ, θ⁻, θ⁺, c)
     w̃ = explicit_velocity_scale_scalar(wᵀ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), time_discretization(scheme)) * wᵀ
-    M = ℑzᵃᵃᶠ(i, j, k, grid, ρ) * Azᶜᶜᶠ(i, j, k, grid) * w̃
-    return mask_vertical_tracer_flux(i, j, k, grid, M * upwind_reconstructed_tracer_z(i, j, k, grid, scheme, w̃, c))
+    M = ρAz * w̃
+    return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c))
 end
 
 @inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{true}) = nothing
 @inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{false}) =
     store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
+
+# The flux divergence of one level. `F⁻` is the flux through its lower face if the level below was visited, and is
+# computed here if this level is a `fresh` start. Returns the flux through the upper face
+@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh)
+    θ = scheme.bounds.limiter
+    x, y, z = Val(1), Val(2), Val(3)
+    c₀, θ₀ = @inbounds c[i, j, k], θ[i, j, k]
+    ψx, θx = values_along(c, i, j, k, x, c₀), limiters_along(θ, i, j, k, x, θ₀)
+    ψy, θy = values_along(c, i, j, k, y, c₀), limiters_along(θ, i, j, k, y, θ₀)
+    ψz, θz = values_along(c, i, j, k, z, c₀), limiters_along(θ, i, j, k, z, θ₀)
+    u⁻, u⁺, v⁻, v⁺ = @inbounds u[i, j, k], u[i+1, j, k], v[i, j, k], v[i, j+1, k]
+    w⁻ = add_vertical_offset(@inbounds(w[i, j, k]),   offset, i, j, k)
+    w⁺ = add_vertical_offset(@inbounds(w[i, j, k+1]), offset, i, j, k + 1)
+    ρAz⁻ = ℑzᵃᵃᶠ(i, j, k,   grid, ρ) * Azᶜᶜᶠ(i, j, k,   grid)
+    ρAz⁺ = ℑzᵃᵃᶠ(i, j, k+1, grid, ρ) * Azᶜᶜᶠ(i, j, k+1, grid)
+
+    # Both faces in x, and none from the thread beside this one (`SharedXFaces`): values that are computed for
+    # several levels at the first level of a block would be missing where that level isn't visited
+    M⁺ = ℑxᶠᵃᵃ(i+1, j, k, grid, ρ) * Axᶠᶜᶜ(i+1, j, k, grid) * u⁺
+    M⁻ = ℑxᶠᵃᵃ(i,   j, k, grid, ρ) * Axᶠᶜᶜ(i,   j, k, grid) * u⁻
+    N⁺ = ℑyᵃᶠᵃ(i, j+1, k, grid, ρ) * Ayᶜᶠᶜ(i, j+1, k, grid) * v⁺
+    N⁻ = ℑyᵃᶠᵃ(i, j,   k, grid, ρ) * Ayᶜᶠᶜ(i, j,   k, grid) * v⁻
+
+    if fresh
+        F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c)
+    end
+    dx = flux_difference(i, j, k, grid, scheme, x, M⁻, M⁺, u⁻, u⁺, ψx, θx, c)
+    dy = flux_difference(i, j, k, grid, scheme, y, N⁻, N⁺, v⁻, v⁺, ψy, θy, c)
+    F⁺ = @inbounds vertical_tracer_flux(i, j, k + 1, grid, scheme, ρAz⁺, w⁺, upper_face(ψz), θz[2], θz[3], c)
+    store_flux_divergence!(G, i, j, k, V⁻¹ᶜᶜᶜ(i, j, k, grid) * ((dx + dy) + (F⁺ - F⁻)), sign, accumulate)
+    return F⁺
+end
 
 @kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
@@ -245,16 +319,9 @@ end
             is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
         end
         # The flux through the top of a level is the one through the bottom of the next, if that is visited, too
-        visit_levels((0, zero(grid)), reached, line, j) do k, (below, F)
+        visit_levels((-1, zero(grid)), reached, line, j) do k, (below, F)
             @inline
-            F⁻ = below == k - 1 && k > 1 ? F : lower_tracer_flux(i, j, k, grid, scheme, ρ, w, offset, c)
-            F⁺ = lower_tracer_flux(i, j, k + 1, grid, scheme, ρ, w, offset, c)
-            # Both faces, and none from the thread beside this one (`SharedXFaces`): values that are computed for several
-            # levels at the first level of a block would be missing where that level isn't visited
-            dx = batch_flux_div_x(i, j, k, grid, (scheme,), ρ, u, (c,))
-            total = only(batch_add_flux_div_y(i, j, k, grid, dx, (scheme,), ρ, v, (c,)))
-            store_flux_divergence!(G, i, j, k, V⁻¹ᶜᶜᶜ(i, j, k, grid) * (total + (F⁺ - F⁻)), sign, accumulate)
-            (k, F⁺)
+            (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1))
         end
     end
 end
@@ -271,7 +338,7 @@ end
         for k in 1:Nz
             visited = !(line_known & row_known) || is_set(occupied, k, line, j′)
             if has_limiter
-                @inbounds θ[i, j, k] = visited ? bounds_preserving_limiter(i, j, k, grid, scheme, c) : zero(FT)
+                @inbounds θ[i, j, k] = visited ? bounds_preserving_limiter(i, j, k, grid, scheme, c, Val(true)) : zero(FT)
             end
         end
     end

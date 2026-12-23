@@ -57,7 +57,7 @@ somewhere = Dict("nowhere" => (), "one cell" => ((50, 4, 30) => 1,), "a negative
                  "one line wide" => Tuple((i, 4, 30) => i for i in L+1:2L),
                  "the seams" => ((1, 1, 10) => 1, (Nx, Ny, 20) => 2, (1, Ny, 40) => 3, (Nx, 1, 50) => 4),
                  "bottom and top" => ((10, 2, 1) => 1, (70, 6, Nz) => 2),
-                 "between two words of bits" => ((10, 2, 64) => 1, (70, 6, 65) => 2),
+                 "between two words of bits" => ((10, 2, 32) => 1, (70, 6, 33) => 2, (40, 4, 64) => 3),
                  "-0 in one cell" => ((50, 4, 30) => -0.0f0,),
                  "tiny" => ((50, 4, 30) => 1.0f-45,),
                  "everywhere" => Tuple((i, j, k) => 1 + i * j / k for i in 1:Nx, j in 1:Ny, k in 1:Nz))
@@ -73,7 +73,7 @@ function lines_by_definition(grid, c)
     return occupied, reached
 end
 
-unpacked(bits) = (b = Array(bits); [(b[(k - 1) ÷ 64 + 1, line, j] >> ((k - 1) % 64)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
+unpacked(bits) = (b = Array(bits); [(b[(k - 1) ÷ 32 + 1, line, j] >> ((k - 1) % 32)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
 
 for arch in archs, FT in (Float32,)
     grid = test_grid(arch, FT)
