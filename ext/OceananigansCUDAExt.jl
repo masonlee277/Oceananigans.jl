@@ -83,11 +83,10 @@ function SO.local_scratch_size(::CUDAGPU)
     return Int(CUDA.attribute(CUDA.device(), limit))
 end
 
-# Sweeps in round trips are measured on compute capability 9.0 only. All GPUs since Volta have four schedulers per processor with 64 KiB of
-# registers each.
+# Sweeps in round trips are slower than sweeps with columns of their own on compute capability 9.0, so they have to be asked for. All GPUs since
+# Volta have four schedulers per processor with 64 KiB of registers each.
 function SO.processor_storage(::CUDAGPU)
-    UT.switched_off("F124") && return nothing
-    CUDA.capability(CUDA.device()) == v"9.0" || UT.switched_on("F124") || return nothing
+    UT.switched_on("F124") || return nothing
     local_memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
     return (; local_memory, reserved = 1024, registers = 2^16, schedulers = 4)
 end
