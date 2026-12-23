@@ -1,6 +1,6 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using KernelAbstractions: KernelAbstractions, @kernel, @index
+using KernelAbstractions: KernelAbstractions, @kernel, @index, @localmem, @synchronize
 using Oceananigans.Architectures: convert_to_device
 using Oceananigans.Utils: TabulatedFunction, PreparedInterpolation, prepare_interpolation,
                           StaticStridesOffsetArray, foreach_name, SumOfArrays, kernel_backend, with_kernel_hints,
@@ -253,6 +253,24 @@ end
     if lane == 1 && mask != UInt32(0)
         slot = atomic_increment!(count)
         @inbounds masks[slot] = (UInt32(j), mask)
+    end
+end
+
+@inline row_and_mask(n, mask, first_row) = (UInt32(first_row + n - 1), mask)
+
+# The warps of a workgroup, one for each row, list themselves together. Lane `n` of row `j` has work if bit `n - 1` of `works[j]` is set
+@kernel function _test_list_warps_together_kernel!(list, count, works, ::Val{rows}) where rows
+    i, j = @index(Global, NTuple)
+    lane, row = @index(Local, NTuple)
+    masks = @localmem UInt32 (rows,)
+    mask = warp_ballot(@inbounds(works[j] >>> (lane - 1)) & UInt32(1) != UInt32(0))
+    lane == 1 && (@inbounds masks[row] = mask)
+    @synchronize()
+    if lane == 1 && row == 1
+        rows_in_bounds = 1:min(rows, length(works) - j + 1)
+        active = count_active_warps(masks, rows_in_bounds)
+        last_slot = active > 0 ? atomic_increment!(count, active) : zero(Int32)
+        list_active_warps!(row_and_mask, list, last_slot, masks, rows_in_bounds, j)
     end
 end
 
@@ -1936,6 +1954,18 @@ end
                 @test Array(gpu_count)[1] === Int32(2)
                 collected = sort(Array(masks)[1:2]; by = first)
                 @test collected == [(UInt32(1), UInt32(0x55555555)), (UInt32(2), UInt32(0xffff0000))]
+
+                # Six rows in groups of four: the last group is half outside, and no row of its other half has work
+                for works in (UInt32[0x1, 0x0, 0xf0000000, 0x7, 0x0, 0x80000000], UInt32[0x1, 0x2, 0x3, 0x4, 0x0, 0x0], zeros(UInt32, 6))
+                    masks = on_architecture(arch, fill((UInt32(0), UInt32(0)), 7))
+                    gpu_count = on_architecture(arch, zeros(Int32, 1))
+                    _test_list_warps_together_kernel!(device(arch), (32, 4))(masks, gpu_count, on_architecture(arch, works), Val(4); ndrange = (32, 6))
+                    Oceananigans.Utils.sync_device!(arch)
+                    expected = [(UInt32(j), work) for (j, work) in enumerate(works) if work != 0]
+                    @test Array(gpu_count)[1] == length(expected)
+                    @test sort(Array(masks)[1:length(expected)]; by = first) == expected
+                    @test all(==((UInt32(0), UInt32(0))), Array(masks)[length(expected)+1:end])
+                end
             end
         end
     end

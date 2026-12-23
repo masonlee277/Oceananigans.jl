@@ -74,8 +74,9 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Write `entry(warp, mask)` into `list` for each of the `warps` of a workgroup, a range, whose mask isn't zero. The last of these
-entries gets the slot `last_slot`, which `atomic_increment!(counter, count_active_warps(masks, warps))` returned.
+Write `entry(warp, mask, args...)` into `list` for each of the `warps` of a workgroup, a range, whose mask isn't zero. The last of
+these entries gets the slot `last_slot`, which `atomic_increment!(counter, count_active_warps(masks, warps))` returned.
+In a kernel, `entry` can't be a closure over the variables of the kernel, so these are its `args`.
 
 ```jldoctest
 using Oceananigans.Utils: atomic_increment!, count_active_warps, list_active_warps!
@@ -89,13 +90,13 @@ Int.(list), Int(counter[1])
 ([0, 0, 1, 3, 0], 4)
 ```
 """
-@inline function list_active_warps!(entry::F, list, last_slot, masks, warps) where F
+@inline function list_active_warps!(entry::F, list, last_slot, masks, warps, args...) where F
     slot = last_slot - count_active_warps(masks, warps)
     for warp in warps
         mask = @inbounds masks[warp]
         if mask != zero(UInt32)
             slot += 1
-            @inbounds list[slot] = entry(warp, mask)
+            @inbounds list[slot] = entry(warp, mask, args...)
         end
     end
     return nothing
