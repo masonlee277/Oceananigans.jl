@@ -245,11 +245,13 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 #####
 
 # The pass that reads the notes below, and refuses a joined kernel if threads would see each other. The package KernelPasses has it.
-const compiler_passes = isdefined(CUDA.GPUCompiler, :registered_passes) ? CUDA.GPUCompiler.registered_passes : Ref(())
-UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && CUDA.GPUCompiler.is_enabled(pass), compiler_passes[])
-UT.refused_to_join(::CUDAGPU, err) = err isa Union{CUDA.GPUCompiler.KernelError, CUDA.InvalidIRError}
+const CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
+const GPUCompiler = CUDACore.GPUCompiler
+const compiler_passes = isdefined(GPUCompiler, :registered_passes) ? GPUCompiler.registered_passes : Ref(())
+UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && GPUCompiler.is_enabled(pass), compiler_passes[])
+UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError}
 
-@static isdefined(CUDA.CUDACore, :device_type) && (UT.device_type(T) = CUDA.CUDACore.device_type(T))
+@static isdefined(CUDACore, :device_type) && (UT.device_type(::CUDAGPU, T) = CUDACore.device_type(T))
 
 # Comments in the assembly. They touch no memory, so that they are in no optimization's way
 note(text, types, parameters) = ("""

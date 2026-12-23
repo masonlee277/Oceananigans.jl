@@ -24,7 +24,7 @@ refused_to_join(arch, err) = false
 @inline note_stored(stored::Bool) = nothing
 
 # The type that `T` has on the device, for types that carry more to the launch
-device_type(T) = T
+device_type(arch, T) = T
 
 # An array that nobody reads after the launch. What a thread stores to its cell stays in a register. Before the
 # first store, a thread sees the array as it was before the launch, and afterwards only its own cell. A thread
@@ -72,16 +72,16 @@ holds_pointer(::Type{T}) where T =
 is_memory(::Type{T}) where T = holds_pointer(T) && (T <: AbstractArray || any(F -> F <: Union{Ptr, Core.LLVMPtr}, fieldtypes(T)))
 
 # `known` compares by identity. Numbers get a place each: they can be equal by chance, and not at the next launch.
-function gather!(values, known::IdDict, x::T) where T
+function gather!(values, known::IdDict, arch, x::T) where T
     Base.issingletontype(T) && return FromConstant{x}()
     holds_pointer(T) || return (push!(values, x); length(values))
     return get!(known, x) do
         is_memory(T) && return (push!(values, x); length(values))
-        FromFields{device_type(T), ntuple(n -> gather!(values, known, getfield(x, n)), fieldcount(T))}()
+        FromFields{device_type(arch, T), ntuple(n -> gather!(values, known, arch, getfield(x, n)), fieldcount(T))}()
     end
 end
 
-gather!(values, known::IdDict, x::Union{Type, Symbol}) = FromConstant{x}()
+gather!(values, known::IdDict, arch, x::Union{Type, Symbol}) = FromConstant{x}()
 
 place_of(n::Int, tuple) = :($tuple[$n])
 place_of(::FromConstant{X}, tuple) where X = QuoteNode(X)
@@ -162,7 +162,7 @@ function join_launches(arch, grid, launches, unread)
     isnothing(largest) && return nothing
 
     values, known = Any[], IdDict{Any, Any}()
-    layouts = map(((_, _, args),) -> map(arg -> gather!(values, known, arg), args), configured)
+    layouts = map(((_, _, args),) -> map(arg -> gather!(values, known, arch, arg), args), configured)
     places = filter(!isnothing, map(array -> get(known, array, nothing), Architectures.convert_to_device(arch, Tuple(unread))))
     all(n -> n isa Int && ndims(values[n]) == length(first(sizes)) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
 
@@ -187,6 +187,11 @@ function launches_joined!(arch, grid, launches, unread)
     return true
 end
 
+# Tests set this to `true` to find out who reads the fields in `unread` after all: they are full of NaN then
+const SPOIL_UNREAD = Ref(false)
+
+spoil!(field) = (Oceananigans.Fields.interior(field) .= convert(eltype(field), NaN); nothing)
+
 """
 $(SIGNATURES)
 
@@ -194,7 +199,7 @@ Launch several kernels, each given as a tuple `(workspec, kernel!, arguments...)
 behind `arch` and `grid`. The results are those of launching them in this order. Where the compiler for `arch` can prove
 that this doesn't change anything, all of them are one launch, which loads an array that several kernels read once.
 
-The values of the arrays in `unread` are undefined afterwards: a joined launch doesn't store them.
+The values of the fields in `unread` are undefined afterwards: a joined launch doesn't store them.
 
 ```jldoctest
 using Oceananigans
@@ -218,11 +223,9 @@ c[1, 1, 1]
 ```
 """
 function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = ()) where N
-    if joins_launches(arch) && AUTOTUNE_MODE[] === :off
-        GC.@preserve launches unread begin
-            Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread)::Bool && return nothing
-        end
-    end
-    map(launch -> (launch!(arch, grid, launch...); nothing), launches)
+    joined = joins_launches(arch) && AUTOTUNE_MODE[] === :off &&
+             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread)::Bool
+    joined || map(launch -> (launch!(arch, grid, launch...); nothing), launches)
+    SPOIL_UNREAD[] && map(spoil!, unread)
     return nothing
 end
