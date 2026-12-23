@@ -287,13 +287,23 @@ end
     solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), memory, lane, Val(Nz), Val(B))
 end
 
+# A kernel with compile hints from the caller of `solve_columns_locally!`
+struct HintedKernel{K, H}
+    kernel! :: K
+    hints :: H
+end
+
+@inline (hinted::HintedKernel)(dev, sizes...) = hinted.kernel!(dev, sizes...)
+@inline Utils.kernel_backend(arch, grid, hinted::HintedKernel) = Utils.with_kernel_hints(device(arch); hinted.hints...)
+
 """
-    solve_columns_locally!(ϕ::Tuple, systems, grid)
+    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
-`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common.
+`ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. `hints` are keywords of `Utils.with_kernel_hints`.
+To have the bits of a sweep in global memory, divide like its kernel.
 """
-function solve_columns_locally!(ϕ::Tuple, systems, grid)
+function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
     arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
@@ -303,10 +313,10 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid)
     Nx, Ny, Nz = size(grid)
     sizes = (Val(width), Val(Nz), Val(slots), Val(levels_per_block(arch)))
     if length(ϕ) == 1
-        launch!(arch, grid, :xy, solve_tridiagonal_columns_locally!,
+        launch!(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
                 first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((width, 1)))
     else
-        launch!(arch, grid, (Nx, Ny, length(ϕ)), solve_batch_of_columns_locally!,
+        launch!(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_batch_of_columns_locally!, hints),
                 ϕ, systems, grid, sizes...; workgroup = Val((width, 1, 1)))
     end
     return true
