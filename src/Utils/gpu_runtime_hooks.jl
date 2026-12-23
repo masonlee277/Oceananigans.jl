@@ -235,7 +235,7 @@ function cow_copy_parent!(dst::CoWPointerSwapArray{T, N, A}, src::CoWPointerSwap
     return dst
 end
 
-cow_copy_parent!(dst, src) = copyto!(dst, src)
+cow_copy_parent!(dst, src) = copyto!(dst, active_data(src))
 
 function copyto_cow_fallback!(dst::CoWPointerSwapArray, src::AbstractArray)
     prepare_write!(dst; overwrite_mode = :full_interior)
