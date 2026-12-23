@@ -4,21 +4,26 @@ using Oceananigans.Utils: launch!
 using KernelAbstractions: @index, @kernel
 
 """
-    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter)
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, lines = nothing)
 
 The interval a tracer is restricted to, the Courant number ``ω̂₁`` up to which the bound holds, and the field
 `limiter` holding the cell-wise rescaling factor ``θ``. `limiter` is `nothing` until the scheme is materialized
-on a grid.
+on a grid. `lines` are the [`TracerLines`](@ref) of a tracer that is zero in most places, see [`with_tracer_lines`](@ref).
 """
-struct BoundsPreservation{FT, L}
+struct BoundsPreservation{FT, L, Z}
     minimum_value :: FT
     maximum_value :: FT
     maximum_courant_number :: FT
     limiter :: L
+    lines :: Z
 end
+
+BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter) =
+    BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, limiter, nothing)
 
 Base.show(io::IO, bounds::BoundsPreservation) = print(io, "(", bounds.minimum_value, ", ", bounds.maximum_value, ")")
 
+# Kernels that ask the lines get them as an argument of their own, so that the others don't depend on them
 Adapt.adapt_structure(to, bounds::BoundsPreservation) =
     BoundsPreservation(Adapt.adapt(to, bounds.minimum_value),
                        Adapt.adapt(to, bounds.maximum_value),
@@ -29,7 +34,8 @@ Architectures.on_architecture(to, bounds::BoundsPreservation) =
     BoundsPreservation(on_architecture(to, bounds.minimum_value),
                        on_architecture(to, bounds.maximum_value),
                        on_architecture(to, bounds.maximum_courant_number),
-                       on_architecture(to, bounds.limiter))
+                       on_architecture(to, bounds.limiter),
+                       on_architecture(to, bounds.lines))
 
 const _ε₂ = 1e-20
 
@@ -139,6 +145,7 @@ only its bottom and top halos are filled afterwards and no halo is communicated.
 """
 function update_bounds_preserving_limiter!(scheme::BoundsPreservingWENO, grid, c)
     isnothing(c) && return nothing # the `momentum` entry has no tracer to limit
+    find_lines_of_schemes!((scheme,), grid, (c,)) # the fluxes trust them as they trust the limiter
     θ = scheme.bounds.limiter
     parameters = horizontally_extended_interior_kernel_parameters(grid)
     launch!(architecture(grid), grid, parameters, _compute_bounds_preserving_limiter!, θ, grid, scheme, c)

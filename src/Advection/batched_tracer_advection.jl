@@ -199,6 +199,20 @@ end
                                                    ρ, u, v, w, offset, fields::NTuple{K, Any},
                                                    sign::Val, accumulate::Val) where K
     i, j = @index(Global, NTuple)
+    zstream_flux_divergence!(i, j, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate)
+end
+
+# The same, unless each of the tracers visits its own lines (see `TracerLines`)
+@kernel function _zstream_unless_lines_are_visited!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
+                                                    ρ, u, v, w, offset, fields::NTuple{K, Any}, counts,
+                                                    sign::Val, accumulate::Val) where K
+    i, j = @index(Global, NTuple)
+    if !visit_lines(counts, Val(REACHED), grid)
+        zstream_flux_divergence!(i, j, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate)
+    end
+end
+
+@inline function zstream_flux_divergence!(i, j, Gs, grid, schemes, ρ, u, v, w, offset, fields, sign, accumulate)
     Nz = size(grid, 3)
 
     stencils = init_z6_stencils(i, j, fields)
@@ -221,6 +235,7 @@ end
         F⁻ = F⁺
         θ⁰ = θ⁺
     end
+    return nothing
 end
 
 #####
@@ -343,7 +358,7 @@ end
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true)
 
 # Nothing spills with 96 registers. With 64, up to 440 bytes do.
-@inline Utils.kernel_backend(arch, grid, ::typeof(_zstream_batched_flux_divergence!)) =
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_zstream_batched_flux_divergence!), typeof(_zstream_unless_lines_are_visited!)}) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 96)
 
 @inline function launch_flux_divergence_batch!(Gs::NTuple{K, Any}, grid, schemes::NTuple{K, Any},
@@ -354,8 +369,12 @@ end
     shared = !(offset isa Tuple) &&
              all_same_vertical_time_discretization(time_discretization(first(schemes)), Base.tail(schemes))
     zstream = use_zstream_advection(grid, schemes) && (shared ? K <= 4 : K <= 3)
+    lines = map(tracer_lines, schemes)
 
-    if shared
+    if zstream && all(!isnothing, lines)
+        offsets = offset isa Tuple || shared ? offset : ntuple(_ -> offset, Val(K))
+        launch_visits_or_batch!(arch, grid, Gs, schemes, U, fields, density, offsets, lines, sign, accumulate)
+    elseif shared
         if zstream
             launch!(arch, grid, :xy, _zstream_batched_flux_divergence!,
                     Gs, grid, schemes, density, U.u, U.v, U.w, offset, fields, sign, accumulate; workgroup)
@@ -418,8 +437,16 @@ function batched_tracer_flux_divergence!(Gs::NTuple{K, Any}, grid,
     if vertical_velocity_offset isa Tuple && length(vertical_velocity_offset) != K
         throw(ArgumentError("vertical_velocity_offset tuple length must match the number of tracers ($K)"))
     end
-    launch_flux_divergence_chunks!(Gs, grid, schemes, U, fields, density, vertical_velocity_offset,
-                                   sign, accumulate, batch_size)
+    # Tracers that leave out lines get batches of their own, because the others keep a whole batch busy
+    offsets = vertical_velocity_offset
+    chunks!((Gs, schemes, fields), offsets) =
+        launch_flux_divergence_chunks!(Gs, grid, schemes, U, fields, density, offsets, sign, accumulate, batch_size)
+    if offsets isa Tuple
+        with, without = split_by_lines(schemes, Gs, schemes, fields, offsets)
+        foreach(part -> chunks!(Base.front(part), last(part)), (with, without))
+    else
+        foreach(part -> chunks!(part, offsets), split_by_lines(schemes, Gs, schemes, fields))
+    end
     return nothing
 end
 
@@ -439,13 +466,29 @@ end
     step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
 end
 
-@inline Utils.kernel_backend(arch, grid, ::typeof(_compute_batched_bounds_preserving_limiter!)) =
+# The same, unless each of the tracers visits its own lines (see `TracerLines`). Launched over columns, because then
+# a hundredth of the workgroups starts only to return
+@kernel function _compute_limiter_unless_lines_are_visited!(limiters::NTuple{K, Any}, grid, schemes::NTuple{K, Any}, fields::NTuple{K, Any}, counts) where K
+    i, j = @index(Global, NTuple)
+    if !visit_lines(counts, Val(OCCUPIED), grid)
+        for k in 1:size(grid, 3)
+            step_batched_limiters!(i, j, k, grid, limiters, schemes, fields)
+        end
+    end
+end
+
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_compute_batched_bounds_preserving_limiter!), typeof(_compute_limiter_unless_lines_are_visited!)}) =
     Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 @inline function launch_limiter_batch!(schemes::NTuple{K, BoundsPreservingWENO}, grid, fields::NTuple{K, Any}) where K
     limiters = map(scheme -> scheme.bounds.limiter, schemes)
     parameters = horizontally_extended_interior_kernel_parameters(grid)
-    launch!(architecture(grid), grid, parameters, _compute_batched_bounds_preserving_limiter!, limiters, grid, schemes, fields)
+    lines = map(tracer_lines, schemes)
+    if all(!isnothing, lines)
+        launch_limiter_visits_or_batch!(parameters, limiters, grid, schemes, fields, lines)
+    else
+        launch!(architecture(grid), grid, parameters, _compute_batched_bounds_preserving_limiter!, limiters, grid, schemes, fields)
+    end
     return limiters
 end
 
@@ -470,6 +513,7 @@ function compute_bounds_preserving_limiters!(schemes::NTuple{K, BoundsPreserving
                                              batch_size::Val{B} = Val(2)) where {K, B}
     B > 0 || throw(ArgumentError("batch_size must be positive"))
     K == 0 && return ()
+    find_lines_of_schemes!(schemes, grid, fields)
     return launch_limiter_chunks!(schemes, grid, fields, batch_size)
 end
 

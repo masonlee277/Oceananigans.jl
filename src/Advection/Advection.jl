@@ -24,7 +24,7 @@ using MuladdMacro: @muladd
 
 using Oceananigans: Oceananigans, fully_supported_float_types
 using Oceananigans.Architectures: Architectures, architecture, child_architecture, device, on_architecture, CPU, GPU
-using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, Center, Face, Flat, Periodic, with_halo, horizontally_extended_interior_kernel_parameters,
+using Oceananigans.Grids: Grids, AbstractGrid, AbstractUnderlyingGrid, Bounded, Center, Face, Flat, Periodic, topology, with_halo, horizontally_extended_interior_kernel_parameters,
                           inactive_cell, required_halo_size_x, required_halo_size_y, required_halo_size_z,
                           XFlatGrid, YFlatGrid, ZFlatGrid
 using Oceananigans.ImmersedBoundaries: ActiveInteriorIBG, ImmersedBoundaryGrid, AGFBIBG, LaterallyVaryingΔzGrid, bottom_cell
@@ -34,7 +34,7 @@ using Oceananigans.Operators: ∂t_σ, Ax_qᶠᶜᶜ, Axᶠᶜᶜ, Ay_qᶜᶠᶜ
                               δxᶜᵃᵃ, δxᶠᵃᵃ, δyᵃᶜᵃ, δyᵃᶠᵃ, δzᵃᵃᶜ, ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ,
                               FirstDerivative, Primitive, SecondDerivative, calc_reconstruction_stencil, stencil_coefficients,
                               vorticity_flux_xᶠᶜᶜ, vorticity_flux_yᶜᶠᶜ
-using Oceananigans.Utils: Utils, StaticStridesOffsetArray, SIGNATURES, TYPEDSIGNATURES, getvalue
+using Oceananigans.Utils: Utils, KernelParameters, StaticStridesOffsetArray, supports_warp_compaction, switched_off, SIGNATURES, TYPEDSIGNATURES, getvalue
 
 
 abstract type AbstractAdvectionScheme{B, FT, TD} end
@@ -84,6 +84,7 @@ include("curvature_metric_terms.jl")
 include("tracer_advection_operators.jl")
 include("bounds_preserving_tracer_advection_operators.jl")
 include("batched_tracer_advection.jl")
+include("lines_with_tracer.jl")
 include("streaming_weno.jl")
 include("cell_advection_timescale.jl")
 include("adapt_advection_order.jl")
