@@ -221,16 +221,21 @@ warps_cover_rows() = true
 # Groups `width` wide may leave up to 3 % more threads without a cell than groups of 16 do
 fits_rows(width, Wx) = width * cld(Wx, width) <= 1.03 * 16 * cld(Wx, 16)
 
+# (recursive, so that the workgroup of a launch is inferred)
+@inline widest_rows(::Tuple{}, Wx) = 16
+@inline widest_rows(widths, Wx) = fits_rows(first(widths), Wx) ? first(widths) : widest_rows(Base.tail(widths), Wx)
+
 function row_workgroup(widths, Wx, Wy, Wz...)
     square = UT.heuristic_workgroup(Wx, Wy, Wz...)
     warps_cover_rows() && square == (16, 16) || return square
-    n = findfirst(width -> fits_rows(width, Wx), widths)
-    return isnothing(n) ? square : (widths[n], 256 ÷ widths[n])
+    width = widest_rows(widths, Wx)
+    return (width, 256 ÷ width)
 end
 
 row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 
 @inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(row_workgroup((32,), grid_size...))
+@inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:yz}) = StaticSize(UT.heuristic_workgroup(grid_size...))
 
 # Threads that go up columns side by side read neighboring lines on every level. Those of a stencil share more in groups that are less flat.
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:xy}) = StaticSize(row_workgroup((256, 128, 64, 32), grid_size...))

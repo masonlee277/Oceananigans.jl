@@ -148,6 +148,12 @@ end
 
 @inline rescaled_reconstruction(ĉ, cᵢ, θᵢ) = θᵢ * (ĉ - cᵢ) + cᵢ
 
+@inline function rescaled_reconstruction(ĉ, i, j, k, grid, θ, c)
+    cᵢ = @inbounds c[i, j, k]
+    θᵢ = @inbounds θ[i, j, k]
+    return rescaled_reconstruction(ĉ, cᵢ, θᵢ)
+end
+
 #####
 ##### Flux divergence
 #####
