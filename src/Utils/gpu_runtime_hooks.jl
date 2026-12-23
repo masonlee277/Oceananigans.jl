@@ -159,6 +159,9 @@ for (SwapArray, Supertype) in ((:HostPointerSwapArray, :AbstractArray), (:GPUPoi
         Base.unaliascopy(x::$SwapArray) = CoWPointerSwapArray(copy(x.active.data); allocate_spare = false)
 
         Base.@propagate_inbounds Base.getindex(x::$SwapArray{T, N}, I::Vararg{Int, N}) where {T, N} = getindex(x.active.data, I...)
+        # by the position in memory, as reductions read an array of this `IndexStyle`
+        Base.@propagate_inbounds Base.getindex(x::$SwapArray, i::Int) = getindex(x.active.data, i)
+        Base.@propagate_inbounds Base.getindex(x::$SwapArray{T, 1}, i::Int) where T = getindex(x.active.data, i)
 
         Base.@propagate_inbounds function Base.setindex!(x::$SwapArray{T, N}, v, I::Vararg{Int, N}) where {T, N}
             prepare_write!(x; overwrite_mode = :partial)
@@ -235,7 +238,7 @@ function cow_copy_parent!(dst::CoWPointerSwapArray{T, N, A}, src::CoWPointerSwap
     return dst
 end
 
-cow_copy_parent!(dst, src) = copyto!(dst, src)
+cow_copy_parent!(dst, src) = copyto!(dst, active_data(src))
 
 function copyto_cow_fallback!(dst::CoWPointerSwapArray, src::AbstractArray)
     prepare_write!(dst; overwrite_mode = :full_interior)

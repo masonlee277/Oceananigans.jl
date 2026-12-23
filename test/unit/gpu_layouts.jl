@@ -620,6 +620,14 @@ end
         @test sum(view(u, 2, :)) == 17
     end
     @test !(first(Utils.cow_pair(zeros(2), zeros(2))) isa AbstractGPUArray)
+
+    # reductions read by the position in memory, for example a simulation that looks for NaN
+    arrays = CUDA.functional() ? (Array, CUDA.CuArray) : (Array,)
+    for A in arrays
+        u, u0 = Utils.cow_pair(A(Float32[1 2; 3 4]), A(zeros(Float32, 2, 2)))
+        @test !any(isnan, u) && sum(u) == 10 && maximum(u) == 4
+        A === Array && @test u[3] == 2 && first(Utils.cow_pair([1, 2], [3, 4]))[2] == 2
+    end
 end
 
 @kernel function _mark_active_rows!(mask, active)
@@ -882,6 +890,39 @@ end
             @test Array(parent(c)) == expected
             @test count(!=(-1), Array(storage)) == prod(length, ranges) # nothing was written between the rows
         end
+    end
+end
+
+@kernel function _group_of_each_cell!(groups, visits, offsets)
+    i, j, k = @index(Global, NTuple)
+    group = @index(Group, NTuple)
+    @inbounds groups[(i, j, k) .- offsets...] = group
+    @inbounds visits[(i, j, k) .- offsets...] += 1
+end
+
+# In launches over halos, no cache line of the interior is shared by two groups, and there are as many groups as before
+@testset "Rows of a launch over $row in groups of $W begin where lines do" for (row, W) in ((0:97, 32), (-3:101, 32), (-4:3, 32), (33:70, 32), (2:40, 16), (0:63, 32), (1:96, 32), (-31:40, 32))
+    ranges = (row, 0:5, 2:4)
+    offsets = map(range -> first(range) - 1, ranges)
+    worksize, workgroup = KernelAbstractions.StaticSize(ranges), KernelAbstractions.StaticSize((W, 4))
+    kernel! = _group_of_each_cell!(KernelAbstractions.CPU(), workgroup, worksize)
+    rows = @inferred Utils.rows_of_lines(Val(1), workgroup, worksize)
+    @test isnothing(rows) == (mod(first(row) - 1, W) == 0)
+    @test isnothing(Utils.rows_of_lines(Val(1), workgroup, KernelAbstractions.StaticSize((length(row), 6, 3)))) # begins at 1
+    @test isnothing(Utils.launch_ndrange(kernel!, worksize)) # no such lines are known on a CPU
+
+    function launch_it(ndrange)
+        groups, visits = fill((0, 0, 0), map(length, ranges)), zeros(Int, map(length, ranges))
+        kernel!(groups, visits, offsets; ndrange)
+        @test all(==(1), visits)
+        return groups
+    end
+    groups, groups_before = launch_it(rows), launch_it(nothing)
+    @test maximum(first, groups) <= maximum(first, groups_before) == cld(length(row), W)
+    @test map(Base.tail, groups) == map(Base.tail, groups_before)
+    for i in row
+        same_line = [n for n in row if fld(n - 1, W) == fld(i - 1, W)]
+        @test allequal(first(groups[n - offsets[1], 1, 1]) for n in same_line)
     end
 end
 
