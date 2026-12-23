@@ -2,9 +2,9 @@
 ##### Leave out the lines of cells that hold none of a tracer
 #####
 ##### Cloud, rain, dye or plankton are zero in most of a domain. A line is 32 cells along x, which one warp of a GPU
-##### computes together. Before the limiters of a stage are computed, each line is asked whether it holds anything of a
-##### tracer, and the answer is one bit. Limiters and fluxes read these bits before they load anything, and visit only
-##### the lines where something can happen.
+##### computes together. While the limiter of a tracer is computed, each warp notes whether its line holds anything of it.
+##### The fluxes read these notes, as one bit per line, before they load anything, and visit only the lines where
+##### something can happen.
 #####
 ##### Which lines can be left out follows from the limiter of a scheme whose lower bound is zero:
 #####
@@ -14,8 +14,8 @@
 #####     to its two ends are zero. The rest of the stencil doesn't matter. (A halo cell
 #####     below or above counts, too.)
 #####
-##### "Zero" are the bits of +0. The kernel that computes the limiter of a tracer finds out which lines are empty, from
-##### the values that it loads anyway. So the bits are as up to date as the limiter, on which the fluxes rely.
+##### "Zero" are the bits of +0. The notes come from the values that the limiter was computed from, so they are as up to date
+##### as the limiter, on which the fluxes rely.
 #####
 
 using KernelAbstractions: @atomic
@@ -23,7 +23,7 @@ using KernelAbstractions: @atomic
 const LINE_LENGTH = 32
 const LevelBits = UInt32
 const LEVELS_PER_WORD = 8sizeof(LevelBits)
-const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
+const ANYTHING, IN_FIRST_CELL, IN_LAST_CELL = 0x01, 0x02, 0x04       # bits of a note
 
 @inline line_index(i) = (i - 1) >> 5 + 1
 @inline holds_something(c) = reinterpret(Base.uinttype(typeof(c)), c) != 0
@@ -33,9 +33,10 @@ const OCCUPIED, REACHED = 1, 2        # places in the counts of `TracerLines`
 
 Which lines of $LINE_LENGTH cells along x hold something of a tracer (`occupied`), and which ones its advection can
 reach (`reached`). Bit `k` of the $LEVELS_PER_WORD-bit words of a line stands for level `k`. `counts` has the number
-of lines of each kind.
+of lines that can be reached.
 """
-struct TracerLines{B, H, C, S}
+struct TracerLines{N, B, H, C, S}
+    notes :: N         # (level + 1, line, row), from the level below the first one to that above the last one
     occupied :: B      # (word, line, row): does the line hold something?
     first_cells :: B   # does its first cell?
     last_cells :: B    # does its last cell?
@@ -46,11 +47,11 @@ struct TracerLines{B, H, C, S}
 end
 
 # Lines are only left out if the launches before this one have found them for the same limiter of the same field. The launch
-# that marks the occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
-# them they are OLD. A limiter that is computed without marking makes them OLD, too. With OLD ones the fluxes go in batches
+# that notes the occupied lines makes them NOTED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
+# them they are OLD. A limiter that is computed without notes makes them OLD, too. With OLD ones the fluxes go in batches
 # and read no bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides
 # about its launches when it is recorded. (The values must not change between limiter and fluxes, with or without lines.)
-@enum LinesState OLD MARKED CURRENT
+@enum LinesState OLD NOTED CURRENT
 
 # It keeps the field and not its `objectid`, which another field could get once this one is collected. As a `DeviceRuntimeObject`
 # it is left out when a model is searched for time series. Otherwise one could hide behind `Any`, and no step would be recorded.
@@ -68,59 +69,66 @@ function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
     zeros_like(size...) = on_architecture(architecture(grid), zeros(LevelBits, size...))
     bits() = zeros_like(cld(Nz, LEVELS_PER_WORD), Nx ÷ LINE_LENGTH, Ny)
-    return TracerLines(bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(2), LinesOwner(OLD, nothing))
+    notes = on_architecture(architecture(grid), zeros(UInt8, Nz + 2, Nx ÷ LINE_LENGTH, Ny))
+    return TracerLines(notes, bits(), bits(), bits(), zeros_like(Nx ÷ LINE_LENGTH, Ny), bits(), zeros_like(1), LinesOwner(OLD, nothing))
 end
 
 Adapt.adapt_structure(to, lines::TracerLines) =
     TracerLines(map(name -> Adapt.adapt(to, getfield(lines, name)), Base.front(fieldnames(TracerLines)))..., nothing)
 
 #####
-##### What the cells of a line hold, as bits
+##### Which lines hold something
 #####
 
-# What the threads of a warp have found in the cells of their line: is there anything, is there in the first cell, in the last?
-@inline function ask_line(value, ::Val{true})
+@inline function note_line!(notes, value, i, j, k, ::Val{true})
     cells = Utils.warp_ballot(holds_something(value))
-    return cells != 0, cells & 1 != 0, cells >> 31 != 0
-end
-
-# Without warps each thread only knows its own cell. `_mark_lines_without_warps!` asks the lines then
-@inline ask_line(value, ::Val{false}) = (holds_something(value), false, false)
-
-const NO_BITS = (zero(LevelBits), zero(LevelBits), zero(LevelBits))
-@inline set_bits(words, answers, n) = map(@inline((word, yes) -> word | LevelBits(yes) << n), words, answers)
-
-# The bits of several levels, the first one in bit `n`
-@inline bits_of_levels(words, ::Tuple{}, n) = words
-@inline bits_of_levels(words, answers::Tuple, n) = bits_of_levels(set_bits(words, first(answers), n), Base.tail(answers), n + 1)
-
-@inline function store_words!(lines, (occupied, first_cell, last_cell), word, line, row)
-    @inbounds lines.occupied[word, line, row] = occupied
-    @inbounds lines.first_cells[word, line, row] = first_cell
-    @inbounds lines.last_cells[word, line, row] = last_cell
+    note = ifelse(cells != 0, ANYTHING, 0x00) | ifelse(cells & 1 != 0, IN_FIRST_CELL, 0x00) | ifelse(cells >> 31 != 0, IN_LAST_CELL, 0x00)
+    (i - 1) % LINE_LENGTH == 0 && (@inbounds notes[k + 1, line_index(i), j] = note)
     return nothing
 end
 
-# Something can also come in through the bottom and the top, where a halo cell holds it
-@inline store_beyond!(lines, below, above, line, row) = (@inbounds lines.beyond[line, row] = LevelBits(below) | LevelBits(above) << 1; nothing)
+# Without warps each thread only knows its own cell, and `_note_lines_without_warps!` asks the lines
+@inline note_line!(notes, value, i, j, k, ::Val{false}) = nothing
+
+@kernel function _note_lines_without_warps!(notes, c)
+    n, line, j = @index(Global, NTuple)
+    k, i₁, i₂ = n - 1, LINE_LENGTH * (line - 1) + 1, LINE_LENGTH * line
+    anything = any(@inline(i -> holds_something(@inbounds c[i, j, k])), i₁:i₂)
+    @inbounds notes[n, line, j] = ifelse(anything, ANYTHING, 0x00) | ifelse(holds_something(c[i₁, j, k]), IN_FIRST_CELL, 0x00) |
+                                  ifelse(holds_something(c[i₂, j, k]), IN_LAST_CELL, 0x00)
+end
 
 @inline first_and_last_level(word, Nz) = LEVELS_PER_WORD * (word - 1) + 1, min(LEVELS_PER_WORD * word, Nz)
+@inline noted(note, what) = LevelBits(note & what != 0)
 
-@kernel function _mark_lines_without_warps!(lines, c, Nz)
-    line, j = @index(Global, NTuple)
-    i₁ = LINE_LENGTH * (line - 1) + 1
-    anything(k) = any(@inline(n -> holds_something(@inbounds c[i₁ + n - 1, j, k])), 1:LINE_LENGTH)
-    for word in 1:cld(Nz, LEVELS_PER_WORD)
-        k₁, k₂ = first_and_last_level(word, Nz)
-        words = NO_BITS
-        for k in k₁:k₂
-            ends = holds_something(@inbounds c[i₁, j, k]), holds_something(@inbounds c[i₁ + LINE_LENGTH - 1, j, k])
-            words = set_bits(words, (anything(k), ends...), k - k₁)
-        end
-        store_words!(lines, words, word, line, j)
+# The notes of many levels as the bits of a word, because all that follows are operations on whole words
+@inline function collect_notes!(word, line, row, Nz, lines)
+    k₁, k₂ = first_and_last_level(word, Nz)
+    occupied = first_cell = last_cell = zero(LevelBits)
+    for k in k₁:k₂
+        note = @inbounds lines.notes[k + 1, line, row]
+        occupied   |= noted(note, ANYTHING) << (k - k₁)
+        first_cell |= noted(note, IN_FIRST_CELL) << (k - k₁)
+        last_cell  |= noted(note, IN_LAST_CELL) << (k - k₁)
     end
-    store_beyond!(lines, anything(0), anything(Nz + 1), line, j)
+    @inbounds lines.occupied[word, line, row] = occupied
+    @inbounds lines.first_cells[word, line, row] = first_cell
+    @inbounds lines.last_cells[word, line, row] = last_cell
+    # Something can also come in through the bottom and the top, where a halo cell holds it
+    if word == 1
+        @inbounds lines.beyond[line, row] = noted(lines.notes[1, line, row], ANYTHING) | noted(lines.notes[Nz + 2, line, row], ANYTHING) << 1
+    end
+    return nothing
 end
+
+@kernel function _collect_notes!(lines, Nz)
+    word, line, row = @index(Global, NTuple)
+    for_each_tracer(collect_notes!, lines, word, line, row, Nz)
+end
+
+#####
+##### Which lines the advection can reach
+#####
 
 # Beyond a periodic boundary comes the line at the other end. What is beyond any other boundary isn't known, so
 # something may come from there
@@ -153,7 +161,7 @@ end
     return for_each_tracer(f, Base.tail(lines), args...)
 end
 
-@inline reset_counts!(lines) = (@inbounds lines.counts[1] = lines.counts[2] = zero(LevelBits); nothing)
+@inline reset_counts!(lines) = (@inbounds lines.counts[1] = zero(LevelBits); nothing)
 
 @kernel function _find_reached_lines!(lines, grid)
     word, line, row = @index(Global, NTuple)
@@ -166,13 +174,11 @@ counted_rows(grid) = size(grid, 2) < 256 ? 1 : 8
 counted_lines(grid) = cld(size(grid, 2), counted_rows(grid)) * (size(grid, 1) ÷ LINE_LENGTH) * size(grid, 3)
 
 @inline function count_lines!(row, lines)
-    occupied = reached = zero(LevelBits)
-    for line in axes(lines.occupied, 2), word in axes(lines.occupied, 1)
-        occupied += count_ones(@inbounds lines.occupied[word, line, row]) % LevelBits
+    reached = zero(LevelBits)
+    for line in axes(lines.reached, 2), word in axes(lines.reached, 1)
         reached += count_ones(@inbounds lines.reached[word, line, row]) % LevelBits
     end
-    @inbounds @atomic lines.counts[1] += occupied
-    @inbounds @atomic lines.counts[2] += reached
+    @inbounds @atomic lines.counts[1] += reached
     return nothing
 end
 
@@ -184,13 +190,15 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Find out which lines the advection of each tracer can reach, from the ones that hold something of it.
+Find out which lines the advection of each tracer can reach, from the notes about the ones that hold something of it.
 """
 function find_reached_lines!(lines::Tuple, grid)
     isempty(lines) && return nothing
-    all(l -> l.owner.state === MARKED, lines) || return foreach(forget_lines!, lines)
+    all(l -> l.owner.state === NOTED, lines) || return foreach(forget_lines!, lines)
     arch = architecture(grid)
-    launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
+    words = KernelParameters(size(first(lines).occupied), (0, 0, 0))
+    launch!(arch, grid, words, _collect_notes!, lines, size(grid, 3))
+    launch!(arch, grid, words, _find_reached_lines!, lines, grid)
     stride = counted_rows(grid)
     launch!(arch, grid, KernelParameters((cld(size(grid, 2), stride),), (0,)), _count_lines!, lines, stride)
     foreach(l -> l.owner.state = CURRENT, lines)
@@ -203,13 +211,11 @@ end
 #####
 
 # Of each launch, one form runs and the other one returns at once. Visiting takes less time as long as no more than this
-# share of the lines has something to do
-@inline most_lines(::Val{OCCUPIED}) = 60        # percent
-@inline most_lines(::Val{REACHED}) = 75
-@inline total_count(::Tuple{}, ::Val) = 0
-@inline total_count(counts::Tuple, ::Val{kind}) where kind = Int(@inbounds first(counts)[kind]) + total_count(Base.tail(counts), Val(kind))
-@inline visit_lines(counts::NTuple{K, Any}, kind::Val, grid) where K =
-    100 * total_count(counts, kind) <= most_lines(kind) * K * counted_lines(grid)
+# share of the lines can be reached
+const MOST_LINES = 75        # percent
+@inline total_count(::Tuple{}) = 0
+@inline total_count(counts::Tuple) = Int(@inbounds first(counts)[1]) + total_count(Base.tail(counts))
+@inline visit_lines(counts::NTuple{K, Any}, grid) where K = 100 * total_count(counts) <= MOST_LINES * K * counted_lines(grid)
 
 #####
 ##### Visit the levels of a line whose bit is set
@@ -298,7 +304,7 @@ end
 
 @kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
-    if visit_lines(counts, Val(REACHED), grid)
+    if visit_lines(counts, grid)
         line = line_index(i)
         for k in 1:size(grid, 3)
             is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
@@ -312,53 +318,25 @@ end
 end
 
 #####
-##### The limiter, which finds the empty lines
+##### The limiter, which also takes the notes
 #####
-##### A warp goes up its line of columns. It loads the values of `LOADED_AHEAD` levels at once, waits for them once, and learns
-##### from each which of these lines are empty. There the limiter is zero, and no neighbor is loaded. If too many lines are
-##### occupied, a batch computes the limiter, and this kernel only looks which lines are empty. The counts that choose are
-##### those of the stage before.
+##### It goes level by level as for all tracers, but its groups begin at the first cell, so that each warp has one line.
+##### In the levels below the first and above the last one it only takes the note.
 #####
 
-const LOADED_AHEAD = 8      # levels, a divisor of `LEVELS_PER_WORD`
-
-# (functions and no closures in the kernel, because it assigns `values` again)
-@inline first_values(values, ::Val{N}) where N = ntuple(n -> @inbounds(values[n]), Val(N))
-@inline load_levels(c, i, j, k, last, ::Val{N}) where N = ntuple(n -> @inbounds(c[i, j, min(k + n - 1, last)]), Val(N))
-@inline ask_lines(values, warps, ::Val{N}) where N = ntuple(n -> ask_line(@inbounds(values[n + 2]), warps), Val(N))
-
-@kernel function _limit_and_mark!(θ, grid, scheme, c, lines, counts, warps, ::Val{ahead}) where ahead
-    i, j = @index(Global, NTuple)
-    Nz = size(grid, 3)
-    line = line_index(i)
-    computes = visit_lines(counts, Val(OCCUPIED), grid)
-    stores = warps === Val(true) && (i - 1) % LINE_LENGTH == 0
-
-    ψ = @inbounds (c[i, j, -1], c[i, j, 0], c[i, j, 1], c[i, j, 2])       # two levels below the next block, and its first two
-    below = first(ask_line(ψ[2], warps))
-
-    for word in 1:cld(Nz, LEVELS_PER_WORD)
-        k₁, k₂ = first_and_last_level(word, Nz)
-        words = NO_BITS
-        for block in 0:(k₂ - k₁) ÷ ahead
-            k₀ = k₁ + ahead * block
-            values = (ψ..., load_levels(c, i, j, k₀ + 2, Nz + 3, Val(ahead))...)      # of the levels k₀ - 2 to k₀ + ahead + 1
-            words = bits_of_levels(words, ask_lines(values, warps, Val(ahead)), k₀ - k₁)
-            occupied = first(words) >> (k₀ - k₁)
-            for k in k₀:min(k₀ + ahead - 1, k₂)
-                if computes
-                    @inbounds θ[i, j, k] = occupied & 1 != 0 ? bounds_preserving_limiter(i, j, k, grid, scheme, c, first_values(values, Val(5))) : zero(grid)
-                end
-                occupied >>= 1
-                values = (Base.tail(values)..., zero(grid))
-            end
-            ψ = first_values(values, Val(4))
-        end
-        inside = ~zero(LevelBits) >> (LEVELS_PER_WORD - 1 - (k₂ - k₁))      # the last block can end above the last level
-        stores && store_words!(lines, map(bits -> bits & inside, words), word, line, j)
+@inline limit_and_note!(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, warps) = nothing
+@inline function limit_and_note!(i, j, k, grid, limiters::Tuple, schemes::Tuple, fields::Tuple, notes::Tuple, warps)
+    c = first(fields)
+    note_line!(first(notes), @inbounds(c[i, j, k]), i, j, k, warps)
+    if 1 <= k <= size(grid, 3)
+        @inbounds first(limiters)[i, j, k] = bounds_preserving_limiter(i, j, k, grid, first(schemes), c)
     end
-    above = first(ask_line(ψ[3], warps))
-    stores && store_beyond!(lines, below, above, line, j)
+    return limit_and_note!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields), Base.tail(notes), warps)
+end
+
+@kernel function _limit_and_note!(limiters, grid, schemes, fields, notes, warps)
+    i, j, k = @index(Global, NTuple)
+    limit_and_note!(i, j, k, grid, limiters, schemes, fields, notes, warps)
 end
 
 # The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column
@@ -386,7 +364,7 @@ end
 @inline Utils.kernel_backend(arch, grid, ::typeof(_visit_flux_divergence!)) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 64)
 
-@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_mark!), typeof(_limit_halo_cells!)}) =
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_note!), typeof(_limit_halo_cells!)}) =
     Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
 
 """
@@ -450,21 +428,18 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
     return nothing
 end
 
-column_parameters(::KernelParameters{S, O}) where {S, O} = KernelParameters(S[1:2], O[1:2])
-
-function launch_limiter_visits_or_batch!(parameters, limiters::NTuple{K, Any}, grid, schemes, fields, lines) where K
+function limit_and_note_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, lines) where K
     arch = architecture(grid)
-    counts = line_counts(lines)
+    Nx, Ny, Nz = size(grid)
     warps = supports_warp_compaction(child_architecture(arch))
+    notes = map(l -> l.notes, lines)
+    # The shape of the group gives each warp the cells of one line. Without that the notes would be wrong
+    launch!(arch, grid, KernelParameters((Nx, Ny, Nz + 2), (0, 0, -1)), _limit_and_note!, limiters, grid, schemes, fields, notes, Val(warps);
+            workgroup = Val((LINE_LENGTH, 8, 1)))
+    launch!(arch, grid, KernelParameters((Nx + 2 + Ny, 2, Nz), (0, 0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields)
     ntuple(Val(K)) do n
-        # The shape of the group gives each warp the cells of one line. Without that the bits would be wrong
-        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], counts, Val(warps), Val(LOADED_AHEAD);
-                workgroup = Val((LINE_LENGTH, 8)))
-        warps || launch!(arch, grid, KernelParameters((size(grid, 1) ÷ LINE_LENGTH, size(grid, 2)), (0, 0)),
-                         _mark_lines_without_warps!, lines[n], fields[n], size(grid, 3))
-        lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
+        warps || launch!(arch, grid, KernelParameters(size(notes[n]), (0, 0, 0)), _note_lines_without_warps!, notes[n], fields[n])
+        lines[n].owner.state, lines[n].owner.field = NOTED, fields[n]
     end
-    launch!(arch, grid, KernelParameters((size(grid, 1) + 2 + size(grid, 2), 2, size(grid, 3)), (0, 0, 0)), _limit_halo_cells!, limiters, grid, schemes, fields)
-    launch!(arch, grid, column_parameters(parameters), _compute_limiter_unless_lines_are_visited!, limiters, grid, schemes, fields, counts)
     return nothing
 end
