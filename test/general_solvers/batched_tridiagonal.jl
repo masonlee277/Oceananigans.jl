@@ -334,24 +334,29 @@ end
 function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_block = 4, coefficient_type = FT)
     ArrayType = array_type(arch)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
-    a = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
-    b = ArrayType(3 .+ rand(coefficient_type, Nx, Ny, Nz))
-    c = ArrayType(rand(coefficient_type, Nx, Ny, Nz-1))
-    f = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz)), num_rhs)
     t = zeros(arch, FT, Nx, Ny, Nz)
+    zero_solutions(M) = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), M)
+    sizes(M) = (Val(4), Val(M + 1), Val(levels_per_block))
 
-    ϕ = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs)
-    launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+    # Two systems with other matrices and numbers of right-hand sides
+    systems = map((num_rhs, 2)) do M
+        a, c = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz-1)), 2)
+        b = ArrayType(3 .+ rand(coefficient_type, Nx, Ny, Nz))
+        f = ntuple(_ -> ArrayType(rand(coefficient_type, Nx, Ny, Nz)), M)
+        Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
+    end
+    solutions = map(systems) do (; a, b, c, f)
+        ϕ = zero_solutions(length(f))
+        launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, ϕ, a, b, c, f, t, grid, nothing, (), ZDirection(), nothing)
+        map(Array, ϕ)
+    end
 
-    # Alone, and as both systems of a batch
-    alone, first_of_batch, second_of_batch = ntuple(_ -> ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), num_rhs), 3)
-    columns = Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
-    sizes = (Val(4), Val(Nz), Val(num_rhs + 1), Val(levels_per_block))
-    launch!(arch, grid, :xy, Solvers.solve_tridiagonal_columns_locally!, alone, columns, grid, sizes...; workgroup = Val((4, 1)))
-    launch!(arch, grid, (Nx, Ny, 2), Solvers.solve_batch_of_columns_locally!, (first_of_batch, second_of_batch), (columns, columns), grid,
-            sizes...; workgroup = Val((4, 1, 1)))
+    alone = zero_solutions(num_rhs)
+    Solvers.launch_columns_locally!((alone,), systems[1:1], grid, sizes(num_rhs)...)
+    batch = map(system -> zero_solutions(length(system.f)), systems)
+    Solvers.launch_columns_locally!(batch, systems, grid, sizes(max(num_rhs, 2))...)
 
-    return all(solutions -> map(Array, solutions) == map(Array, ϕ), (alone, first_of_batch, second_of_batch))
+    return map(Array, alone) == solutions[1] && all(map((ϕ, solution) -> map(Array, ϕ) == solution, batch, solutions))
 end
 
 @testset "Batched tridiagonal solvers" begin

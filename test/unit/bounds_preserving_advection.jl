@@ -5,7 +5,8 @@ using Oceananigans.Advection: div_Uc, materialize_advection, update_advection!, 
                               compute_bounds_preserving_limiters!, batched_tracer_flux_divergence!,
                               biased_interpolate_xᶠᶜᶜ, biased_interpolate_yᶜᶠᶜ,
                               biased_interpolate_zᶜᶜᶠ, LeftBias, RightBias, paired_tracer_flux_divergence,
-                              advection_workgroup
+                              advection_workgroup, bias, upwind_reconstructed_tracer_x,
+                              upwind_reconstructed_tracer_y, upwind_reconstructed_tracer_z
 using Oceananigans.ImmersedBoundaries: GridFittedVerticalBoundaries, immersed_cell, mask_immersed_field!
 using Oceananigans.TimeSteppers: AdaptiveVerticallyImplicitDiscretization, ExplicitTimeDiscretization
 using Oceananigans.Operators: Vᶜᶜᶜ, V⁻¹ᶜᶜᶜ
@@ -770,6 +771,39 @@ end
                     @test isapprox(got, ref; rtol=32 * eps(FT), atol=32 * eps(FT) * max(maximum(abs, ref), one(FT)))
                 end
             end
+        end
+    end
+end
+
+# The value in the upwind cell `c₀`, chosen by its index, and its limiter `θ₀`
+function limited_by_index(ĉ, velocity, upwind, downwind, c, θ)
+    c₀, θ₀ = velocity > 0 ? (c[upwind...], θ[upwind...]) : (c[downwind...], θ[downwind...])
+    return θ₀ * (ĉ - c₀) + c₀
+end
+
+# (the compiler may round a reconstruction differently in another function)
+function limiter_is_upwind(grid, scheme, velocity, c, i, j, k)
+    θ, side = scheme.bounds.limiter, bias(velocity)
+    same(a, b) = isapprox(a, b; atol = 16 * eps(eltype(grid)), nans = true)
+    return same(upwind_reconstructed_tracer_x(i, j, k, grid, scheme, velocity, c),
+                limited_by_index(biased_interpolate_xᶠᶜᶜ(i, j, k, grid, scheme, side, c), velocity, (i-1, j, k), (i, j, k), c, θ)) &&
+           same(upwind_reconstructed_tracer_y(i, j, k, grid, scheme, velocity, c),
+                limited_by_index(biased_interpolate_yᶜᶠᶜ(i, j, k, grid, scheme, side, c), velocity, (i, j-1, k), (i, j, k), c, θ)) &&
+           same(upwind_reconstructed_tracer_z(i, j, k, grid, scheme, velocity, c),
+                limited_by_index(biased_interpolate_zᶜᶜᶠ(i, j, k, grid, scheme, side, c), velocity, (i, j, k-1), (i, j, k), c, θ))
+end
+
+@testset "The limiter is that of the upwind cell, also without wind and beside cells without a value" begin
+    for FT in float_types, topology in ((Periodic, Periodic, Periodic), (Bounded, Bounded, Bounded))
+        grid = RectilinearGrid(CPU(), FT; size=(4, 5, 6), halo=(4, 4, 3), extent=(1, 1, 1), topology)
+        scheme = materialize_advection(WENO(FT; order=5, bounds=(0, 1)), grid)
+        c = CenterField(grid)
+        set!(c, (x, y, z) -> rand())
+        fill_halo_regions!(c)
+        set!(scheme.bounds.limiter, (x, y, z) -> rand(Bool) ? NaN : rand())
+
+        for velocity in FT[1, -1, 0, -0.0, NaN]
+            @test all(limiter_is_upwind(grid, scheme, velocity, c, i, j, k) for i in 1:5, j in 1:6, k in 1:7)
         end
     end
 end
