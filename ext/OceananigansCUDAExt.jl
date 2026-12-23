@@ -212,6 +212,18 @@ end
 
 AD._advection_workgroup(::CUDAGPU) = Val((32, 4))
 
+# The 32 threads of a warp are neighbors in x, so that a load reads one cache line of an array and not halves of two.
+# Rows that would leave over 3 % more threads without a cell than groups of 16 do keep the square groups.
+warp_workgroup(Wx) = UT.heuristic_workgroup(Wx)
+
+function warp_workgroup(Wx, Wy, Wz...)
+    square = UT.heuristic_workgroup(Wx, Wy, Wz...)
+    fills_warps = 32 * cld(Wx, 32) <= 1.03 * 16 * cld(Wx, 16)
+    return square == (16, 16) && fills_warps ? (32, 8) : square
+end
+
+@inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(warp_workgroup(grid_size...))
+
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
 const HAS_CUDA_FASTMATH    = hasfield(CUDABackend, :fastmath)
 const HAS_CUDA_RDC         = hasfield(CUDABackend, :rdc)
