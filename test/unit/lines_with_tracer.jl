@@ -215,11 +215,32 @@ for arch in archs, FT in (Float32,)
         loop, _ = configure_kernel(arch, grid, levels, Advection._limit_and_note!; workgroup = Advection.GROUP_OF_LINES)
         @test KernelAbstractions.NDIteration.get(KernelAbstractions.workgroupsize(loop)) == (LINE_LENGTH, 8, 1)
 
-        if arch isa GPU    # in groups of another shape the warps see it, and everything counts as reached
-            c, s = tracer(grid, ((20, 4, 30) => 1,)), scheme_with_lines(grid)
-            limit_and_note_lines!((s.bounds.limiter,), grid, (s,), (c,), (s.bounds.lines,); workgroup = Val((16, 8, 1)))
-            find_reached_lines!((s.bounds.lines,), grid)
-            @test all(unpacked(s.bounds.lines.reached))
+        # Two tracers in a batch, with old notes and words before each launch. If a warp doesn't have one line, it says that
+        # something is everywhere. (In groups of 48 x 5 some warps have one, and some don't.) Without warps the shape doesn't matter
+        values = (1.0f-3, -1.0f-6, -0.0f0, 1.0f-45, 1.0f2)
+        scattered = Tuple((rand(1:Nx), rand(1:Ny), rand(1:Nz)) => rand(values) for _ in 1:200)
+        cs = (tracer(grid, scattered), tracer(grid, somewhere["the seams"]))
+        for shape in ((LINE_LENGTH, 8, 1), (64, 4, 1), (16, 8, 1), (48, 5, 1))
+            schemes, plains = map(_ -> scheme_with_lines(grid), cs), map(_ -> plain_scheme(grid), cs)
+            all_lines, θs = map(s -> s.bounds.lines, schemes), map(s -> s.bounds.limiter, schemes)
+            for lines in all_lines, name in (:notes, :occupied, :reached, :first_cells, :last_cells, :beyond)
+                bits = getfield(lines, name)
+                copyto!(bits, rand(eltype(bits), size(bits)))
+            end
+            limit_and_note_lines!(θs, grid, schemes, cs, all_lines; workgroup = Val(shape))
+            find_reached_lines!(all_lines, grid)
+            compute_bounds_preserving_limiters!(plains, grid, cs)
+            for (c, lines, θ, plain) in zip(cs, all_lines, θs, plains)
+                occupied, reached = lines_by_definition(grid, c)
+                if arch isa CPU || shape[1] % LINE_LENGTH == 0
+                    @test unpacked(lines.occupied) == occupied && unpacked(lines.reached) == reached
+                elseif shape[1] == 16
+                    @test all(unpacked(lines.reached))
+                else
+                    @test all(unpacked(lines.reached) .>= reached)
+                end
+                @test same(Array(interior(θ)), Array(interior(plain.bounds.limiter)))
+            end
         end
     end
 
