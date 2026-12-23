@@ -11,7 +11,7 @@ using Oceananigans.Utils: KernelParameters, configure_kernel, TabulatedFunction,
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
+                          supports_warp_compaction, warp_ballot, warp_maximum, atomic_increment!, list_active_warps!, list_workgroup_size
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -1948,6 +1948,8 @@ end
         @test !supports_warp_compaction(CPU())
         @test warp_ballot(true) === UInt32(1)
         @test warp_ballot(false) === UInt32(0)
+        @test warp_maximum(2.5f0) === 2.5f0
+        @test isnan(warp_maximum(NaN))
 
         counter = Int32[0]
         @test atomic_increment!(counter) === Int32(1)

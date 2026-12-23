@@ -20,7 +20,7 @@ export f32_safe_cbrt
 export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
-export supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
+export supports_warp_compaction, warp_ballot, supports_warp_maximum, warp_maximum, atomic_increment!, list_active_warps!, list_workgroup_size
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
