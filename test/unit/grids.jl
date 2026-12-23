@@ -6,7 +6,7 @@ using Oceananigans.Grids: total_extent, with_halo, ColumnEnsembleSize, inactive_
                           xspacings, yspacings, zspacings,
                           xnode, ynode, znode, λnode, φnode,
                           λspacings, φspacings
-using Oceananigans.OrthogonalSphericalShellGrids: RotatedLatitudeLongitudeGrid, ConformalCubedSpherePanelGrid, rotate_coordinates
+using Oceananigans.OrthogonalSphericalShellGrids: RotatedLatitudeLongitudeGrid, ConformalCubedSpherePanelGrid, rotate_coordinates, rotated_basis_angle
 using Oceananigans.Operators: Δx, Δy, Δz, Δλ, Δφ, Ax, Ay, Az, volume
 using Oceananigans.Operators: Δxᶠᶜᵃ, Δxᶜᶠᵃ, Δxᶠᶠᵃ, Δxᶜᶜᵃ, Δyᶠᶜᵃ, Δyᶜᶠᵃ, Azᶠᶜᵃ, Azᶜᶠᵃ, Azᶠᶠᵃ, Azᶜᶜᵃ
 
@@ -1330,6 +1330,12 @@ end
             λᴺ, φᴺ = rotate_coordinates(0, 90, 70, 55)
             @test λᴺ ≈ 70
             @test φᴺ ≈ 55
+
+            # Kernels need concrete types, also with a pole of integers
+            for FT in float_types, north_pole in ((70, 55), (FT(70), FT(55)))
+                @test @inferred(rotate_coordinates(zero(FT), one(FT), north_pole...)) isa NTuple{2, FT}
+                @test @inferred(rotated_basis_angle(zero(FT), one(FT), north_pole...)) isa FT
+            end
         end
 
         @testset "RotatedLatitudeLongitudeGrid respects north_pole argument" begin
