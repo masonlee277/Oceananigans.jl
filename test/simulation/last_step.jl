@@ -4,7 +4,7 @@ using Dates: DateTime, Second
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
-using Oceananigans.TimeSteppers: LastStep, continues, fields_were_written!, finish_step!, may_write_fields, tick!, update_state!
+using Oceananigans.TimeSteppers: LastStep, continues, fields_were_written!, finish_step!, may_write_fields, remembers_fields, tick!, update_state!
 
 # A model that remembers: `q` is a copy of `c`, and a cell that held zero and will hold zero isn't written.
 # If anybody else writes such a cell of `q`, it stays wrong for ever, unless the model forgets what is empty
@@ -36,6 +36,8 @@ function Oceananigans.restore_prognostic_state!(model::RememberingModel, from)
     return model
 end
 
+Oceananigans.TimeSteppers.remembers_fields(::RememberingModel) = true
+
 function Oceananigans.TimeSteppers.fields_were_written!(model::RememberingModel)
     fill!(model.empty, false)
     model.forgotten += 1
@@ -62,6 +64,18 @@ end
 right(model) = interior(model.q) == interior(model.c)
 write_into_an_empty_cell!(model::RememberingModel) = (model.q[1, 1, 1] = 7)
 write_into_an_empty_cell!(sim) = write_into_an_empty_cell!(sim.model)
+
+message(sim) = nothing
+silent_message(sim) = nothing
+Oceananigans.TimeSteppers.may_write_fields(::typeof(silent_message)) = false
+
+# The message about callbacks that run after every step, in one run of 6 steps
+function warnings_of_run(model, callback, schedule)
+    simulation = Simulation(model, Δt = 1, stop_iteration = 6, verbose = false)
+    add_callback!(simulation, callback, schedule; name = :told)
+    logs, _ = Test.collect_test_logs(() -> run!(simulation))
+    return [log.message for log in logs if occursin("may_write_fields", log.message)]
+end
 
 @testset "A model that remembers something about its fields" begin
     @testset "The clock at the end of the last step, time of type $(typeof(time))" for (time, Δt) in ((0.0, 1), (0f0, 1), (DateTime(2005, 8, 29), Second(1)))
@@ -120,6 +134,42 @@ write_into_an_empty_cell!(sim) = write_into_an_empty_cell!(sim.model)
         time_step!(model, 1)
         @test right(model)
         @test model.forgotten == 4      # when the run begins, before the first step, and after steps 3 and 6
+    end
+
+    @testset "A callback that runs after every step and may write is reported" begin
+        found = warnings_of_run(RememberingModel(), message, IterationInterval(1))
+        @test length(found) == 1       # once, not six times
+        @test occursin(":told", only(found))
+        @test occursin("\n    Oceananigans.TimeSteppers.may_write_fields(::typeof(message)) = false\n", only(found))
+        @test isempty(warnings_of_run(RememberingModel(), silent_message, IterationInterval(1)))
+        @test isempty(warnings_of_run(RememberingModel(), message, IterationInterval(2)))
+
+        # Most models remember nothing, and nobody who runs one hears of this
+        @test !remembers_fields(NonhydrostaticModel(RectilinearGrid(CPU(), size = (1, 1, 1), extent = (1, 1, 1))))
+        @test isempty(warnings_of_run(NonhydrostaticModel(RectilinearGrid(CPU(), size = (1, 1, 1), extent = (1, 1, 1))), message, IterationInterval(1)))
+    end
+
+    @testset "A run until a stop time, with a callback that reads and one that writes" begin
+        # What a run has to give is known from one whose model forgets after every step
+        results = map((true, false)) do always_forgets
+            model = RememberingModel()
+            simulation = Simulation(model, Δt = 0.5, stop_time = 5, verbose = false)
+            seen = Float64[]
+            reads(sim) = push!(seen, sum(sim.model.q))
+            add_callback!(simulation, silent_message)
+            add_callback!(simulation, reads, IterationInterval(5))
+            add_callback!(simulation, sim -> (sim.model.c[1 + sim.model.clock.iteration ÷ 3 % 4, 1, 1] = sim.model.clock.iteration % 2;
+                                              write_into_an_empty_cell!(sim)), IterationInterval(3))
+            always_forgets && add_callback!(simulation, sim -> fields_were_written!(sim.model), IterationInterval(1))
+            run!(simulation)
+            (; model.forgotten, seen, q = Array(interior(model.q)), time = model.clock.time, iteration = model.clock.iteration)
+        end
+        reference, result = results
+        @test result.time == 5 && result.iteration == 10
+        @test (result.q, result.seen) == (reference.q, reference.seen)
+        # When the run begins, before the first step, after steps 3, 6 and 9, and after 5 and 10, because nobody said that `reads` only reads
+        @test result.forgotten == 7
+        @test reference.forgotten > result.forgotten
     end
 
     @testset "It forgets between two runs" begin
