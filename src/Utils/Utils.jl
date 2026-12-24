@@ -20,6 +20,7 @@ export f32_safe_cbrt
 export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
+export LineWords, line_word, store_line_word!, forget_lines!, bound_code, bound_from_code, bounds_of_line, line_bound
 export supports_warp_compaction, warp_ballot, supports_warp_maximum, warp_maximum, atomic_increment!, list_active_warps!, list_workgroup_size
 
 using Adapt: Adapt
@@ -121,6 +122,7 @@ include("interpolation.jl")
 include("tabulated_function.jl")
 include("getvalue.jl")
 include("warp_compaction.jl")
+include("line_words.jl")
 include("gpu_runtime_hooks.jl")
 include("gpu_device_arrays.jl")
 include("gpu_layouts.jl")

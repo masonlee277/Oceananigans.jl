@@ -11,7 +11,8 @@ using Oceananigans.Utils: KernelParameters, configure_kernel, TabulatedFunction,
                           load_autotune_cache!, save_autotune_cache, clear_autotune_cache!,
                           autotune_cache, autotune_measurements, autotuner_config,
                           with_l2_persistence,
-                          supports_warp_compaction, warp_ballot, warp_maximum, atomic_increment!, list_active_warps!, list_workgroup_size
+                          supports_warp_compaction, warp_ballot, warp_maximum, atomic_increment!,
+                          LineWords, line_word, store_line_word!, bound_code, bound_from_code, bounds_of_line, line_bound, list_active_warps!, list_workgroup_size
 
 @kernel function _evaluate_tabulated_kernel!(out, f, coords)
     i = @index(Global)
@@ -1942,6 +1943,45 @@ end
                 end
             end
         end
+    end
+
+    @testset "Words for lines of 32 cells" begin
+        # A code stands for a bound that isn't smaller, and is larger if the number is
+        steps = [reinterpret(Float32, (UInt32(983 + c)) << 20) for c in 1:62]
+        numbers = sort!([0f0; 1f-45; 1f-38; 1f-10; steps; prevfloat.(steps); nextfloat.(steps); 13.5f0; 100f0; floatmax(Float32)])
+        codes, bounds = bound_code.(numbers), bound_from_code.(bound_code.(numbers))
+        @test issorted(codes)
+        @test all(bounds .>= numbers)
+        @test all(b <= 1.125f0 * x for (b, x) in zip(bounds, numbers) if 1/16 <= x <= 13)
+        @test bound_code.(steps) == 1:62
+        @test bound_code.(-numbers) == codes
+        @test bound_code(0f0) == bound_code(-0f0) == 0 && bound_from_code(0x00000000) === 0f0
+        @test bound_code(NaN32) == bound_code(-NaN32) == bound_code(Inf32) == 63 && bound_from_code(0x0000003f) === Inf32
+        # A Float64 between two Float32 isn't rounded down
+        @test bound_from_code(bound_code(nextfloat(1.0)), Float64) > 1
+
+        # Five numbers share a word, and all bits together say "anything" for each of them
+        speeds = (0f0, 1f0, NaN32, 12.9f0, 2f-3)
+        word = bounds_of_line(speeds)
+        @test ntuple(n -> line_bound(word, Val(n)), 5) === (0f0, 1f0, Inf32, 13f0, 1f0 / 16)
+        @test all(n -> line_bound(typemax(UInt32), Val(n)) === Inf32, 1:5)
+
+        # Two launches with words of their own, one of them written
+        grid = RectilinearGrid(size=(64, 3, 5), extent=(64, 3, 5))
+        falls, winds = LineWords{2}(CPU(), grid), LineWords{1}(CPU(), grid)
+        for k in 1:6, j in 1:3, i in 1:64
+            store_line_word!(falls, Val(1), i, j, k, UInt32((i - 1) ÷ 32 + 10j + 100k))
+        end
+        @test line_word(falls, Val(1), 1, 2, 6) == line_word(falls, Val(1), 32, 2, 6) == 620
+        @test line_word(falls, Val(1), 33, 2, 6) == line_word(falls, Val(1), 64, 2, 6) == 621
+        @test all(==(typemax(UInt32)), winds.array) && all(line_word(falls, Val(2), i, j, k) == typemax(UInt32) for i in 1:64, j in 1:3, k in 1:6)
+        # In memory the words of a line come first, then its levels
+        @test size(falls.array) == (2, 6, 2, 3)
+        # The first word as an array of its own, for a kernel that knows of no other
+        first_word = view(falls.array, 1, :, :, :)
+        @test first_word[6, 2, 2] == 621
+        Oceananigans.TimeSteppers.fields_were_written!(falls)
+        @test all(==(typemax(UInt32)), falls.array)
     end
 
     @testset "Warp compaction primitives" begin
