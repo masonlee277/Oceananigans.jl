@@ -71,7 +71,9 @@ struct WritesAtTheEnd end
 (::WritesAtTheEnd)(sim) = nothing
 Oceananigans.Simulations.finalize!(::WritesAtTheEnd, sim) = write_into_an_empty_cell!(sim)
 
+# (every callback also runs once when a run begins)
 function writes_and_fails(sim)
+    sim.model.clock.iteration == 0 && return nothing
     write_into_an_empty_cell!(sim)
     error("a callback that fails after it has written")
 end
