@@ -23,6 +23,12 @@ struct StoredWhenRead{F, M}
     memory :: M
 end
 
+"In place of an array of `T` whose values a kernel needs in registers only: what is stored here goes nowhere."
+struct NowhereStored{T} end
+
+@inline Base.eltype(::NowhereStored{T}) where T = T
+@inline Base.setindex!(a::NowhereStored, value, i, j, k) = a
+
 @inline Base.getindex(a::ThisLevel, i, j, k) = a.value
 @inline Base.getindex(a::TwoLevels, i, j, k) = ifelse(k == a.k, a.value, a.above)
 

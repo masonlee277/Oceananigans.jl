@@ -18,7 +18,7 @@ using Oceananigans.Fields: AbstractField, CenterField, field, topology
 using Oceananigans.Grids: AbstractGrid, AbstractStaticGrid, BoundaryTopology, Bounded, Face, Flat, Periodic,
                           XYRegularRG, XZRegularRG, YZRegularRG, XYZRegularRG,
                           RectilinearGrid, RegularVerticalCoordinate, StaticVerticalDiscretization, inactive_cell
-using Oceananigans.Utils: Utils, SumOfArrays, ThisLevel, launch!, switched_off, warp_ballot, worksize, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, NowhereStored, SumOfArrays, ThisLevel, launch!, switched_off, warp_ballot, worksize, SIGNATURES, TYPEDSIGNATURES
 
 """
 $(TYPEDSIGNATURES)
