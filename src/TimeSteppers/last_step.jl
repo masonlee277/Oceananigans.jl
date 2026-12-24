@@ -18,6 +18,7 @@ Between two calls of `time_step!(model, Δt)` nobody notices that an array was w
 """
 fields_were_written!(model) = nothing
 fields_were_written!(words::LineWords) = (fill!(words.array, ANYTHING); nothing)
+fields_were_written!(lines::EmptyLines) = fields_were_written!(lines.words)
 
 """
 $(TYPEDSIGNATURES)
@@ -25,7 +26,7 @@ $(TYPEDSIGNATURES)
 Whether `model` remembers something that [`fields_were_written!`](@ref) makes it forget.
 """
 remembers_fields(model) = false
-remembers_fields(::LineWords) = true
+remembers_fields(::Union{LineWords, EmptyLines}) = true
 
 """
 $(TYPEDSIGNATURES)
