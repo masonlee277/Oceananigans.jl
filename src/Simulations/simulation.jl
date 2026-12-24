@@ -337,9 +337,10 @@ function wall_time_limit_exceeded(sim)
     return nothing
 end
 
-# These run after each step or often, and only read
+# These run after each step or often, and only read, the first three nothing but the clock
 TimeSteppers.may_write_fields(::Union{typeof(stop_iteration_exceeded), typeof(stop_time_exceeded),
                                       typeof(wall_time_limit_exceeded), NaNChecker}) = false
+TimeSteppers.reads_only_clock(::Union{typeof(stop_iteration_exceeded), typeof(stop_time_exceeded), typeof(wall_time_limit_exceeded)}) = true
 
 #####
 ##### Writing output and checkpointing
