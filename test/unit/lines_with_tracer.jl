@@ -92,6 +92,27 @@ function lines_by_definition(grid, c)
     return occupied, reached
 end
 
+# A scheme that two kernels calculate with to the last digit. On a processor the default division of the weights is a fast one, which a compiler puts
+# together in another way in each kernel: there the weights get ordinary divisions
+same_in_each_kernel(::GPU, scheme) = scheme
+same_in_each_kernel(::CPU, scheme::WENO{N, FT}) where {N, FT} =
+    WENO{N, FT, Oceananigans.Utils.NormalDivision}(scheme.bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
+
+# The visits level by level, each asking for its own bit: what the words of bits have to give
+KernelAbstractions.@kernel function visit_level_by_level!(G, grid, scheme, ρ, u, v, w, offset, c, reached, sign, accumulate)
+    i, j = KernelAbstractions.@index(Global, NTuple)
+    line = Advection.line_index(i)
+    below, F = -1, zero(grid)
+    for k in 1:size(grid, 3)
+        if (@inbounds(reached[(k - 1) ÷ 32 + 1, line, j]) >> ((k - 1) % 32)) & 1 != 0
+            F = Advection.visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1)
+            below = k
+        elseif accumulate isa Val{false}
+            Advection.store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
+        end
+    end
+end
+
 unpacked(bits, Nz = Nz) = (b = Array(bits); [(b[(k - 1) ÷ 32 + 1, line, j] >> ((k - 1) % 32)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
 
 for arch in archs, FT in (Float32,)
@@ -430,6 +451,36 @@ for arch in archs, FT in (Float32,)
             @test unpacked(lines.first_cells, height) == [a[L*(line-1)+1, j, k] for k in 1:height, line in 1:Nx÷L, j in 1:Ny]
             @test unpacked(lines.last_cells, height) == [a[L*line, j, k] for k in 1:height, line in 1:Nx÷L, j in 1:Ny]
             @test sum(count_ones, Array(lines.occupied)) == count(occupied)
+        end
+    end
+
+    # A word of bits says at once which levels get a zero and which are visited. (The last level of a word, columns that end within one or
+    # with one, and nothing above the last level.) Between walls and in a periodic box, and with tendencies that are there already
+    @testset "Visits of $height levels [$(typeof(arch)), $T, $(nameof(z_topology)) in z]" for T in (Float32, Float64), z_topology in (Bounded, Periodic),
+                                                                                     height in (1, 2, 3, 4, 7, 8, 9, 31, 32, 33, 40, 63, 64, 65, 100)
+        z_topology === Periodic && height < 6 && continue      # (a periodic halo can't be larger than the grid)
+        g = test_grid(arch, T; Nz = height, topology = (Periodic, Periodic, z_topology))
+        V, density, fall = winds(g), CenterField(g), ZFaceField(g)
+        set!(density, (x, y, z) -> exp(-z) * (1 + x / 10)); set!(fall, (x, y, z) -> -1 - x); foreach(fill_halo_regions!, (density, fall))
+        c = tracer(g, Tuple((i, j, k) => 1 + rand() for i in 1:Nx, j in 1:Ny, k in 1:height))
+        s = same_in_each_kernel(arch, scheme_with_lines(test_grid(arch, T; Nz = height)))      # (only a grid with walls has lines of its own)
+        parent(s.bounds.limiter) .= on_architecture(arch, rand(T, size(parent(s.bounds.limiter))))
+        reached, counts, workgroup = s.bounds.lines.reached, (s.bounds.lines.counts,), Advection.advection_workgroup(arch)
+        below_the_top(word) = ~UInt32(0) >> (32 - min(32, height - 32(word - 1)))
+        maps = Any[(word, line, j) -> UInt32(0), (word, line, j) -> ~UInt32(0), (word, line, j) -> rand(UInt32), (word, line, j) -> rand(UInt32) & rand(UInt32) & rand(UInt32)]
+        for level in (1, 8, 9, 32, 33, height)
+            push!(maps, (word, line, j) -> word == (level - 1) ÷ 32 + 1 ? one(UInt32) << ((level - 1) % 32) : UInt32(0))
+        end
+        for bits in maps, accumulate in (false, true)
+            copyto!(reached, [bits(word, line, j) & below_the_top(word) for word in axes(reached, 1), line in axes(reached, 2), j in axes(reached, 3)])
+            results = map((visit_level_by_level!, Advection._visit_flux_divergence!, Advection._visit_words_of_lines!)) do kernel!
+                G = CenterField(g); fill!(parent(G), accumulate ? 3 : NaN)
+                asks_counts = kernel! === visit_level_by_level! ? () : (counts,)
+                launch!(arch, g, :xy, kernel!, G, g, s, density, V.u, V.v, V.w, fall, c, reached, asks_counts..., Val(-1), Val(accumulate); workgroup)
+                Array(parent(G))
+            end
+            @test isequal(results[1], results[2])      # (also in the halos, where nothing is written)
+            @test isequal(results[1], results[3])
         end
     end
 
