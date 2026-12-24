@@ -64,8 +64,11 @@ end
     # numerators of all sizes, also those whose quotient is exactly between two subnormal numbers
     halves = [ldexp(b, -149) * rand(rng, 1:2:99) / 2 for b in divisors]
     for numerators in (reinterpret(Float32, rand(rng, UInt32, length(divisors))), halves)
-        q = exact_quotient.(numerators, divisors, reciprocal.(divisors))
-        @test all(@. same_bits(q, numerators / divisors) | !isfinite(q))
+        found = exact_quotient.(numerators, divisors, reciprocal.(divisors))
+        q, fails = first.(found), last.(found)
+        @test all(@. same_bits(q, numerators / divisors) | !isfinite(q) | fails)
+        @test (count(fails) > 0) == (numerators === halves)
+        @test count(.!same_bits.(q, numerators ./ divisors) .& isfinite.(q)) > 0 || numerators !== halves      # (it isn't said for nothing)
         @test all(@. isfinite(q) | !isfinite(numerators / divisors) | (abs(numerators) ≥ 2f0^63))
     end
 end
@@ -79,7 +82,7 @@ for arch in archs
         # Columns that are solved again: with values beyond the interval, with an interval of no width, and where the systems differ
         @test other_numbers_of_march(arch; coupling = 0.3f0, bad = 40) == 0
         @test other_numbers_of_march(arch; coupling = 0.3f0, limit = 0) == 0
-        @test other_numbers_of_march(arch; coupling = 0.3f0, limit = 5) == 0
+        @test other_numbers_of_march(arch; coupling = 0.3f0, limit = 4) == 0
         @test other_numbers_of_march(arch; coupling = 0.3f0, marked = 40) == 0
         @test other_numbers_of_march(arch; coupling = 0.3f0, marked = 40, tell = false) > 0
         # ... also by the sign of a zero, which can only be seen where both entries beside the diagonal are zero
