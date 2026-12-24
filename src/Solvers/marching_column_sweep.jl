@@ -189,7 +189,7 @@ end
     top = with_right_hand_side(columns, top_right_hand_side(i, j, N, columns.f, ϕ))
     rows, _ = next_rows(i, j, N, grid, top, state, Val(1), Val(true))
     _, ϕ⁺ = eliminate_levels!(i, j, N, t, ϕ, rows, β, ϕ⁻)
-    sweep_down!(i, j, N, ϕ, t, ϕ, ϕ⁺, nothing, nothing, nothing)
+    sweep_down!(AsksAtEveryLevel(), i, j, N, ϕ, t, ϕ, ϕ⁺, nothing, nothing, nothing)
     return nothing
 end
 
