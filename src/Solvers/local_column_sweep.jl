@@ -407,6 +407,54 @@ end
     solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
 end
 
+# The same for the groups of columns that have a mark, see `mark_columns!`. The others end at once
+@kernel function solve_marked_columns_locally!(ϕ, systems, marks, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j, n = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    if @inbounds !iszero(marks[(i - 1) ÷ W + 1, j, n])
+        solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
+    end
+end
+
+@kernel function _mark_columns!(marks, grid, question, args, ::Val{W}, ::Val{N}) where {W, N}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    answers = @localmem Bool (W, N)
+
+    answer = ntuple(Returns(false), Val(N))
+    for k = 1:(size(grid, 3) + 1)
+        answer = map(|, answer, question(i, j, k, grid, args...))
+    end
+    for n = 1:N
+        @inbounds answers[lane, n] = answer[n]
+    end
+
+    @synchronize
+
+    if lane == 1
+        columns = min(W, size(grid, 1) - i + 1)
+        for n = 1:N
+            marked = false
+            for column = 1:columns
+                marked |= @inbounds answers[column, n]
+            end
+            @inbounds marks[(i - 1) ÷ W + 1, j, n] = marked
+        end
+    end
+end
+
+"""
+    mark_columns!(marks, grid, ::Val{N}, question, args...; width)
+
+Set `marks[g, j, n]` for each of `N` systems to one if `question(i, j, k, grid, args...)[n]` is true at any face `k` of any column that
+the workgroup `g` of [`solve_columns_locally!`](@ref) solves in row `j`, and to zero otherwise.
+"""
+function mark_columns!(marks, grid, ::Val{N}, question, args...; width = column_scratch_width(architecture(grid), grid, 2)) where N
+    launch!(architecture(grid), grid, :xy, _mark_columns!, marks, grid, question, args, Val(width), Val(N); workgroup = Val((width, 1)))
+    return nothing
+end
+
 # A kernel with compile hints from the caller of `solve_columns_locally!`
 struct HintedKernel{K, H}
     kernel! :: K
@@ -417,22 +465,23 @@ end
 @inline Utils.kernel_backend(arch, grid, hinted::HintedKernel) = Utils.with_kernel_hints(device(arch); hinted.hints...)
 
 """
-    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
+    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing)
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
 `ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. The systems are solved at the same time and
 in any order, so none may read what another one solves for, also not in the coefficients of its boundary conditions. `hints` are keywords of `Utils.with_kernel_hints`.
-To have the bits of a sweep in global memory, divide like its kernel.
+To have the bits of a sweep in global memory, divide like its kernel. With `marks` from [`mark_columns!`](@ref), columns without a mark
+keep what they have.
 """
-function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
+function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing)
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
     arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
     width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
 
-    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints)
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints)
+    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints, marks)
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks)
     return true
 end
 
@@ -440,7 +489,7 @@ splits_scratch() = true
 
 # `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
 # them. With more of them, fewer groups fit, and more levels can stay.
-function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
+function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = nothing)
     splits_scratch() || return slots
     arch = child_architecture(architecture(grid))
     registers = 0
@@ -448,7 +497,7 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
         K = levels_in_local_memory(arch, grid, width, slots - 1, registers)
         isnothing(K) && return slots
         scratch = (slots - 1, K, levels_per_block_down(arch))
-        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, launching = Utils.registers_of_launch)
+        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks, launching = Utils.registers_of_launch)
         isnothing(needed) && return slots
         K == levels_in_local_memory(arch, grid, width, slots - 1, max(needed, registers)) && return scratch
         registers = max(needed, registers)
@@ -456,11 +505,14 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
 end
 
 # In groups of `W` columns with the scratch `S`, see `scratch_size`, which solve the rows of `B` levels at a time
-function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), launching = launch!) where {W, S, B}
+function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), marks = nothing, launching = launch!) where {W, S, B}
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     sizes = (Val(W), Val(Nz), Val(S), Val(B))
-    return if length(ϕ) == 1
+    return if !isnothing(marks)
+        launching(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_marked_columns_locally!, hints),
+                  ϕ, systems, marks, grid, sizes...; workgroup = Val((W, 1, 1)))
+    elseif length(ϕ) == 1
         launching(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
                   first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
     else
