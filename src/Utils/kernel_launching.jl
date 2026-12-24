@@ -506,7 +506,8 @@ over the `dims` of `grid` on the architecture `arch`.
 Kernels run on the default stream.
 
 See [configure_kernel](@ref) for more information and also a list of the
-keyword arguments `kw`.
+keyword arguments `kw`. A kernel with one index that visits a list can also have `entries`,
+the array with the length of the list, see [`launch_for_entries`](@ref).
 """
 @inline launch!(arch, grid, workspec, kernel!::F, kernel_args::Vararg{Any, N}; kwargs...) where {F, N} = _launch!(arch, grid, workspec, kernel!, kernel_args...; kwargs...)
 
@@ -533,7 +534,8 @@ end
                           fastmath = nothing,
                           maxregs = nothing,
                           codegen = nothing,
-                          clustersize = nothing) where {F, N}
+                          clustersize = nothing,
+                          entries = nothing) where {F, N}
 
     workspec = possibly_load_active_cells_map(grid, workspec, exclude_periphery)
 
@@ -558,13 +560,21 @@ end
             GC.@preserve kernel_args begin
                 device_args = Architectures.convert_to_device(arch, kernel_args)
                 launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(loop!), worksize), Val(N))
-                loop!(launch_args...; ndrange = launch_ndrange(loop!, worksize))
+                start_kernel(arch, entries, loop!, launch_args, launch_ndrange(loop!, worksize))
             end
         end
     end
 
     return nothing
 end
+
+# (a function of its own, so that `_launch!` has no closure over its variables)
+@inline start_kernel(arch, ::Nothing, loop!, launch_args, ndrange) = loop!(launch_args...; ndrange)
+start_kernel(arch, entries, loop!, launch_args, ndrange) =
+    launch_for_entries(() -> loop!(launch_args...; ndrange), arch, entries, threads_in_a_group(workgroupsize(loop!)))
+
+threads_in_a_group(S::Type{<:StaticSize}) = prod(NDIteration.get(S))
+threads_in_a_group(::Type{NDIteration.DynamicSize}) = nothing      # (a CPU)
 
 """
     registers_of_launch(arch, grid, workspec, kernel!, kernel_args...; workgroup = nothing)
