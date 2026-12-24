@@ -5,8 +5,8 @@ using Oceananigans.Diagnostics: nan_detected, reset_nan_checker!
 using Oceananigans.DistributedComputations: all_reduce, check_field_tags
 using Oceananigans.Fields: set!
 using Oceananigans.OutputWriters: WindowedTimeAverage, TimeFilteredOutput, TimeDerivative, checkpoint_path, load_checkpoint_state
-using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, time_step!, unit_time, update_state!
-using Oceananigans.Utils: PrecedingIterations, schedule_aligned_time_step
+using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, remembers_fields, time_step!, unit_time, update_state!
+using Oceananigans.Utils: IterationInterval, PrecedingIterations, schedule_aligned_time_step
 
 # Simulations are for running
 
@@ -214,6 +214,25 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation, Δt)
     return time_step!(sim)
 end
 
+runs_after_each_step(schedule) = false
+runs_after_each_step(schedule::IterationInterval) = schedule.interval == 1
+
+type_in_code(func::Function) = "typeof($(nameof(func)))"
+type_in_code(func) = nameof(typeof(func))
+
+function forget_after_callback!(model, name, callback)
+    fields_were_written!(model)
+
+    if remembers_fields(model) && runs_after_each_step(callback.schedule)
+        @warn "The callback :$name runs after every time step and may write fields. The results are right, but the model " *
+              "forgets each time what it remembers about its fields to leave out work. If this callback only reads, say so " *
+              "with one line, where its function has a name:\n\n" *
+              "    Oceananigans.TimeSteppers.may_write_fields(::$(type_in_code(callback.func))) = false\n" maxlog=1 _id=Symbol(:may_write_fields_, name)
+    end
+
+    return nothing
+end
+
 """ Step `sim`ulation forward by one time step. """
 function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
 
@@ -249,10 +268,10 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
         diag.schedule(sim.model) && run_diagnostic!(diag, sim.model)
     end
 
-    for callback in values(sim.callbacks)
+    for (name, callback) in pairs(sim.callbacks)
         if callback.callsite isa TimeStepCallsite && callback.schedule(sim.model)
             callback(sim)
-            may_write_fields(callback) && fields_were_written!(sim.model)
+            may_write_fields(callback) && forget_after_callback!(sim.model, name, callback)
         end
     end
 

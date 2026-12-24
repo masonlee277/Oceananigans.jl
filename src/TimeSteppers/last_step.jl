@@ -22,8 +22,23 @@ fields_were_written!(words::LineWords) = forget_lines!(words)
 """
 $(TYPEDSIGNATURES)
 
-Return `false` if a callback that calls `func` only reads the fields of a model. Without a method for `func` it
-may write them.
+Whether `model` remembers something that [`fields_were_written!`](@ref) makes it forget.
+"""
+remembers_fields(model) = false
+
+"""
+$(TYPEDSIGNATURES)
+
+Return `false` if a callback that calls `func` only reads the fields of a model. Nobody has to say so: without a
+method for `func` it may write them, the results are right, and a model that remembers something about its fields
+forgets it after the callback. If that happens after every step, one line keeps the gain, here for a message about
+the progress of a run:
+
+```julia
+progress(simulation) = @info string("Iteration ", iteration(simulation))
+
+Oceananigans.TimeSteppers.may_write_fields(::typeof(progress)) = false
+```
 """
 may_write_fields(func) = true
 
