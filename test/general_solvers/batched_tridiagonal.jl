@@ -514,6 +514,34 @@ struct TestChip end
 Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
     min(232448 ÷ (bytes + 1024), 4 * min(16, 512 ÷ max(8, 8cld(registers, 8))) ÷ cld(width, 32))
 
+# Right-hand sides of which nobody can say how much they load
+struct LooksFirst{U, V}
+    u :: U
+    v :: V
+end
+
+struct ReadsByValue{U, V}
+    u :: U
+    v :: V
+end
+
+struct TakesRoot{U}
+    u :: U
+end
+
+Adapt.@adapt_structure LooksFirst
+Adapt.@adapt_structure ReadsByValue
+Adapt.@adapt_structure TakesRoot
+Solvers.get_coefficient(i, j, k, grid, f::LooksFirst, p, tridiagonal_direction, args...) = @inbounds f.u[i, j, k] > 0 ? f.v[i, j, k] : zero(grid)
+Solvers.get_coefficient(i, j, k, grid, f::ReadsByValue, p, tridiagonal_direction, args...) = @inbounds f.v[i, j, floor(Int, f.u[i, j, k])]
+Solvers.get_coefficient(i, j, k, grid, f::TakesRoot, p, tridiagonal_direction, args...) = @inbounds sqrt(f.u[i, j, k])
+
+# A chip that can have `N` loads on their way at the same time
+struct ChipWithLoads{N} end
+Oceananigans.Architectures.child_architecture(chip::ChipWithLoads) = chip
+Solvers.most_open_loads(::ChipWithLoads{N}) where N = N
+Solvers.most_levels_per_block(::ChipWithLoads, alone) = alone ? 8 : 4
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -614,6 +642,35 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
             @test_throws ArgumentError solve!((a,), solver, a)
             @test_throws ArgumentError solve!(a, solver, (a,))
         end
+    end
+
+    @testset "Levels that a sweep loads at a time" begin
+        grid = RectilinearGrid(CPU(); size = (4, 4, 12), extent = (1, 1, 1))
+        a, b, c, u, v, w = (CenterField(grid) for _ in 1:6)
+        columns(f) = Solvers.TridiagonalColumns(a, b, c, f, nothing, ())
+        sum_of(u, v) = LinearCombinationRHS(u, v, 1.0)
+        loads(f) = Solvers.loads_per_level(CPU(), columns(f), grid)
+
+        # Three coefficients, and what each right-hand side reads. An array that is there twice is loaded once
+        @test loads(u) == 4 && loads((u, v)) == 5 && loads((u, v, w)) == 6
+        @test loads(sum_of(u, v)) == 5 && loads((sum_of(u, v), sum_of(u, w))) == 6
+        @test loads(ZeroField()) == 3
+        # Rows that look at a value before they read another one, that read by a value, or that can't be computed with some numbers
+        @test isnothing(loads(LooksFirst(u, v))) && isnothing(loads(ReadsByValue(u, v))) && isnothing(loads(TakesRoot(u)))
+        # Too few levels to find it out
+        small_grid = RectilinearGrid(CPU(); size = (4, 4, 3), extent = (1, 1, 1))
+        @test isnothing(Solvers.loads_per_level(CPU(), columns(u), small_grid))
+
+        # As many levels as fit, one at least and four at most. Of several systems the one with the most loads counts
+        levels(chip, systems...) = Solvers.levels_per_block(chip, systems, grid)
+        one, two = columns(u), columns((u, v, w))
+        @test levels(CPU(), one) == 4
+        @test [levels(ChipWithLoads{N}(), one) for N in (1, 4, 8, 15, 16, 100)] == [1, 1, 2, 3, 4, 4]
+        @test levels(ChipWithLoads{16}(), two) == levels(ChipWithLoads{16}(), one, two) == 2
+        @test Solvers.levels_per_block(ChipWithLoads{1}(), (one,), small_grid) == 4
+        # Up to eight, where the chip says so, for a sweep that solves for one array and marks nothing
+        @test [Solvers.levels_per_block(ChipWithLoads{N}(), (one,), grid; alone = true) for N in (1, 8, 24, 32, 100)] == [1, 2, 6, 8, 8]
+        @test Solvers.levels_per_block(CPU(), (one,), grid; alone = true) == 4
     end
 
     @testset "Levels of a partial solution in local memory" begin
