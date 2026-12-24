@@ -4,9 +4,12 @@ using KernelAbstractions: KernelAbstractions, @index, @kernel
 using Oceananigans.Architectures: device
 using Oceananigans.TimeSteppers: fields_were_written!, remembers_fields
 using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, line_word, store_line_word!, supports_warp_maximum, warp_maximum,
-                           highest_level, levels_with_any, lowest_level_has, nonzero_bounds_of_levels, nonzero_codes, one_level_up
+                           highest_level, levels_with_any, lowest_level_has, nonzero_bounds_of_levels, nonzero_codes, number_of_levels, one_level_up
 using Oceananigans.Advection: visit_set_levels
 using Random: MersenneTwister
+
+# As "word, level, line, row"
+in_order(words::LineWords{N, level_last}) where {N, level_last} = level_last ? permutedims(Array(words.array), (1, 4, 2, 3)) : Array(words.array)
 
 # A kernel that computes three fields, and leaves the largest numbers of each line for another one
 @kernel function _compute!(fields, new_values, words)
@@ -18,10 +21,10 @@ using Random: MersenneTwister
     store_line_word!(words, Val(2), i, j, k, bounds_of_line(numbers, i))
 end
 
-@testset "Bounds of lines from the kernel that computes a field [$(typeof(arch)), $FT]" for arch in archs, FT in (Float32, Float64)
+@testset "Bounds of lines from the kernel that computes a field [$(typeof(arch)), $FT, level last: $level_last]" for arch in archs, FT in (Float32, Float64), level_last in (false, true)
     grid = RectilinearGrid(arch, FT; size = (96, 8, 12), extent = (1, 1, 1))
     fields, new_fields = ntuple(_ -> CenterField(grid), 3), ntuple(_ -> CenterField(grid), 3)
-    words = LineWords{2}(arch, grid)
+    words = LineWords{2}(arch, grid; level_last)
     @test remembers_fields(words)
     random = MersenneTwister(144)
 
@@ -39,7 +42,7 @@ end
             new_values = ntuple(_ -> random_values(), 3)
             foreach((field, values) -> interior(field) .= on_architecture(arch, values), new_fields, new_values)
             launch!(arch, grid, :xyz, _compute!, fields, new_fields, words; workgroup)
-            array = Array(words.array)
+            array = in_order(words)
             for n in 1:3
                 largest = dropdims(maximum(abs, reshape(new_values[n], 32, 3, 8, 12); dims = 1); dims = 1)
                 bounds = [line_bound(array[2, k, line, j], Val(n), FT) for line in 1:3, j in 1:8, k in 1:12]
@@ -58,13 +61,14 @@ end
     @test all(==(typemax(UInt32)), Array(words.array))
 end
 
-@testset "Halo cells have no words" begin
+@testset "Halo cells have no words [level last: $level_last]" for level_last in (false, true)
     grid = RectilinearGrid(CPU(), size = (64, 2, 4), extent = (1, 1, 1))
-    words = LineWords{1}(CPU(), grid)
+    words = LineWords{1}(CPU(), grid; level_last)
     foreach(line -> store_line_word!(words, Val(1), 32line - 31, 1, 1, UInt32(line)), 1:2)
     @test [line_word(words, Val(1), i, 1, 1) for i in (1, 32, 33, 64)] == [1, 1, 2, 2]
     @test line_word(words, Val(1), 1, 1, 5) == typemax(UInt32)      # the level above the uppermost one
-    six_levels = LineWords{1}(CPU(), grid; levels_above = 6)
+    six_levels = LineWords{1}(CPU(), grid; levels_above = 6, level_last)
+    @test number_of_levels(words) == 5 && number_of_levels(six_levels) == 10
     @test all(line_word(six_levels, Val(1), 64, 2, k) == typemax(UInt32) for k in 5:10)
     for (i, j, k) in ((0, 1, 1), (-3, 1, 1), (65, 1, 1), (1, 0, 1), (1, 3, 1), (1, 1, 0), (1, 1, 6))
         @test_throws BoundsError line_word(words, Val(1), i, j, k)

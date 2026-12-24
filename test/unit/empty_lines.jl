@@ -32,14 +32,14 @@ function random_values(random, FT, size, empty)
     return values
 end
 
-function empty_line_fields(arch, FT)
+function empty_line_fields(arch, FT; level_last = false)
     grid = RectilinearGrid(arch, FT; size = (96, 8, 12), extent = (1, 1, 1))
     fields = (rain = CenterField(grid), air = CenterField(grid), snow = CenterField(grid), speed = CenterField(grid))
-    return grid, fields, EmptyLines(LineWords{2}(arch, grid), Val(2), NOTHING_THERE)      # the first word is that of somebody else
+    return grid, fields, EmptyLines(LineWords{2}(arch, grid; level_last), Val(2), NOTHING_THERE)      # the first word is that of somebody else
 end
 
-@testset "Lines that stay empty aren't stored again [$(typeof(arch)), $FT]" for arch in archs, FT in (Float32, Float64)
-    grid, fields, lines = empty_line_fields(arch, FT)
+@testset "Lines that stay empty aren't stored again [$(typeof(arch)), $FT, level last: $level_last]" for arch in archs, FT in (Float32, Float64), level_last in (false, true)
+    grid, fields, lines = empty_line_fields(arch, FT; level_last)
     leaves_out = supports_empty_lines(arch, grid)
     names, empty_values = keys(NOTHING_THERE), map(FT, NOTHING_THERE)
     new_fields = map(_ -> CenterField(grid), fields)
@@ -60,7 +60,8 @@ end
         end
     end
 
-    book() = Array(lines.words.array)[2, 1:size(grid, 3), :, :]
+    in_order(array) = level_last ? permutedims(array, (1, 4, 2, 3)) : array      # word, level, line, row
+    book() = in_order(Array(lines.words.array))[2, 1:size(grid, 3), :, :]
     answers(book) = map(n -> permutedims((book .>> (n - 1)) .& 1 .== 1, (2, 3, 1)), 1:3)
     is_right(new_values) = all(name -> bits(values_of(fields[name])) == bits(new_values[name]), names) && values_of(fields.air) == new_values.rain .+ 1
 

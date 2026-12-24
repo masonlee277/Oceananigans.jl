@@ -66,7 +66,7 @@ Base.@propagate_inbounds Base.getindex(a::StoresUnlessEmpty, i, j, k) = a.array[
     holds = warp_ballot(x !== a.empty_value) != 0      # `===` compares bits
     held = a.held & a.bit != 0
     (holds | held) && (@inbounds a.array[i, j, k] = x)
-    (holds != held) & a.changes_book && (@inbounds a.words.array[n, k, line_number(i), j] ⊻= a.bit)
+    (holds != held) & a.changes_book && (@inbounds a.words.array[word_index(a.words, n, k, line_number(i), j)...] ⊻= a.bit)
     return a
 end
 
@@ -81,7 +81,7 @@ nothing and gets nothing. Without a book, `fields` comes back as it is. See [`Em
 @inline function leave_out_empty_lines(fields, lines::EmptyLines{E, m}, i, j, k) where {E, m}
     one_line = warp_has_one_line(i)
     held = ifelse(one_line, (@inbounds line_word(lines.words, Val(m), i, j, k)), ANYTHING)
-    one_line || (@inbounds lines.words.array[m, k, line_number(i), j] = ANYTHING)
+    one_line || (@inbounds lines.words.array[word_index(lines.words, m, k, line_number(i), j)...] = ANYTHING)
     changes_book = one_line & ((i - 1) % CELLS_IN_LINE == 0)
     arrays = values(NamedTuple{keys(E)}(fields))
     stores = ntuple(Val(length(E))) do n

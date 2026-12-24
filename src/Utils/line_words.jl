@@ -18,13 +18,14 @@
 #####
 
 """
-    LineWords{N}(arch, grid; levels_above = 1)
+    LineWords{N}(arch, grid; levels_above = 1, level_last = false)
 
 `N` words of 32 bits for each line of 32 cells along x and each level, with one level more than `grid` for the uppermost face.
 A kernel that loads the words of six levels at once needs `levels_above = 6`, so that it can do that at the uppermost face, too (see
 [`nonzero_bounds_of_levels`](@ref)). Nobody writes them, and they say "anything".
-In memory the words of a line and level stand side by side, then come the levels, so that a kernel that goes up the columns
-loads several levels at once.
+In memory the words of a line and level stand side by side. Then come the levels, so that a kernel that goes up the columns
+loads several levels at once, or the lines and rows if the levels come last (`level_last`), which is faster for a kernel that writes
+or asks level by level.
 
 The words of one `LineWords` belong to one launch. Another launch that has something to tell takes a `LineWords` of its own:
 nothing changes for those who read the first one, and neither loads the words of the other.
@@ -42,21 +43,28 @@ line_word(words, Val(2), 64, 1, 3), line_word(words, Val(1), 64, 1, 3) == typema
 (0x00000007, true)
 ```
 """
-struct LineWords{N, A}
-    "word, level, line, row"
+struct LineWords{N, level_last, A}
+    "word, level, line, row; or word, line, row, level (see `word_index`)"
     array :: A
-    LineWords{N}(array::A) where {N, A} = new{N, A}(array)
+    LineWords{N}(array::A; level_last = false) where {N, A} = new{N, level_last, A}(array)
 end
+
+# Where a word lies. Nobody else knows the order
+@inline word_index(::LineWords{<:Any, false}, n, k, line, row) = (n, k, line, row)
+@inline word_index(::LineWords{<:Any, true}, n, k, line, row) = (n, line, row, k)
+number_of_levels(words::LineWords{<:Any, level_last}) where level_last = size(words.array, level_last ? 4 : 2)
 
 const ANYTHING = typemax(UInt32)
 
-function LineWords{N}(arch, grid; levels_above = 1) where N
+function LineWords{N}(arch, grid; levels_above = 1, level_last = false) where N
     Nx, Ny, Nz = size(grid)
     ArrayType = Architectures.array_type(Architectures.child_architecture(arch))
-    return LineWords{N}(fill!(ArrayType{UInt32}(undef, N, Nz + levels_above, cld(Nx, 32), Ny), ANYTHING))
+    lines, levels = (cld(Nx, 32), Ny), Nz + levels_above
+    size_of_array = level_last ? (N, lines..., levels) : (N, levels, lines...)
+    return LineWords{N}(fill!(ArrayType{UInt32}(undef, size_of_array), ANYTHING); level_last)
 end
 
-Adapt.adapt_structure(to, words::LineWords{N}) where N = LineWords{N}(Adapt.adapt(to, words.array))
+Adapt.adapt_structure(to, words::LineWords{N, level_last}) where {N, level_last} = LineWords{N}(Adapt.adapt(to, words.array); level_last)
 Base.summary(::LineWords{N}) where N = string("LineWords with ", N, N == 1 ? " word" : " words", " a line and level")
 Base.show(io::IO, words::LineWords) = print(io, summary(words))
 
@@ -82,7 +90,7 @@ Return the `n`-th word of the line in which cell `i, j, k` lies. Only for cells 
 uppermost one: halo cells have no words, and whoever asks for a neighbor beyond the end of the grid has to know which line that is.
 Without `@inbounds` this is checked.
 """
-Base.@propagate_inbounds line_word(words::LineWords, ::Val{n}, i, j, k) where n = words.array[n, k, line_number(i), j]
+Base.@propagate_inbounds line_word(words::LineWords, ::Val{n}, i, j, k) where n = words.array[word_index(words, n, k, line_number(i), j)...]
 
 """
 $(TYPEDSIGNATURES)
@@ -91,7 +99,7 @@ Store the `n`-th word of the line of cell `i, j, k`. All cells of the line call 
 has to be right for the whole line, or has to have all bits set (see [`bounds_of_line`](@ref)).
 """
 @inline function store_line_word!(words::LineWords, ::Val{n}, i, j, k, word) where n
-    (i - 1) % CELLS_IN_LINE == 0 && (@inbounds words.array[n, k, line_number(i), j] = word)
+    (i - 1) % CELLS_IN_LINE == 0 && (@inbounds words.array[word_index(words, n, k, line_number(i), j)...] = word)
     return nothing
 end
 
