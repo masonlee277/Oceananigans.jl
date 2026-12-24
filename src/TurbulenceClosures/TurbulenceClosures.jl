@@ -83,6 +83,9 @@ Abstract supertype for turbulence closures.
 """
 abstract type AbstractTurbulenceClosure{TimeDiscretization, RequiredHalo} end
 
+# (coefficients, and limits of diffusivities)
+Utils.keeps_its_numbers(::Type{<:AbstractTurbulenceClosure}) = true
+
 # Fallbacks
 validate_closure(closure) = closure
 closure_summary(closure) = summary(closure)

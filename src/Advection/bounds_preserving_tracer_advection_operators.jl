@@ -19,6 +19,8 @@ struct BoundsPreservation{FT, L, Z}
     lines :: Z
 end
 
+Utils.keeps_its_numbers(::Type{<:BoundsPreservation}) = true
+
 # (with keywords, so that no call can take one field for another)
 BoundsPreservation(minimum_value, maximum_value, maximum_courant_number; limiter=nothing, lines=nothing) =
     BoundsPreservation(minimum_value, maximum_value, maximum_courant_number, harmless_distance(maximum_courant_number), limiter, lines)
