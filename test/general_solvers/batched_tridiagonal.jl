@@ -547,7 +547,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
             groups(numbers) = Solvers.groups_beside_each_other(TestChip(), 32, 32 * numbers * sizeof(FT), registers)
             @test 1 ≤ K < Nz - 1 && (Nz - 1 - K) % Solvers.levels_per_block_down(TestChip()) == 0
             @test groups(Nz + fields * K) ≥ 1.25groups(Nz + fields * Nz)
-            @test Nz + fields * K ≥ 0.55Nz * (1 + fields)
+            @test 20(Nz + fields * K) ≥ 11Nz * (1 + fields)      # (55 %, in whole numbers)
         end
     end
 end
