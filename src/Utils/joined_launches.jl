@@ -17,11 +17,16 @@ in the code, and to throw an error for which [`refused_to_join`](@ref) is `true`
 joins_launches(arch) = false
 refused_to_join(arch, err) = false
 
-# The number of a thread's cell in the launch; an access to a cell that belongs to another thread;
+# The number of a thread's cell in the launch, of so many; an access to a cell that belongs to another thread;
 # and whether the thread has stored to an array, which has to be known without running the kernel
-@inline note_position(position::Int32) = nothing
+@inline note_position(position::Int32, cells::Int32) = nothing
 @inline note_other_cell() = nothing
 @inline note_stored(stored::Bool) = nothing
+
+# The number of cells in a direction that the launch doesn't go along, `size`, with its value. The device's compiler may use
+# it, but Julia mustn't see that they are equal: it would fold conditions, and products that came out of a choice would then
+# be fused with sums, unlike in the separate kernels.
+@inline note_size(size::Integer, value) = nothing
 
 # The type that `T` has on the device, for types that carry more to the launch
 device_type(arch, T) = T
@@ -83,7 +88,7 @@ is_memory(::Type{T}) where T = holds_pointer(T) && (T <: AbstractArray || any(F 
 # `known` compares by identity. Numbers get a place each: they can be equal by chance, and not at the next launch.
 function gather!(values, known::IdDict, arch, x::T) where T
     Base.issingletontype(T) && return FromConstant{x}()
-    holds_pointer(T) || return (push!(values, x); length(values))
+    holds_pointer(T) || has_sizes(T) || return (push!(values, x); length(values))
     return get!(known, x) do
         is_memory(T) && return (push!(values, x); length(values))
         FromFields{device_type(arch, T), ntuple(n -> gather!(values, known, arch, getfield(x, n)), fieldcount(T))}()
@@ -91,6 +96,18 @@ function gather!(values, known::IdDict, arch, x::T) where T
 end
 
 gather!(values, known::IdDict, arch, x::Union{Type, Symbol}) = FromConstant{x}()
+
+# Whether the whole numbers in an object of type `T` are sizes. They stay the same for all launches with it.
+holds_sizes(::Type) = false
+has_sizes(::Type{T}) where T = holds_sizes(T) || T isa DataType && isbitstype(T) && any(has_sizes, fieldtypes(T))
+
+# The places in the tuple that hold such sizes
+sizes_in(layout, values) = Int[]
+sizes_in(layouts::Tuple, values) = sort!(union(Int[], map(l -> sizes_in(l, values), layouts)...))
+function sizes_in(::FromFields{T, L}, values) where {T, L}
+    own = holds_sizes(T) ? Int[n for n in L if n isa Int && values[n] isa Integer] : Int[]
+    return union(own, sizes_in(L, values))
+end
 
 place_of(n::Int, tuple) = :($tuple[$n])
 place_of(::FromConstant{X}, tuple) where X = QuoteNode(X)
@@ -124,29 +141,34 @@ struct JoinedKernel{F, L} end
     $(F.instance)(context, $(map(l -> place_of(l, :arguments), L)...))
 end
 
-# `K`: the kernels. `A`: the accuracy of each one's divisions (`join_backends`). `S`: the last indices of the launch. `U`: which values are unstored arrays
-struct JoinedKernels{K, A, S, U} end
+# `K`: the kernels. `A`: the accuracy of each one's divisions (`join_backends`). `S`: the first index of the launch and the number of cells, by direction. `U`: which values are unstored arrays.
+# `N`: which values are sizes that the compiler may know, and what they are
+struct JoinedKernels{K, A, S, U, N} end
+JoinedKernels{K, A, S, U}() where {K, A, S, U} = JoinedKernels{K, A, S, U, ()}()
 
 # KernelAbstractions asks which arguments are never written
 (::JoinedKernels)(::KA.ConstArgs, values) = nothing
 
-@generated function (::JoinedKernels{K, A, S, U})(context, values) where {K, A, S, U}
+@generated function (::JoinedKernels{K, A, S, U, N})(context, values) where {K, A, S, U, N}
     arguments = [n in U ? :(UnstoredArray(values[$n], index)) : :(values[$n]) for n in 1:fieldcount(values)]
     whether_stored = [:(note_stored(arguments[$n].stored)) for n in U]
+    sizes = [:(note_size(values[$n], $(Val(size)))) for (n, size) in N]
     calls = [:(with_accuracy($(kernel.instance), $accuracy, context, arguments)) for (kernel, accuracy) in zip(K.parameters, A)]
 
     return quote
         Base.@_inline_meta
         index = KA.__index_Global_NTuple(context)
-        note_position(linear_position(index, $S))
+        $(sizes...)
+        note_position(linear_position(index, $S), $(prod(last, S) % Int32))
         arguments = ($(arguments...),)
         $([Expr(:block, whether_stored..., call) for call in calls]...)
         return nothing
     end
 end
 
+# (from zero, each number once, also if the launch begins in the halo)
 @inline linear_position(index::NTuple{N, Int}, extent) where N =
-    (N == 1 ? index[1] : index[1] + extent[1] * linear_position(Base.tail(index), Base.tail(extent))) % Int32
+    (index[1] - extent[1][1] + (N == 1 ? 0 : extent[1][2] * linear_position(Base.tail(index), Base.tail(extent)))) % Int32
 
 # The kernels that the compiler refused to join, by type
 const REFUSED_JOINS = Set{DataType}()
@@ -180,7 +202,9 @@ function join_launches(arch, grid, launches, unread)
     all(n -> n isa Int && ndims(values[n]) == length(ranges) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
 
     kernels = Tuple{map((loop!, layout) -> JoinedKernel{typeof(loop!.f), layout}, loops, layouts)...}
-    f = JoinedKernels{kernels, accuracies, map(last, ranges), places}()
+    # (a launch over all cells has their numbers in its type. One over columns goes along the levels itself)
+    sizes = length(ranges) == 3 ? () : Tuple((n, values[n]) for n in sizes_in(layouts, values))
+    f = JoinedKernels{kernels, accuracies, map(range -> (first(range), length(range)), ranges), places, sizes}()
     return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values)
 end
 

@@ -2,8 +2,8 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using InteractiveUtils: code_llvm
 using KernelAbstractions: KernelAbstractions as KA, @index, @kernel
-using Oceananigans.Architectures: device
-using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable,
+using Oceananigans.Architectures: Architectures, device
+using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable, sizes_in,
                           StoredBeside, SumOfArrays
 using Random: MersenneTwister, shuffle
 
@@ -70,7 +70,7 @@ function join_kernels(launches, size; unstored = ())
     layouts = map(((_, args),) -> map(arg -> gather!(values, known, CPU(), arg), args), launches)
     kernels = Tuple{map(((kernel!, _), layout) -> JoinedKernel{typeof(kernel!(device(CPU())).f), layout}, launches, layouts)...}
     accuracies = map(_ -> Val(nothing), launches)
-    return JoinedKernels{kernels, accuracies, size, map(a -> known[a], unstored)}(), Tuple(values), layouts
+    return JoinedKernels{kernels, accuracies, map(n -> (1, n), size), map(a -> known[a], unstored)}(), Tuple(values), layouts
 end
 
 function run_threads(kernel, values, size; seed)
@@ -95,6 +95,27 @@ end
         in_a_struct = gather!(values, known, CPU(), WithNumber(a, 1))
         @test !is_exchangeable(in_a_struct, known[a])
         @test is_exchangeable(in_a_struct, known[b])
+    end
+
+    # A kernel for columns goes along the levels itself, so the compiler has to know how many there are
+    @testset "The sizes of a grid" begin
+        grid = Architectures.convert_to_device(CPU(), RectilinearGrid(CPU(), Float32; size = (6, 5, 4), halo = (3, 2, 1), extent = (1, 1, 1)))
+        known, values = IdDict{Any, Any}(), Any[]
+        layouts = map(arg -> gather!(values, known, CPU(), arg), (grid, 4, (; grid)))
+        @test values[sizes_in(layouts, values)] == [6, 5, 4, 3, 2, 1]
+        # the grid once, and the other number isn't a size
+        @test layouts[1] == only(typeof(layouts[3]).parameters[2])
+        @test !(layouts[2] in sizes_in(layouts, values))
+        @test eval(:(let values = $(Tuple(values)); $(Utils.place_of(layouts[1], :values)); end)) === grid
+        # numbers of other objects can change from launch to launch
+        with_number = gather!(values, known, CPU(), WithNumber(PointerArray(rand(2, 2, 2)), 7))
+        @test isempty(sizes_in(with_number, values))
+    end
+
+    @testset "The number of a cell in the launch" for ranges in ((1:4, 1:3), (-1:2, 0:5, 3:4), (2:2, 1:3), (5:9,))
+        extent = map(range -> (first(range), length(range)), ranges)
+        positions = [Utils.linear_position(Tuple(I), extent) for I in CartesianIndices(ranges)]
+        @test vec(positions) == 0:prod(length, ranges)-1
     end
 
     @testset "Threads in any order" for seed in 1:3

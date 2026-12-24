@@ -297,16 +297,18 @@ UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUC
 # Comments in the assembly. They touch no memory, so that they are in no optimization's way
 note(text, types, parameters) = ("""
     define void @entry($types) alwaysinline {
-        call void asm sideeffect "$text", "$(isempty(types) ? "" : "r")"($parameters) readnone nounwind
+        call void asm sideeffect "$text", "$(join(("r" for _ in eachsplit(types, ','; keepempty=false)), ','))"($parameters) readnone nounwind
         ret void
     }""", "entry")
 
 @eval begin
-    CUDA.@device_override @inline UT.note_position(position::Int32) =
-        Base.llvmcall($(note("// joined launches", "i32", "i32 %0")), Cvoid, Tuple{Int32}, position)
+    CUDA.@device_override @inline UT.note_position(position::Int32, cells::Int32) =
+        Base.llvmcall($(note("// joined launches", "i32, i32", "i32 %0, i32 %1")), Cvoid, Tuple{Int32, Int32}, position, cells)
 
     CUDA.@device_override @inline UT.note_other_cell() =
         Base.llvmcall($(note("// a cell of another thread", "", "")), Cvoid, Tuple{})
+
+    CUDA.@device_override @inline UT.note_size(size::Integer, ::Val{value}) where value = CUDACore.assume(size == value)
 
     CUDA.@device_override @inline UT.note_stored(stored::Bool) =
         Base.llvmcall($(note("// stored", "i32", "i32 %0")), Cvoid, Tuple{Int32}, stored % Int32)

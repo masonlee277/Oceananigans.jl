@@ -118,6 +118,9 @@ domain in (x, y, z).
 
 halo_size(grid, d) = halo_size(grid)[d]
 
+# (a kernel for columns that was joined from several is compiled for them)
+Utils.holds_sizes(::Type{<:AbstractGrid}) = true
+
 @inline Base.size(grid::AbstractGrid, d::Int) = size(grid)[d]
 
 grid_name(grid::AbstractGrid) = nameof(typeof(grid))
