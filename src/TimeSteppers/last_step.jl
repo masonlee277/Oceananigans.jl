@@ -17,6 +17,7 @@ Between two calls of `time_step!(model, Δt)` nobody notices that an array was w
 `parent(model.tracers.c) .= 0`. Call this function afterwards, if `model` remembers something.
 """
 fields_were_written!(model) = nothing
+fields_were_written!(lines::EmptyLines) = (fill!(lines.book, HOLDS_ALL); nothing)
 
 """
 $(TYPEDSIGNATURES)

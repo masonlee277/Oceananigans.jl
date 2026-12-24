@@ -21,6 +21,7 @@ export TabulatedFunction, PreparedInterpolation, prepare_interpolation
 export interpolator, _interpolate
 export ϕ₁, ϕ₂, ϕ₃, ϕ₄, ϕ₅, ϕ₆, ϕ₇, ϕ₈
 export supports_warp_compaction, warp_ballot, atomic_increment!, list_active_warps!, list_workgroup_size
+export EmptyLines, leave_out_empty_lines, supports_empty_lines
 
 using Adapt: Adapt
 using DocStringExtensions: DocStringExtensions
@@ -121,6 +122,7 @@ include("interpolation.jl")
 include("tabulated_function.jl")
 include("getvalue.jl")
 include("warp_compaction.jl")
+include("empty_lines.jl")
 include("gpu_runtime_hooks.jl")
 include("gpu_device_arrays.jl")
 include("gpu_layouts.jl")

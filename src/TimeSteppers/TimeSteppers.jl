@@ -29,7 +29,9 @@ using Oceananigans.Units: Units
 using Oceananigans.Utils: @apply_regionally,
                           AbstractTimeDiscretization,
                           AdaptiveVerticallyImplicitDiscretization,
+                          EmptyLines,
                           ExplicitTimeDiscretization,
+                          HOLDS_ALL,
                           IMEXTimeDiscretization,
                           VerticallyImplicitTimeDiscretization,
                           kernel_time_step, SIGNATURES, TYPEDSIGNATURES
