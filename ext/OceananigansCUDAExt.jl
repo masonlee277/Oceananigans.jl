@@ -2036,4 +2036,10 @@ end
 
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
+# One instruction, `redux.sync`, from the A100 on. It compares integers: the bits of a number that isn't negative have the order of the
+# numbers, and those of NaN are larger than all others. Without its sign, -0.0 is the smallest and not the largest.
+UT.supports_warp_maximum(::CUDAGPU) = true
+CUDA.@device_override @inline UT.warp_maximum(x) = CUDA.CUDACore.KI.sub_group_reduce(max, x)
+CUDA.@device_override @inline UT.warp_maximum(x::Float32) = reinterpret(Float32, CUDA.CUDACore.KI.sub_group_reduce(max, reinterpret(UInt32, abs(x))))
+
 end # module OceananigansCUDAExt
