@@ -50,9 +50,20 @@ end
 
 @inline function Base.setindex!(a::UnstoredArray{T, N}, value, i::Vararg{Integer, N}) where {T, N}
     is_own_cell(a, i) || note_other_cell()
-    a.value = value
+    a.value = as_from_memory(convert(T, value))
     a.stored = true
     return a
+end
+
+# A value as it is after it was stored and loaded: each number in it has been rounded. If a sum in the next kernel could
+# see that the number is a product, the compiler would fuse the two and round only once (`fuse_products!` of GPUCompiler),
+# and the joined kernel would have other bits than the separate ones. No instruction is left of this.
+@inline as_from_memory(x::T) where T <: Base.IEEEFloat = reinterpret(T, reinterpret(Base.uinttype(T), x))
+
+@generated function as_from_memory(x::T) where T
+    isbitstype(T) && fieldcount(T) > 0 || return :x
+    fields = [:(as_from_memory(getfield(x, $n))) for n in 1:fieldcount(T)]
+    return Expr(:block, Expr(:meta, :inline), T <: Tuple ? Expr(:tuple, fields...) : Expr(:new, T, fields...))
 end
 
 #####
