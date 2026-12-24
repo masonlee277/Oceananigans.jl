@@ -342,7 +342,7 @@ end
     return F⁺
 end
 
-@kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
+@accuracy approximate_divisions @kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
     if visit_lines(counts, grid)
         line = line_index(i)
@@ -380,7 +380,7 @@ end
 @inline values_from(values, first, ::Val{N}) where N = ntuple(@inline(n -> @inbounds(values[first + n - 1])), Val(N))
 @inline store_zeros!(θ, i, j, k, grid, ::Val{N}) where N = (ntuple(@inline(n -> (@inbounds θ[i, j, k + oftype(k, n - 1)] = zero(grid); nothing)), Val(N)); nothing)
 
-@kernel function _limit_and_mark!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
+@accuracy approximate @kernel function _limit_and_mark!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
     i, j = @index(Global, NTuple)
     # (levels and blocks are counted in 32 bits, which takes half of the instructions)
     Nz, W, N = Int32(size(grid, 3)), Int32(LEVELS_PER_WORD), Int32(ahead)
@@ -448,7 +448,7 @@ end
     return limit_halo_cell!(i, j, k, grid, Base.tail(limiters), Base.tail(schemes), Base.tail(fields))
 end
 
-@kernel function _limit_halo_cells!(limiters, grid, schemes, fields)
+@accuracy approximate @kernel function _limit_halo_cells!(limiters, grid, schemes, fields)
     n, side, k = @index(Global, NTuple)
     i, j = rim_column(n, side, grid)
     limit_halo_cell!(i, j, k, grid, limiters, schemes, fields)
@@ -476,10 +476,7 @@ is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where
 #####
 
 @inline Utils.kernel_backend(arch, grid, ::typeof(_visit_flux_divergence!)) =
-    Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 64)
-
-@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_mark!), typeof(_limit_halo_cells!)}) =
-    Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
+    Utils.with_kernel_hints(device(arch); dual_scalar_slp = true, maxregs = 64)
 
 """
     with_tracer_lines(scheme, grid)
