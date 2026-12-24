@@ -17,6 +17,7 @@ Between two calls of `time_step!(model, Δt)` nobody notices that an array was w
 `parent(model.tracers.c) .= 0`. Call this function afterwards, if `model` remembers something.
 """
 fields_were_written!(model) = nothing
+fields_were_written!(words::LineWords) = (fill!(words.array, ANYTHING); nothing)
 
 """
 $(TYPEDSIGNATURES)
@@ -24,6 +25,7 @@ $(TYPEDSIGNATURES)
 Whether `model` remembers something that [`fields_were_written!`](@ref) makes it forget.
 """
 remembers_fields(model) = false
+remembers_fields(::LineWords) = true
 
 """
 $(TYPEDSIGNATURES)

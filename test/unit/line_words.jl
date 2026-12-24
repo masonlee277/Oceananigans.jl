@@ -1,0 +1,54 @@
+include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
+
+using KernelAbstractions: @index, @kernel
+using Oceananigans.TimeSteppers: fields_were_written!, remembers_fields
+using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, store_line_word!, supports_warp_maximum
+using Random: MersenneTwister
+
+# A kernel that computes three fields, and leaves the largest numbers of each line for another one
+@kernel function _compute!(fields, new_values, words)
+    i, j, k = @index(Global, NTuple)
+    numbers = map(new -> @inbounds(new[i, j, k]), new_values)
+    for n in 1:3
+        @inbounds fields[n][i, j, k] = numbers[n]
+    end
+    store_line_word!(words, Val(2), i, j, k, bounds_of_line(numbers, i))
+end
+
+@testset "Bounds of lines from the kernel that computes a field [$(typeof(arch)), $FT]" for arch in archs, FT in (Float32, Float64)
+    grid = RectilinearGrid(arch, FT; size = (96, 8, 12), extent = (1, 1, 1))
+    fields, new_fields = ntuple(_ -> CenterField(grid), 3), ntuple(_ -> CenterField(grid), 3)
+    words = LineWords{2}(arch, grid)
+    @test remembers_fields(words)
+    random = MersenneTwister(144)
+
+    # A few numbers of all sizes and signs in half of the lines, so that the largest one can be anywhere in a line
+    function random_values()
+        values = zeros(FT, size(grid))
+        for k in 1:12, j in 1:8, line in 1:3, _ in 1:rand(random, (0, 0, 1, 3))
+            values[32line - rand(random, 0:31), j, k] = rand(random, (-1, 1)) * FT(10)^rand(random, -3:2) * rand(random, FT)
+        end
+        return values
+    end
+
+    for workgroup in (nothing, Val((32, 4)), Val((32, 1)), Val((8, 4)), Val((16, 2)), Val((48, 2)))
+        for _ in 1:3
+            new_values = ntuple(_ -> random_values(), 3)
+            foreach((field, values) -> interior(field) .= on_architecture(arch, values), new_fields, new_values)
+            launch!(arch, grid, :xyz, _compute!, fields, new_fields, words; workgroup)
+            array = Array(words.array)
+            for n in 1:3
+                largest = dropdims(maximum(abs, reshape(new_values[n], 32, 3, 8, 12); dims = 1); dims = 1)
+                bounds = [line_bound(array[2, k, line, j], Val(n), FT) for line in 1:3, j in 1:8, k in 1:12]
+                @test all(bounds .>= largest)      # in groups of any shape
+                codes = [(array[2, k, line, j] >> 6(n - 1)) & 0x3f for line in 1:3, j in 1:8, k in 1:12]
+                supports_warp_maximum(architecture(grid)) && workgroup in (Val((32, 4)), Val((32, 1))) && @test codes == bound_code.(largest)
+            end
+            @test all(==(typemax(UInt32)), array[1, :, :, :])        # the word of somebody else
+            @test all(==(typemax(UInt32)), array[:, 13, :, :])       # and the uppermost faces, which this kernel doesn't compute
+        end
+    end
+
+    fields_were_written!(words)
+    @test all(==(typemax(UInt32)), Array(words.array))
+end
