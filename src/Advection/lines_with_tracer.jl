@@ -276,6 +276,16 @@ const MOST_LINES = 75        # percent
     return state
 end
 
+# The same for bits that somebody has made from a few levels, the lowest bit for the one above `k₀`. (`f` must not capture a variable that
+# is assigned again, or it can't be compiled for a GPU.)
+@inline function visit_set_levels(f::F, state, bits, k₀) where F
+    while bits != 0
+        state = f(k₀ + trailing_zeros(bits) % Int32 + Int32(1), state)
+        bits &= bits - one(bits)
+    end
+    return state
+end
+
 # All values of a level are loaded before anything is computed, so that a warp waits for them once. From here on, `c` is
 # only asked for what an extrapolation at a wall needs.
 @inline values_along(c, i, j, k, dir, c₀) =

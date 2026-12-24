@@ -20,7 +20,8 @@
 """
     LineWords{N}(arch, grid)
 
-`N` words of 32 bits for each line of 32 cells along x and each level, with one level more than `grid` for the uppermost face.
+`N` words of 32 bits for each line of 32 cells along x and each level, with one level more than `grid` for the uppermost face, and five more
+that always say "anything", so that a kernel can load the words of six levels at once also there (see [`nonzero_bounds_of_levels`](@ref)).
 In memory the words of a line and level stand side by side, then come the levels, so that a kernel that goes up the columns
 loads several levels at once.
 
@@ -51,7 +52,7 @@ const ANYTHING = typemax(UInt32)
 function LineWords{N}(arch, grid) where N
     Nx, Ny, Nz = size(grid)
     ArrayType = Architectures.array_type(Architectures.child_architecture(arch))
-    return LineWords{N}(fill!(ArrayType{UInt32}(undef, N, Nz + 1, cld(Nx, 32), Ny), ANYTHING))
+    return LineWords{N}(fill!(ArrayType{UInt32}(undef, N, Nz + BOUND_BITS, cld(Nx, 32), Ny), ANYTHING))
 end
 
 Adapt.adapt_structure(to, words::LineWords{N}) where N = LineWords{N}(Adapt.adapt(to, words.array))
@@ -159,3 +160,48 @@ Return the bound of the `n`-th number in a `word` of [`bounds_of_line`](@ref) or
 @inline line_bound(word, numbers::Tuple, FT = Float32) = bound_from_code(reduce(max, map(n -> line_code(word, n), numbers)), FT)
 
 @inline line_code(word, ::Val{n}) where n = (word >> (BOUND_BITS * (n - 1))) & LARGEST_CODE
+
+#####
+##### Which levels of a line have anything to do?
+#####
+##### A kernel that goes up its columns can ask that for several levels at once. A code has as many bits as levels are asked together, so
+##### the answers of six levels fit where the codes of one were: bit `l` of code `n` says whether bound `n` of level `l` isn't zero.
+#####
+
+@inline lowest_bits(::Val{M}) where M = reduce(|, ntuple(n -> (@inline; one(UInt32) << (BOUND_BITS * (n - 1))), Val(M)))
+
+# The highest bit of each of the first `M` codes, set if the code isn't zero
+@inline function nonzero_codes(word, M::Val)
+    highest = lowest_bits(M) << (BOUND_BITS - 1)
+    others = highest - lowest_bits(M)
+    return (((word & others) + others) | word) & highest
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Return which of the first `M` bounds in the `words` of six levels, from the bottom to the top, aren't zero. Ask the answer with
+[`lowest_level_has`](@ref) and [`levels_with_any`](@ref). Whoever loads words above the uppermost face leaves out the levels that the grid
+doesn't have.
+"""
+@inline nonzero_bounds_of_levels(words::NTuple{BOUND_BITS, Any}, M::Val) =
+    reduce(|, ntuple(l -> (@inline; nonzero_codes(@inbounds(words[l]), M) >> (BOUND_BITS - l)), Val(BOUND_BITS)))
+
+"""
+$(TYPEDSIGNATURES)
+
+Whether bound `n` isn't zero at the lowest of the `levels` that [`nonzero_bounds_of_levels`](@ref) returned. `levels >> l` begins `l` levels higher.
+"""
+@inline lowest_level_has(levels, ::Val{n}) where n = levels & (one(UInt32) << (BOUND_BITS * (n - 1))) != 0
+
+"""
+$(TYPEDSIGNATURES)
+
+Return one bit for each of six levels, the lowest one first: isn't any of its first `M` bounds zero?
+"""
+@inline levels_with_any(levels, ::Val{M}) where M = reduce(|, ntuple(n -> (@inline; levels >> (BOUND_BITS * (n - 1))), Val(M))) & LARGEST_CODE
+
+# What is at the upper face of a level is at the lower face of the next one: the answers moved up by a level, and that of the highest
+# level, which belongs to the lowest one of the next six
+@inline one_level_up(levels, M::Val) = (levels & ~(lowest_bits(M) << (BOUND_BITS - 1))) << 1
+@inline highest_level(levels, M::Val) = (levels >> (BOUND_BITS - 1)) & lowest_bits(M)
