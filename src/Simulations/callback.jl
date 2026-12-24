@@ -42,6 +42,9 @@ finalize!(callback::Callback, sim) = finalize!(callback.func, sim)
 Oceananigans.initialize!(func, sim) = nothing
 finalize!(func, sim) = nothing
 
+TimeSteppers.may_write_fields(callback::Callback) = TimeSteppers.may_write_fields(callback.func)
+TimeSteppers.may_write_fields(::Union{TimeDerivative, WindowedTimeAverage}) = false
+
 """
 $(SIGNATURES)
 
