@@ -1990,6 +1990,7 @@ end
         store_line_word!(falls, Val(1), 40, 2, 6, 0x00000007)
         @test line_word(falls, Val(1), 40, 2, 6) == typemax(UInt32)
         @test line_word(falls, Val(1), 40, 2, 5) == 521
+        @test Oceananigans.TimeSteppers.remembers_fields(falls)
         Oceananigans.TimeSteppers.fields_were_written!(falls)
         @test all(==(typemax(UInt32)), falls.array)
     end

@@ -25,6 +25,7 @@ $(TYPEDSIGNATURES)
 Whether `model` remembers something that [`fields_were_written!`](@ref) makes it forget.
 """
 remembers_fields(model) = false
+remembers_fields(::LineWords) = true
 
 """
 $(TYPEDSIGNATURES)
