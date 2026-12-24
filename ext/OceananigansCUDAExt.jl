@@ -48,6 +48,7 @@ const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 function __init__()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
+    !precompiling && UT.switched_on("F148") && @eval fills_places() = true
     !precompiling && (UT.switched_off("F99") || UT.switched_off("F116") || GD.gpu_layout_mode() !== :aligned_pitched) &&
         @eval @inline UT.line_start(::CUDABackend) = nothing
     if CUDA.functional()
@@ -89,6 +90,8 @@ end
 SO.splits_scratch(::CUDAGPU) =
     !UT.switched_off("F137") && (CUDA.capability(CUDA.device()) == v"9.0" || UT.switched_on("F137"))
 
+SO.tries_one_more_group(::CUDAGPU) = UT.switched_on("F140f")
+
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
 function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)) # all that a processor has
@@ -97,8 +100,11 @@ function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     return min(by_memory, warps ÷ cld(width, 32))
 end
 
+UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args) =
+    (kernel = compiled_kernel(loop!, ndrange, launch_args); isnothing(kernel) ? nothing : Int(CUDA.registers(kernel)))
+
 # As `launch_kernel` of KernelAbstractions, up to the launch
-function UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
+function compiled_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
     device_backend, sizes_loop = backend(loop!), KernelAbstractions.sizes_only(loop!)
     skip, ndrange, workgroup, iterspace = KernelAbstractions.launch_setup(sizes_loop, ndrange, nothing)
     skip && return nothing
@@ -114,7 +120,7 @@ function UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_ar
                   first(KernelAbstractions.expect_coverage(device_backend, mode, range, iterspace, false, Val(1)))
         kernel = KernelAbstractions.kernel_function_converted(device_backend, loop!.f, covered ? KernelAbstractions.without_bounds_check(types) : types,
                                                               types, context, arguments; KernelAbstractions.compiler_options(loop!)...)
-        return Int(CUDA.registers(kernel.kern.kernel))
+        return kernel.kern.kernel
     finally
         KernelAbstractions.release_converted_state(device_backend, state)
     end
@@ -270,6 +276,24 @@ function row_workgroup(widths, Wx, Wy, Wz...)
 end
 
 row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
+
+# The place of a warp is free again only when all warps of its group have ended, so in groups of 8 warps some places are always empty.
+# Groups of two rows fill them. Listing `F148` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts turns that on.
+# A kernel whose groups go up the columns keeps its 8 rows: it runs for long, and its rows share what they load on each level.
+fills_places() = false
+const CellGroups = Union{StaticSize{(32, 8)}, StaticSize{(16, 16)}}
+
+@inline UT.choose_group_rows(loop!::Kernel{<:CUDABackend, <:CellGroups}, worksize::StaticSize, device_args, ndrange_of) =
+    fills_places() && length(NDIteration.get(worksize)) == 3 ? with_small_groups(loop!, worksize, device_args, ndrange_of) : loop!
+
+function with_small_groups(loop!::Kernel{B, StaticSize{S}, N, F}, worksize, device_args, ndrange_of) where {B, S, N, F}
+    small_loop! = Kernel{B, StaticSize{(S[1], 64 ÷ S[1])}, N, F}(backend(loop!), loop!.f)
+    launch_args = map(arg -> UT.specialize_for_launch(arg, KernelAbstractions.workgroupsize(small_loop!), worksize), device_args)
+    kernel = compiled_kernel(small_loop!, ndrange_of(small_loop!, worksize), launch_args)
+    return isnothing(kernel) || goes_up_columns(kernel) ? loop! : small_loop!
+end
+
+goes_up_columns(kernel) = isdefined(CUDA.CUDACore, :GOES_UP_COLUMNS) && kernel.levels_in_use & CUDA.CUDACore.GOES_UP_COLUMNS != 0
 
 @inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(row_workgroup((32,), grid_size...))
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:yz}) = StaticSize(UT.heuristic_workgroup(grid_size...))
@@ -634,7 +658,17 @@ const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL) :
                                                     (; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL)
 
-record_cuda_graph(f) = UT.record_graph(f, body -> CUDA.capture(body; CUDA_CAPTURE_OPTIONS..., throw_error = false), is_cuda_capture_error)
+# In a recorded step a launch waits only for those that it shares memory with, if one of both writes it. The others run
+# beside each other: when the last blocks of a launch leave room, the next one begins. Listing `F154` in the environment
+# variable `AEOLUS_INFRA_ENABLE` turns it on.
+needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154")
+
+function record_cuda_graph(f)
+    options = needed_edges_only() ? merge(CUDA_CAPTURE_OPTIONS, (; needed_edges = true)) : CUDA_CAPTURE_OPTIONS
+    graph = UT.record_graph(f, body -> CUDA.capture(body; options..., throw_error = false), is_cuda_capture_error)
+    isnothing(graph) || !haskey(options, :needed_edges) || UT.report_graph!(graph.report)
+    return graph
+end
 
 function UT.capture_graph(::CUDAGPU, f)
     graph = record_cuda_graph(f)

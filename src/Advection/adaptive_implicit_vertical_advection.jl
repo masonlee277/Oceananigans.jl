@@ -28,6 +28,16 @@ const AVID = AdaptiveVerticallyImplicitDiscretization
     return ifelse(α > td.cfl, td.cfl / α, one(α))
 end
 
+"""
+    exceeds_explicit_limit(w, Δz⁻¹, td)
+
+Whether a part of the vertical velocity `w` may be implicit. Where this is `false` at each face of a column, implicit vertical advection
+adds nothing to its tridiagonal system. It asks for the ratio that `explicit_velocity_scale_scalar` compares with the limit, not for the
+scale, which comes from a division. `NaN` counts as implicit.
+"""
+@inline exceeds_explicit_limit(w, Δz⁻¹, td) = true
+@inline exceeds_explicit_limit(w, Δz⁻¹, td::AVID) = !(abs(w) * _unwrap_for_gpu(td.Δt) * Δz⁻¹ ≤ td.cfl)
+
 # Scale factor: min(1, cfl * Δz / (|w| * Δt))
 # When |w| * Δt / Δz ≤ cfl: scale = 1 (fully explicit)
 # When |w| * Δt / Δz > cfl: scale = cfl * Δz / (|w| * Δt) < 1

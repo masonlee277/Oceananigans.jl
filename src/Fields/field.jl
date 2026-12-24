@@ -7,7 +7,7 @@ using Oceananigans.BoundaryConditions: AbstractBoundaryConditionClassification, 
                                        validate_boundary_condition_topology
 using Oceananigans.Grids: default_indices, halo_size, index_range_contains, interior_parent_indices, offset_data,
                           parent_index_range, validate_indices
-using Oceananigans.Utils: @apply_regionally, getregion, switched_off
+using Oceananigans.Utils: @apply_regionally, active_data, getregion, switched_off
 
 using Base: @propagate_inbounds
 using GPUArraysCore: @allowscalar, AbstractGPUArray
@@ -1101,7 +1101,7 @@ Grids.nodes(f::Field; kwargs...) = nodes(f.grid, instantiated_location(f)...; in
 # makes JLD2 reconstruct a *new* device array on read, doubling GPU memory at pickup and
 # OOMing for large fields. `parent` keeps the same indexing as `restored`'s parent below.
 function Oceananigans.prognostic_state(field::Field)
-    return (; data = on_architecture(CPU(), parent(field)),
+    return (; data = active_data(on_architecture(CPU(), parent(field))),
               boundary_conditions = prognostic_state(field.boundary_conditions))
 end
 
