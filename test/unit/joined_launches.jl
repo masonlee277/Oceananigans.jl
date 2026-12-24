@@ -40,6 +40,9 @@ Base.size(a::PointerArray) = a.size
 Base.getindex(a::PointerArray{T, N}, i::Vararg{Integer, N}) where {T, N} = unsafe_load(a.pointer, LinearIndices(a.size)[i...])
 Base.setindex!(a::PointerArray{T, N}, x, i::Vararg{Integer, N}) where {T, N} = (unsafe_store!(a.pointer, x, LinearIndices(a.size)[i...]); a)
 
+# What an operation computes from two arrays
+sum_of_two(i, j, k, grid, a, b) = a[i, j, k] + b[i, j, k]
+
 struct WithNumber{A}
     array :: A
     number :: Int
@@ -95,6 +98,18 @@ end
         in_a_struct = gather!(values, known, CPU(), WithNumber(a, 1))
         @test !is_exchangeable(in_a_struct, known[a])
         @test is_exchangeable(in_a_struct, known[b])
+    end
+
+    @testset "The arrays that an operation reads" begin
+        a, b = (rand(2, 2, 2) for _ in 1:2)
+        pa, pb = PointerArray(a), PointerArray(b)
+        operation = KernelFunctionOperation{Center, Center, Center}(sum_of_two, nothing, (pa, pb), Float64)
+        values, known = Any[], IdDict()
+        places = map(arg -> gather!(values, known, CPU(), arg), (pb, operation, pa))
+        @test length(values) == 2      # (each array once, and the operation isn't a third one)
+        rebuilt = Core.eval(@__MODULE__, :(let arguments = $(Tuple(values)); $(Utils.place_of(places[2], :arguments)) end))
+        @test rebuilt === operation
+        @test GC.@preserve a b rebuilt[1, 2, 1] == a[1, 2, 1] + b[1, 2, 1]
     end
 
     @testset "Threads in any order" for seed in 1:3
