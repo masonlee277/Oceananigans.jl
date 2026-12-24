@@ -291,7 +291,7 @@ NaN afterwards, to find out who needs them after all.)
   from 1 to `Nz + 1` whether it may be another number than zero there. The columns where it is are solved a second time.
 
 A level is finished `window` levels behind the elimination, if the solution doesn't depend on what is above within `±limit`. `limit` has to be
-zero or a power of two, and any of these is right: a column with values beyond it is solved a second time.
+zero or a power of two from 1 on, and any of these is right: a column with values beyond it is solved a second time.
 """
 function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), divisors = no_divisors, arguments::Tuple = (),
                         simpler = identity, differs = never_differs, question::Tuple = (), limit = SOLUTION_INTERVAL[], window = 4, hints = registers_of_march,
@@ -300,7 +300,7 @@ function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tupl
         throw(ArgumentError("There have to be as many ratios as solutions, and as many quotients or none."))
     (simpler === identity) == (differs === never_differs) ||
         throw(ArgumentError("`simpler` systems need the question `differs`, and the other way round."))
-    iszero(limit) || ispow2(limit) || throw(ArgumentError("`limit` has to be zero or a power of two, and is $limit."))
+    iszero(limit) || limit >= 1 && ispow2(limit) || throw(ArgumentError("`limit` has to be zero or a power of two from 1 on, and is $limit."))
     can_march_columns(ϕ, systems, grid; ratios, quotients, window) ||
         throw(ArgumentError("These systems can't be solved in one march, see `can_march_columns`."))
     expectation = Expectation(convert(Float32, limit), steps)
