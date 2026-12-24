@@ -185,6 +185,11 @@ if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :alias_pointer_offset)
     end
 end
 
+# A grid has the same size in all launches, so kernels are compiled for it (where the compiler has the pass for it)
+if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :constant_fields)
+    CUDA.CUDACore.constant_fields(::Type{<:Union{GD.RectilinearGrid, GD.LatitudeLongitudeGrid, GD.OrthogonalSphericalShellGrid}}) = (:Nx, :Ny, :Nz, :Hx, :Hy, :Hz)
+end
+
 # Page-locked host memory whose device pointer is also a valid host pointer, for MPI without CUDA support
 DC.host_mapped_zeros(::CUDAGPU, FT, dims...) = fill!(CuArray{FT, length(dims), CUDA.HostMemory}(undef, dims...), zero(FT))
 
