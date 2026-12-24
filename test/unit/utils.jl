@@ -63,10 +63,11 @@ end
 end
 
 # the lengths of two lists that are visited by turns, as steps of two models
-function visit_lists!(cache, arch, grid, lists, lengths)
+function visit_lists!(cache, arch, grid, lists, lengths; collect_garbage = false)
     for (visited, groups, list, entries) in lists, n in lengths
         foreach(a -> fill!(a, 0), (visited, groups))
         fill!(entries, n)
+        collect_garbage && GC.gc(true)      # (a recorded graph has to keep all that it needs)
         execute_captured!(cache, arch, visited) do
             launch!(arch, grid, KernelParameters(size(list), (0,)), _visit_list!, visited, groups, list, entries; entries)
         end
@@ -1455,7 +1456,7 @@ end
             two_lists = (new_list(), new_list())
             cache = GraphCache(1)
             foreach(_ -> visit_lists!(cache, arch, grid, two_lists, lengths), 1:2)
-            visit_lists!(GraphCache(1), arch, grid, two_lists, lengths)      # as after a restart
+            visit_lists!(GraphCache(1), arch, grid, two_lists, lengths; collect_garbage = true)      # as after a restart
             @test isempty(cache.uncapturable) && length(cache) == (supports_graphs(arch) ? 1 : 0)
         end
 
