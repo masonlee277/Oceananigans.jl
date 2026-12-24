@@ -25,6 +25,15 @@ step is captured as a graph.
 compress_memory!(arch, x) = nothing
 
 """
+    smooth_storage(x)
+
+The arrays of `x` whose neighbors in x have nearly the same value, or are zero, for [`compress_memory!`](@ref). Each type that has such
+arrays names them with a method beside its definition, so that nobody keeps a list of the arrays of others. Nothing for all other types.
+"""
+smooth_storage(x) = ()
+smooth_storage(x::Union{Tuple, NamedTuple}) = map(smooth_storage, values(x))
+
+"""
     abstract type DeviceRuntimeObject
 
 Supertype of objects through which a model controls its device, such as streams and contexts.

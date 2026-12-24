@@ -960,3 +960,12 @@ end
         end
     end
 end
+
+@testset "Limiters are smooth storage" begin
+    grid = RectilinearGrid(CPU(); size = (8, 8, 8), extent = (1, 1, 1), halo = (4, 4, 4))
+    limited = Oceananigans.Advection.materialize_advection(WENO(order = 5, bounds = (0, 1)), grid)
+    storage = Oceananigans.Utils.smooth_storage
+    @test storage(limited) === (limited.bounds.limiter,)
+    @test storage(WENO(order = 5)) === storage(Centered()) === storage(nothing) === storage(1) === ()
+    @test storage((; a = limited, b = (Centered(), limited))) === ((limited.bounds.limiter,), ((), (limited.bounds.limiter,)))
+end
