@@ -432,6 +432,9 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
             @test local_sweep_reproduces_solve(arch, FT, 9, 5, Nz, num_rhs)
         end
         @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
+        for FT in float_types, Nz in (2, 8, 9, 10, 17, 100, 101), num_rhs in (1, 2)
+            @test local_sweep_reproduces_solve(arch, FT, 9, 5, Nz, num_rhs; levels_per_block = 8)
+        end
         @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
 
         # `K` is such that whole blocks of `D` levels are left for the arrays of the solution
