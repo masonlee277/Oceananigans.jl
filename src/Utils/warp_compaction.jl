@@ -45,7 +45,7 @@ supports_warp_maximum(arch) = false
 """
 $(TYPEDSIGNATURES)
 
-Return the largest `x` of the warp, or NaN if one is NaN. `x` must not be negative. On CPU, returns `x`.
+Return the largest `x` of the warp, or NaN if one is NaN. `x` must not be negative, and `-0.0` counts as zero. On CPU, returns `x`.
 On GPU, all 32 lanes of the warp must reach `warp_maximum` uniformly, as for [`warp_ballot`](@ref).
 
 ```jldoctest

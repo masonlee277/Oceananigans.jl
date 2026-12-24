@@ -1,8 +1,9 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
-using KernelAbstractions: @index, @kernel
+using KernelAbstractions: KernelAbstractions, @index, @kernel
+using Oceananigans.Architectures: device
 using Oceananigans.TimeSteppers: fields_were_written!, remembers_fields
-using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, store_line_word!, supports_warp_maximum
+using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, line_word, store_line_word!, supports_warp_maximum, warp_maximum
 using Random: MersenneTwister
 
 # A kernel that computes three fields, and leaves the largest numbers of each line for another one
@@ -51,4 +52,25 @@ end
 
     fields_were_written!(words)
     @test all(==(typemax(UInt32)), Array(words.array))
+end
+
+@testset "Halo cells have no words" begin
+    grid = RectilinearGrid(CPU(), size = (64, 2, 4), extent = (1, 1, 1))
+    words = LineWords{1}(CPU(), grid)
+    foreach(line -> store_line_word!(words, Val(1), 32line - 31, 1, 1, UInt32(line)), 1:2)
+    @test [line_word(words, Val(1), i, 1, 1) for i in (1, 32, 33, 64)] == [1, 1, 2, 2]
+    @test line_word(words, Val(1), 1, 1, 5) == typemax(UInt32)      # the level above the uppermost one
+    for (i, j, k) in ((0, 1, 1), (-3, 1, 1), (65, 1, 1), (1, 0, 1), (1, 3, 1), (1, 1, 0), (1, 1, 6))
+        @test_throws BoundsError line_word(words, Val(1), i, j, k)
+    end
+end
+
+@kernel _store_largest!(largest, x) = (i = @index(Global); @inbounds largest[i] = warp_maximum(x[i]))
+
+@testset "The largest number of a warp with a zero of the other sign [$(typeof(arch))]" for arch in archs
+    x = on_architecture(arch, Float32[isodd(n) ? -0.0 : n for n in 1:32])
+    largest = on_architecture(arch, zeros(Float32, 32))
+    _store_largest!(device(arch), 32)(largest, x; ndrange = 32)
+    KernelAbstractions.synchronize(device(arch))
+    @test Array(largest) == (supports_warp_maximum(arch) ? fill(32f0, 32) : Array(x))
 end

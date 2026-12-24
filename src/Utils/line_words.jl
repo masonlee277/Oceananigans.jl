@@ -13,6 +13,8 @@
 #####     until that kernel runs again.
 #####   * A warp knows the values of a line only if it has exactly the cells of this line. Its kernel asks `warp_has_one_line`, and
 #####     stores all bits where the answer is no: in groups of another shape, and wherever there are no warps.
+#####   * Only the first cell of a line stores. So that kernel has to run for the first cell of every line each time. A list of
+#####     cells that changes would leave old words behind.
 #####
 
 """
@@ -58,7 +60,7 @@ Base.show(io::IO, words::LineWords) = print(io, summary(words))
 
 const CELLS_IN_LINE = 32
 
-@inline line_number(i) = (i - 1) ÷ CELLS_IN_LINE + 1
+@inline line_number(i) = fld(i - 1, CELLS_IN_LINE) + 1      # (a halo cell on the left is in line 0, not in line 1)
 
 """
 $(TYPEDSIGNATURES)
@@ -74,9 +76,11 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Return the `n`-th word of the line in which cell `i, j, k` lies.
+Return the `n`-th word of the line in which cell `i, j, k` lies. Only for cells of the interior, and for the level above the
+uppermost one: halo cells have no words, and whoever asks for a neighbor beyond the end of the grid has to know which line that is.
+Without `@inbounds` this is checked.
 """
-@inline line_word(words::LineWords, ::Val{n}, i, j, k) where n = @inbounds words.array[n, k, line_number(i), j]
+Base.@propagate_inbounds line_word(words::LineWords, ::Val{n}, i, j, k) where n = words.array[n, k, line_number(i), j]
 
 """
 $(TYPEDSIGNATURES)
