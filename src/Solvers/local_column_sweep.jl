@@ -81,14 +81,13 @@ local_scratch_size(arch) = 0
 # The most levels that a sweep loads at a time. `alone`: it solves for one array and marks nothing. On a Tesla T4, 4 are faster than 2 or 8.
 most_levels_per_block(arch, alone) = 4
 
-# How many loads a group of lanes can have on their way at the same time, `nothing` where nobody has measured it
+# An experiment: with how many loads on their way a group of lanes doesn't start more, `nothing` for no limit
 most_open_loads(arch) = nothing
 
 """
     levels_per_block(arch, systems, grid; alone = false)
 
-How many levels a sweep of `systems` loads at a time: as many as `arch` can have on their way together, at most `most_levels_per_block`.
-With more than that a sweep stands still until the first loads are back, and then waits for the last ones: two waits in place of one.
+How many levels a sweep of `systems` loads at a time: `most_levels_per_block`, or fewer where `arch` has a limit for `most_open_loads`.
 """
 function levels_per_block(arch, systems, grid; alone = false)
     most = most_levels_per_block(child_architecture(arch), alone)
