@@ -523,7 +523,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
 
     @testset "Levels of a partial solution in local memory" begin
         column_of(FT, Nz) = RectilinearGrid(CPU(), FT; size=Nz, z=(0, 1), topology=(Flat, Flat, Bounded))
-        levels(FT, Nz, fields, registers = 0) = Solvers.levels_in_local_memory(TestChip(), column_of(FT, Nz), 32, fields, registers)
+        levels(FT, Nz, fields, registers = 0; options...) = Solvers.levels_in_local_memory(TestChip(), column_of(FT, Nz), 32, fields, registers; options...)
         @test isnothing(Solvers.levels_in_local_memory(CPU(), column_of(Float32, 100), 32, 1))
 
         # 12 groups in place of 8, and 5 in place of 3
@@ -537,8 +537,12 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         # 32 groups in place of 31 aren't worth it
         @test isnothing(levels(Float32, 10, 4))
 
-        for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200)
-            K = levels(FT, Nz, fields, registers)
+        # one group more, where it is a quarter more: 5 in place of 4 for five arrays, and nothing else than before for up to four
+        @test levels(Float32, 100, 5) == 67 && levels(Float32, 100, 5; one_more = true) == 51
+        @test all(levels(Float32, 100, fields, registers; one_more = true) === levels(Float32, 100, fields, registers) for fields in 1:4, registers in (0, 100, 168, 200))
+
+        for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200), one_more in (false, true)
+            K = levels(FT, Nz, fields, registers; one_more)
             isnothing(K) && continue
             groups(numbers) = Solvers.groups_beside_each_other(TestChip(), 32, 32 * numbers * sizeof(FT), registers)
             @test 1 ≤ K < Nz - 1 && (Nz - 1 - K) % Solvers.levels_per_block_down(TestChip()) == 0

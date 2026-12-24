@@ -114,8 +114,11 @@ columns run beside each other than with all of them there. `nothing` if there wo
 About two thirds of a column's numbers stay, at least 55 % where only whole blocks can go, and there have to be a quarter more groups. In
 times of an H100 with 100 levels, sending a third away paid, with 12 in place of 8 groups for one array and 5 in place of 3 for four, and
 sending 45 % away lost some of it again: each of these numbers is stored to and loaded from global memory once more.
+
+With `one_more`, there is one group more than that, if this is a quarter more again and 55 % of the numbers still stay. With 100 levels on an
+H100 that changes five and six arrays only: 5 groups in place of 4, and 4 in place of 3.
 """
-function levels_in_local_memory(arch, grid, width, fields, registers = 0)
+function levels_in_local_memory(arch, grid, width, fields, registers = 0; one_more = tries_one_more_group(arch))
     FT, Nz, D = eltype(grid), size(grid, 3), levels_per_block_down(arch)
     groups(numbers) = groups_beside_each_other(arch, width, width * numbers * sizeof(FT), registers)
     all_numbers = Nz * (1 + fields)
@@ -124,13 +127,20 @@ function levels_in_local_memory(arch, grid, width, fields, registers = 0)
     most = groups(cld(2all_numbers, 3))
     4most ≥ 5groups_with_all || return nothing
     # whole blocks go away, so the sweep needs no other loop for what is left of one
-    for K = (Nz - 1 - D):-D:1
-        numbers = Nz + fields * K
-        20numbers < 11all_numbers && break
-        groups(numbers) ≥ most && return K
+    function most_levels(wanted)
+        for K = (Nz - 1 - D):-D:1
+            numbers = Nz + fields * K
+            20numbers < 11all_numbers && break
+            groups(numbers) ≥ wanted && return K
+        end
+        return nothing
     end
-    return nothing
+    K = one_more && 4(most + 1) ≥ 5most ? most_levels(most + 1) : nothing
+    return isnothing(K) ? most_levels(most) : K
 end
+
+# FOR TIMING: whether `levels_in_local_memory` tries that (`F140f` switches it on)
+tries_one_more_group(arch) = false
 
 #####
 ##### Levels that are loaded before a sweep computes with any of them
