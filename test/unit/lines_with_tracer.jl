@@ -436,6 +436,43 @@ for arch in archs, FT in (Float32,)
         end
     end
 
+    # The kernel whose levels load their stencils by address, against the one that hands values on: the limiter, and every bit of the map. (Where a
+    # processor has no warps, each thread answers for itself. With `Val(true)` it stores the bits that it finds, too)
+    @testset "The limiter by address, $height levels [$(typeof(arch)), $T, $(nameof(z_topology)) in z]" for T in (Float32, Float64), z_topology in (Bounded, Periodic),
+                                                                                                   height in (1, 2, 3, 4, 7, 8, 9, 31, 32, 33, 40, 63, 64, 65, 98, 100, 103, 104)
+        z_topology === Periodic && height < 6 && continue
+        g = test_grid(arch, T; Nz = height, topology = (Periodic, Periodic, z_topology))
+        Advection.reads_whole_blocks(g) || (@test height in (1, 9, 33, 65); continue)      # (these end more than six levels, the halo of this grid, before the end of a block)
+        some = (T(1), T(-2), T(1.0f-30), T(-0.0f0), T(NaN), T(3.0f5))
+        contents = Any[(), Tuple((i, j, k) => 1 + rand(T) for i in 1:Nx, j in 1:Ny, k in 1:height), Tuple((rand(1:Nx), rand(1:Ny), rand(1:height)) => rand(some) for _ in 1:300),
+                       Tuple((rand(1:Nx), rand(1:Ny), rand(1:height)) => rand(T) for _ in 1:20)]
+        foreach(level -> level <= height && push!(contents, ((L, 3, level) => T(1), (L + 1, 5, level) => T(2), (50, 4, level) => T(1e-20))), unique((1, 8, 9, 32, 33, height)))
+        for (n, content) in enumerate(contents), maximum in (Inf, 4), warps in (Val(false), Val(true))
+            c = tracer(g, content)
+            n == 1 && (view(parent(c), 12, 9, height + 7) .= 1; view(parent(c), 70, 8, 6) .= 1)      # (nothing but in the halos above and below)
+            results = map((Advection._limit_and_mark!, Advection._limit_and_mark_by_address!)) do kernel!
+                s = same_in_each_kernel(arch, scheme_with_lines(test_grid(arch, T; Nz = height))); b = s.bounds
+                bounds = BoundsPreservation(b.minimum_value, T(maximum), b.maximum_courant_number; b.limiter, b.lines)
+                s = WENO{3, T, typeof(s).parameters[3]}(bounds, s.boundary_extrapolation, s.advecting_velocity_scheme, s.time_discretization)
+                launched = kernel! === Advection._limit_and_mark! ? s : Advection.without_infinite_maximum(s)
+                fill!(parent(b.limiter), 7)
+                names = (:occupied, :first_cells, :last_cells, :beyond)
+                foreach(name -> fill!(getfield(b.lines, name), 0xaaaaaaaa), names)
+                launch!(arch, g, :xy, kernel!, b.limiter, g, launched, c, b.lines, warps, Val(8); workgroup = Advection.GROUP_OF_LINES)
+                (Array(parent(b.limiter)), map(name -> Array(getfield(b.lines, name)), names))
+            end
+            @test isequal(results[1], results[2])
+        end
+    end
+
+    @testset "An infinite maximum leaves the launch, and a finite one stays [$(typeof(arch)), $FT]" begin
+        with(maximum) = (b = scheme.bounds; WENO{3, FT, typeof(scheme).parameters[3]}(BoundsPreservation(b.minimum_value, FT(maximum), b.maximum_courant_number; b.limiter, b.lines),
+                                                                                    scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization))
+        @test Advection.without_infinite_maximum(with(Inf)).bounds isa Advection.BoundsPreservationFromBelow
+        @test Advection.without_infinite_maximum(with(1)) === with(1) && Advection.without_infinite_maximum(with(-Inf)) === with(-Inf)
+        @test Advection.reads_whole_blocks(test_grid(arch, FT; Nz = 100)) && !Advection.reads_whole_blocks(test_grid(arch, FT; Nz = 97))
+    end
+
     # The rim is copied where both directions are periodic, and computed elsewhere
     @testset "The limiter of the first halo cells [$(typeof(arch)), $FT]: $topology" for topology in ((Periodic, Periodic, Bounded), (Periodic, Bounded, Bounded), (Bounded, Periodic, Bounded), (Bounded, Bounded, Bounded))
         other_grid = test_grid(arch, FT; topology)
