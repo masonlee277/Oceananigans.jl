@@ -10,11 +10,12 @@ from a file, or a user. This does nothing by default.
 
 A model may remember something about its fields from one step to the next and leave out work because of it, for
 example which lines of an array hold only zeros. Such a model extends this function and forgets it here. `run!`
-calls it when it begins, and with [`time_step!`](@ref) of a `Simulation` after each callback for which
+calls it when it begins and when it ends, and [`time_step!`](@ref) of a `Simulation` after each callback for which
 [`may_write_fields`](@ref) is true. So does a restart from a checkpoint.
 
-Between two calls of `time_step!(model, Δt)` nobody notices that an array was written directly, as in
-`parent(model.tracers.c) .= 0`. Call this function afterwards, if `model` remembers something.
+Between two calls of `time_step!(model, Δt)` nobody notices that a single field was written, as in
+`set!(model.tracers.c, 0)` or `parent(model.tracers.c) .= 0`. Call this function afterwards, if `model` remembers
+something. Functions that are given to output writers and diagnostics must only read: nothing is forgotten after them.
 """
 fields_were_written!(model) = nothing
 fields_were_written!(words::LineWords) = (fill!(words.array, ANYTHING); nothing)
