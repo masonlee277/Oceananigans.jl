@@ -44,6 +44,15 @@ struct WithNumber{A}
     number :: Int
 end
 
+# An element of an array that isn't a number, but holds some
+struct TwoNumbers
+    a :: Float32
+    b :: Tuple{Float32}
+end
+TwoNumbers(x::Real) = TwoNumbers(x, (x,))
+Base.zero(::Type{TwoNumbers}) = TwoNumbers(0)
+Base.:*(x::TwoNumbers, y::Float32) = TwoNumbers(x.a * y, (x.b[1] * y,))
+
 # One thread of a launch
 struct OneCell{N} <: KA.AbstractKernelContext
     index :: NTuple{N, Int}
@@ -119,6 +128,25 @@ end
         GC.@preserve a b c run_threads(kernel, values, N .- (1, 0, 0); seed = 1)
         @test OTHER_CELLS[] == 0
         @test c[1:5, :, :] == before[2:6, :, :]
+    end
+
+    # A product that is stored has been rounded, and so has to be one that stays in a register. The compiler for a GPU
+    # fuses a sum with a product that it can see in the code that Julia gives it.
+    @testset "A product in an array that isn't stored is rounded [$T]" for T in (Float32, ComplexF32, TwoNumbers)
+        first_number(x) = x isa Real ? x : getfield(x, 1)
+        in_a_register(a, i, x, y, z) = (u = Utils.UnstoredArray(a, i); u[i...] = x * y; first_number(u[i...]) + z)
+        directly(a, i, x, y, z) = first_number(x * y) + z
+
+        # how many sums see a product, before LLVM changes anything
+        function fused_sums(f)
+            code = sprint(io -> code_llvm(io, f, Tuple{Array{T, 3}, NTuple{3, Int}, T, Float32, Float32}; optimize = false, debuginfo = :none))
+            products = Set(m[1] for m in eachmatch(r"(%\S+) = fmul", code))
+            return count(m -> m[1] in products || m[2] in products, eachmatch(r"= f(?:add|sub) (?:contract )?\w+ (\S+), (\S+)", code))
+        end
+        @test fused_sums(directly) > 0
+        @test fused_sums(in_a_register) == 0
+        x = T(1.1f0)
+        @test in_a_register(Array{T}(undef, 1, 1, 1), (1, 1, 1), x, 0.7f0, 0.1f0) == directly(nothing, nothing, x, 0.7f0, 0.1f0)
     end
 
     # One kernel replaces `a` beside it, and the next one still needs what a neighbor has in `a`
