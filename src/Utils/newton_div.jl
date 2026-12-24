@@ -55,3 +55,23 @@ end
 # Since both f32 and f64 divisions are generally implemented in hardware,
 # the latencies are comparable.
 @inline newton_div(::Type{BackendOptimizedDivision}, a, b) = Base.FastMath.div_fast(a, b)
+
+#####
+##### Functions that are only about right, for questions with a margin
+#####
+
+"""
+    approximate_log2(x)
+    approximate_exp2(x)
+    approximate_inverse(x)
+
+`log2(x)`, `exp2(x)` and `1 / x` to about six digits in Float32, for numbers far from the smallest and the largest ones. On an
+NVIDIA GPU each is a single instruction, which takes subnormal numbers for zero. Ask with them whether something is
+surely larger or smaller than something else, and compute with the exact functions where it isn't sure.
+"""
+@inline approximate_log2(x) = Base.FastMath.log2_fast(x)
+@inline approximate_exp2(x) = Base.FastMath.exp2_fast(x)
+@inline approximate_inverse(x) = Base.FastMath.inv_fast(x)
+
+@doc (@doc approximate_log2) approximate_exp2
+@doc (@doc approximate_log2) approximate_inverse

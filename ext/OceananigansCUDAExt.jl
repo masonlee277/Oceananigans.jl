@@ -586,6 +586,11 @@ end
 # Use faster versions of `newton_div` on Nvidia GPUs
 CUDA.@device_override UT.newton_div(::Type{UT.BackendOptimizedDivision}, a, b) = a * fast_inv_cuda(b)
 
+# (Julia's fast functions keep subnormal numbers, which takes 3 to 6 instructions more for each)
+CUDA.@device_override UT.approximate_log2(x::Float32) = ccall("llvm.nvvm.lg2.approx.ftz.f", llvmcall, Float32, (Float32,), x)
+CUDA.@device_override UT.approximate_exp2(x::Float32) = ccall("llvm.nvvm.ex2.approx.ftz.f", llvmcall, Float32, (Float32,), x)
+CUDA.@device_override UT.approximate_inverse(x::Float32) = ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Float32, (Float32,), x)
+
 function fast_inv_cuda(a::Float64)
     # Get the approximate reciprocal
     # https://docs.nvidia.com/cuda/parallel-thread-execution/#floating-point-instructions-rcp-approx-ftz-f64
