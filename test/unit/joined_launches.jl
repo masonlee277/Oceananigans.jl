@@ -194,15 +194,16 @@ end
             return map(field -> Array(parent(field)), (a, b, c))
         end
 
-        function together(launches...; unread = ())
+        function together(launches...; unread = (), maxregs = nothing)
             foreach(field -> set!(field, (x, y, z) -> sinpi(3x) + y * z), (a, b, c))
-            launch_together!(arch, grid, launches...; unread)
+            launch_together!(arch, grid, launches...; unread, maxregs)
             return map(field -> Array(parent(field)), (a, b, c))
         end
 
         @testset "Same results as one after the other [$(summary(arch))]" begin
             independent = ((:xyz, _double!, b, a), (:xyz, _add_neighbor!, (; c), b, 0))
             @test together(independent...) == one_after_the_other(independent...)
+            @test together(independent...; maxregs = 64) == one_after_the_other(independent...)
             # launches that can't be one: other sizes, and other dimensions
             in_two_sizes = ((:xyz, _double!, b, a), ((40, 12, 5), _add_neighbor!, (; c), b, 0))
             @test together(in_two_sizes...) == one_after_the_other(in_two_sizes...)

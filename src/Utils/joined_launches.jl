@@ -162,7 +162,7 @@ function configured_launch(arch, grid, workspec, kernel!, kernel_args...)
     return loop!, worksize, map(arg -> specialize_for_launch(arg, workgroupsize(loop!), worksize), device_args)
 end
 
-function join_launches(arch, grid, launches, unread)
+function join_launches(arch, grid, launches, unread; maxregs = nothing)
     configured = map(launch -> configured_launch(arch, grid, launch...), launches)
     loops, worksizes = map(first, configured), map(launch -> launch[2], configured)
 
@@ -171,6 +171,7 @@ function join_launches(arch, grid, launches, unread)
     joined = join_backends(map(loop! -> loop!.backend, loops)...)
     isnothing(joined) && return nothing
     backend, accuracies = joined
+    isnothing(maxregs) || (backend = with_kernel_hints(backend; maxregs))
     ranges = index_ranges(first(worksizes))
     any(isempty, ranges) && return nothing
 
@@ -184,8 +185,8 @@ function join_launches(arch, grid, launches, unread)
     return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values)
 end
 
-function launches_joined!(arch, grid, launches, unread)
-    joined = join_launches(arch, grid, launches, unread)
+function launches_joined!(arch, grid, launches, unread, maxregs)
+    joined = join_launches(arch, grid, launches, unread; maxregs)
     isnothing(joined) && return false
     loop!, values = joined
     K = typeof(loop!.f)
@@ -213,7 +214,8 @@ Launch several kernels, each given as a tuple `(workspec, kernel!, arguments...)
 behind `arch` and `grid`. The results are those of launching them in this order. Where the compiler for `arch` can prove
 that this doesn't change anything, all of them are one launch, which loads an array that several kernels read once.
 
-The values of the fields in `unread` are undefined afterwards: a joined launch doesn't store them.
+The values of the fields in `unread` are undefined afterwards: a joined launch doesn't store them. `maxregs` limits the registers
+of a thread of the joined kernel, see [`launch!`](@ref). Kernels that are launched one by one keep their own limits.
 
 ```jldoctest
 using Oceananigans
@@ -236,9 +238,9 @@ c[1, 1, 1]
 4.0
 ```
 """
-function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = ()) where N
+function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = (), maxregs = nothing) where N
     joined = joins_launches(arch) && AUTOTUNE_MODE[] === :off &&
-             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread)::Bool
+             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread, maxregs)::Bool
     joined || map(launch -> (launch!(arch, grid, launch...); nothing), launches)
     SPOIL_UNREAD[] && map(spoil!, unread)
     return nothing
