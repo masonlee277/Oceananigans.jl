@@ -8,14 +8,12 @@ $(TYPEDSIGNATURES)
 Tell `model` that something other than its own time steps may have written its fields: a callback, a restart
 from a file, or a user. This does nothing by default.
 
-A model may remember something about its fields from one step to the next and leave out work because of it, for
-example which lines of an array hold only zeros. Such a model extends this function and forgets it here. `run!`
-calls it when it begins and when it ends, and [`time_step!`](@ref) of a `Simulation` after each callback for which
-[`may_write_fields`](@ref) is true. So does a restart from a checkpoint.
-
-Between two calls of `time_step!(model, Δt)` nobody notices that a single field was written, as in
-`set!(model.tracers.c, 0)` or `parent(model.tracers.c) .= 0`. Call this function afterwards, if `model` remembers
-something. Functions that are given to output writers and diagnostics must only read: nothing is forgotten after them.
+A model may remember something about its fields from one stage to the next and leave out work because of it, for
+example which lines of an array hold only zeros. Such a model extends this function and forgets it here. A step
+begins with it, because somebody may have written into a field since the last one, unless
+[`only_steps_write_fields`](@ref) says that nobody has. There, as in a `run!`, it is called after each callback for
+which [`may_write_fields`](@ref) is true, and after a restart from a checkpoint. Functions that are given to output
+writers and diagnostics must only read: nothing is forgotten after them.
 """
 fields_were_written!(model) = nothing
 fields_were_written!(words::LineWords) = (fill!(words.array, ANYTHING); nothing)
@@ -45,12 +43,38 @@ Oceananigans.TimeSteppers.may_write_fields(::typeof(progress)) = false
 """
 may_write_fields(func) = true
 
+const ONLY_STEPS_WRITE = :oceananigans_only_steps_write_fields
+
+"""
+$(TYPEDSIGNATURES)
+
+Call `f()`, in which nobody but the time steps of `model` writes its fields, and return its result. A model that remembers
+something about its fields then does so from one step to the next, which takes less time. `run!` steps like this, as it knows
+who is called in between. A loop of one's own can do so, too:
+
+```julia
+Oceananigans.TimeSteppers.only_steps_write_fields(model) do
+    for step in 1:1000
+        time_step!(model, Δt)
+    end
+end
+```
+
+Whoever writes into a field inside of `f` nevertheless, calls [`fields_were_written!`](@ref) afterwards.
+"""
+function only_steps_write_fields(f, model)
+    fields_were_written!(model)      # before the first of these steps
+    return task_local_storage(f, ONLY_STEPS_WRITE, model)
+end
+
+only_steps_write_fields(model) = get(task_local_storage(), ONLY_STEPS_WRITE, nothing) === model
+
 """
     LastStep()
 
 The clock at the end of the last time step. A model that remembers something about its fields asks with
-`continues!(last_step, clock)` at the start of a step whether it goes on from there, and calls
-[`fields_were_written!`](@ref) if it doesn't: before the first step, and after a restart. The answer is given once:
+`continues!(last_step, model)` at the start of a step whether it goes on from there and nobody has written its fields
+since, and calls [`fields_were_written!`](@ref) otherwise. The answer is given once:
 until `finish_step!(last_step, clock)` at the end of the step, no step goes on from there. So a step that ended with
 an error isn't one to go on from. The clock is kept as its hash, so that this has the same type for each kind of time.
 """
@@ -63,12 +87,12 @@ LastStep() = LastStep(0)
 hash_of(clock) = hash((clock.time, clock.iteration))
 finish_step!(last_step::LastStep, clock) = (last_step.clock = hash_of(clock); nothing)
 
-function continues!(last_step::LastStep, clock)
-    goes_on = last_step.clock == hash_of(clock)
+function continues!(last_step::LastStep, model)
+    goes_on = last_step.clock == hash_of(model.clock)
     last_step.clock = 0
-    return goes_on
+    return goes_on && only_steps_write_fields(model)
 end
 
 # Without a record, no step is known to go on from the last one
-continues!(::Nothing, clock) = false
+continues!(::Nothing, model) = false
 finish_step!(::Nothing, clock) = nothing

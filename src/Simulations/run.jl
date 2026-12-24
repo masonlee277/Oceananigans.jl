@@ -5,7 +5,7 @@ using Oceananigans.Diagnostics: nan_detected, reset_nan_checker!
 using Oceananigans.DistributedComputations: all_reduce, check_field_tags
 using Oceananigans.Fields: set!
 using Oceananigans.OutputWriters: WindowedTimeAverage, TimeFilteredOutput, TimeDerivative, checkpoint_path, load_checkpoint_state
-using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, remembers_fields, time_step!, unit_time, update_state!
+using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, only_steps_write_fields, remembers_fields, time_step!, unit_time, update_state!
 using Oceananigans.Utils: IterationInterval, PrecedingIterations, schedule_aligned_time_step
 
 # Simulations are for running
@@ -167,8 +167,10 @@ function run!(sim; pickup=false, checkpoint_at_end=false)
     sim.run_wall_time = 0.0
     reset_nan_checker!(sim)
 
-    while sim.running
-        time_step!(sim)
+    only_steps_write_fields(sim.model) do      # and the callbacks, after which `time_step!` tells the model
+        while sim.running
+            time_step!(sim)
+        end
     end
 
     foreach(wait, values(sim.output_writers))
@@ -181,10 +183,8 @@ function run!(sim; pickup=false, checkpoint_at_end=false)
         end
     end
 
-    try
-        foreach(callback -> finalize!(callback, sim), values(sim.callbacks))
-    finally
-        fields_were_written!(sim.model)      # perhaps, and the next step may come without a `run!`
+    for callback in values(sim.callbacks)
+        finalize!(callback, sim)
     end
 
     return nothing
@@ -368,7 +368,6 @@ function Oceananigans.initialize!(sim::Simulation)
 
     model = sim.model
     check_field_tags(architecture(model))
-    fields_were_written!(model)      # by whoever prepared this run
 
     # Only initialize for fresh simulations, not after restoring from a checkpoint.
     if model.clock.iteration == 0
