@@ -33,6 +33,7 @@ reshaped_size(N, dim) = dim == 1 ? (N, 1, 1) :
 
 include("batched_tridiagonal_solver.jl")
 include("local_column_sweep.jl")
+include("marching_column_sweep.jl")
 include("conjugate_gradient_solver.jl")
 include("poisson_eigenvalues.jl")
 include("index_permutations.jl")

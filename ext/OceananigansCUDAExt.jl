@@ -2030,4 +2030,14 @@ end
 
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
+# Exact quotients without a branch (`Utils.exact_quotient`). The product is an instruction of its own, which nothing fuses with a sum. For all
+# divisors with 24 ones, two corrections of the first guess gave the nearest number on an H100 (24 December 2026). No other chip was tested
+CUDA.@device_override @inline UT.approximate_reciprocal(b::Float32) = ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Float32, (Float32,), b)
+CUDA.@device_override @inline UT.rounded_product(x::Float32, y::Float32) = ccall("llvm.nvvm.mul.rn.f", llvmcall, Float32, (Float32, Float32), x, y)
+CUDA.@device_override @inline UT.corrects_all_ones() = (capability = CUDA.compute_capability(); (capability.major == 9) & (capability.minor == 0))
+
+# (timed on an H100 only. A warp whose columns aren't all in the grid can't vote)
+SO.marches_columns(::CUDAGPU, grid) =
+    size(grid, 1) % 32 == 0 && size(grid, 2) % 4 == 0 && CUDA.capability(CUDA.device()) == v"9.0" && !UT.switched_off("F192")
+
 end # module OceananigansCUDAExt

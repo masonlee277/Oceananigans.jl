@@ -1,0 +1,248 @@
+#####
+##### Vertical systems solved in one march up the columns, without local memory and without a loop back down
+#####
+##### The way down of a sweep computes `x = h - t x⁺`, with `x⁺` the solution one level higher. This is monotone in `x⁺`, also with
+##### rounding. So take an interval that surely holds the solution some levels higher and go down from both of its ends: if both
+##### arrive at the same bits, these are the bits of the solution. The columns of a warp do that for level `k - W` as soon as they have
+##### eliminated level `k`, with the last levels in registers. Where systems have strong diagonals, a few levels are enough.
+#####
+##### Where a level doesn't settle, the warp stores `h` and `t`, and goes down once from the next level that does. `open` is the
+##### lowest level that isn't finished. The ground, the lid and what never settles take the same path.
+#####
+##### A column solves its systems again at the end, one after the other and as the ordinary sweep does, if
+##### - a solution isn't in the interval. (Both ends can agree on a finite number although the solution above is NaN.)
+##### - a divisor isn't fine for `exact_quotient`, see `Utils.reciprocal_is_exact`.
+##### - the march solves simpler systems than the ones that are meant, and they differ in this column.
+##### So the right-hand sides must not be the solutions.
+#####
+
+# `h[d + 1]` is the partial solution of level `k - d`, and `t[d + 1]` the ratio between the levels `k - d` and `k - d + 1`
+struct LastLevels{H, T}
+    h :: H
+    t :: T
+end
+
+@inline fill_levels(h, t, N) = LastLevels(ntuple(_ -> h, N), ntuple(_ -> t, N))
+@inline push_level(last::LastLevels, h, t) = LastLevels((h, Base.front(last.h)...), (t, Base.front(last.t)...))
+
+# The product isn't masked as in `substitute`. That only matters where `x⁺` is infinite or NaN, and then a check fails
+@inline substitute_unmasked(h, t, x⁺) = map((h, t, x⁺) -> (Base.@_inline_meta; h - Utils.rounded_product(t, x⁺)), h, t, x⁺)
+
+@generated function substitute_from_both_ends(last, x₁, x₂, ::Val{W}) where W
+    steps = [:(x₁ = substitute_unmasked(last.h[$d], last.t[$d], x₁); x₂ = substitute_unmasked(last.h[$d], last.t[$d], x₂)) for d in 1:(W + 1)]
+    return :(Base.@_inline_meta; $(steps...); return x₁, x₂)
+end
+
+@inline same_bits(x::T, y::T) where T = reinterpret(Unsigned, x) == reinterpret(Unsigned, y)
+@inline same_bits(x::Tuple, y::Tuple) = !any_of(map((x, y) -> (Base.@_inline_meta; !same_bits(x, y)), x, y))
+@inline any_of(x::Tuple{}) = false
+@inline any_of(x::Tuple) = first(x) | any_of(Base.tail(x))
+@inline any_outside(x, limit) = any_of(map(x -> (Base.@_inline_meta; !(abs(x) <= limit)), x))
+@inline any_inexact(divisors) = any_of(map(b -> (Base.@_inline_meta; !Utils.reciprocal_is_exact(b)), divisors))
+
+# Row `k` of one system: its partial solution, the ratio to the level above, and whether the pivot fails the check
+@inline function eliminate_with_reciprocal(b, a, f, h⁻, t⁻, c)
+    β = b - Utils.rounded_product(a, t⁻)
+    β⁻¹ = Utils.reciprocal(β)
+    h = ifelse(abs(β) > 10 * eps(typeof(β)), Utils.exact_quotient(f - Utils.rounded_product(a, h⁻), β, β⁻¹), f)
+    return h, Utils.exact_quotient(c, β, β⁻¹), !Utils.reciprocal_is_exact(β)
+end
+
+# A matrix without a right-hand side, whose rows are asked for one level ahead of it
+struct NoRightHandSide end
+@inline get_coefficient(i, j, k, grid, ::NoRightHandSide, p, ::ZDirection, args...) = nothing
+
+"""
+    with_right_hand_side(columns, f)
+
+The systems `columns` with the right-hand side `f`. Types of systems that [`march_columns!`](@ref) shall solve have to extend it.
+"""
+with_right_hand_side(columns::TridiagonalColumns, f) = TridiagonalColumns(columns.a, columns.b, columns.c, f, columns.p, columns.args)
+
+# Beyond the top row a right-hand side is read from the solution's array: whoever has made it only fills the levels of the rows
+@inline top_right_hand_side(i, j, N, f, ϕ) = LoadedLevels((@inbounds(f[i, j, N]),), i, j, N, ϕ)
+
+@inline row(rows) = first(first(rows))
+@inline next_row(i, j, k, grid, columns, states, at_top) =
+    map((columns, state) -> (Base.@_inline_meta; next_rows(i, j, k, grid, columns, state, Val(1), at_top)), columns, states)
+
+@inline divide_level(::Tuple{}, x) = ()
+@inline divide_level(divisors::Tuple, x) = map((x, b) -> (Base.@_inline_meta; Utils.exact_quotient(x, b, Utils.reciprocal(b))), x, divisors)
+
+@inline no_divisors(i, j, k, grid) = ()
+
+# Do the simpler systems of the march differ from the ones that are meant at face `k`? An entry beside the diagonal that is zero also counts: its
+# sign may come from what the march leaves out, and can decide the sign of a zero in the solution
+@inline never_differs(i, j, k, grid) = false
+@inline beside_diagonal_is_zero(::typeof(never_differs), rows) = false
+@inline beside_diagonal_is_zero(differs, rows) = any_of(map(r -> (Base.@_inline_meta; iszero(row(r)[1]) | iszero(row(r)[3])), rows))
+
+# Store a finished level and its quotients, and return whether the solution is outside of the interval
+@inline function finish_level!(i, j, k, ϕ, quotients, divisors, x, limit)
+    store_level!(i, j, k, ϕ, x)
+    store_level!(i, j, k, quotients, divide_level(divisors, x))
+    return any_outside(x, limit)
+end
+
+@inline function finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit)
+    failed = false
+    for k in (m - 1):-1:open
+        x = substitute_unmasked(read_level(i, j, k, ϕ), read_level(i, j, k, ratios), x)
+        b = divisors(i, j, k, grid, arguments...)
+        failed |= finish_level!(i, j, k, ϕ, quotients, b, x, limit) | any_inexact(b)
+    end
+    return failed
+end
+
+@inline function finish_or_store_level!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, b, last, limit, ::Val{W}) where W
+    x, x₂ = substitute_from_both_ends(last, map(_ -> -limit, ϕ), map(_ -> limit, ϕ), Val(W))
+    if iszero(warp_ballot(!same_bits(x, x₂)))
+        failed = finish_level!(i, j, m, ϕ, quotients, b, x, limit)
+        open < m && (failed |= finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit))
+        return m + 1, failed
+    end
+    store_level!(i, j, m, ϕ, last.h[W + 1])
+    store_level!(i, j, m, ratios, last.t[W + 1])
+    return open, false
+end
+
+# The rest of the way down, from the top row on
+@generated function finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, last, limit, ::Val{W}) where W
+    steps = [:(x = substitute_unmasked(last.h[$d], last.t[$d], x); b = divisors(i, j, N - $d, grid, arguments...);
+               failed |= finish_level!(i, j, N - $d, ϕ, quotients, b, x, limit) | any_inexact(b)) for d in 1:W]
+    return :(Base.@_inline_meta; failed = false; $(steps...); return x, failed)
+end
+
+@inline eliminate_rows(rows, f, h, t, above) =
+    map((r, f, h, t, r⁺) -> (Base.@_inline_meta; eliminate_with_reciprocal(row(r)[2], row(r)[3], f, h, t, row(r⁺)[1])), rows, f, h, t, above)
+
+@inline function march_column!(i, j, grid, ϕ, systems, ratios, quotients, divisors, arguments, differs, question, limit, ::Val{W}) where W
+    N = size(grid, 3)
+    matrices = map(system -> with_right_hand_side(system, NoRightHandSide()), systems)
+    rhs = map(system -> system.f, systems)
+
+    starts = map(matrix -> (Base.@_inline_meta; first_row(i, j, grid, matrix)), matrices)
+    β = map(start -> first(first(start)), starts)
+    next = next_row(i, j, 2, grid, matrices, map(last, starts), Val(false))
+    h = map((f, β) -> f / β, read_level(i, j, 1, rhs), β)
+    t = map((next, β) -> row(next)[1] / β, next, β)
+    levels = fill_levels(h, t, Val(W + 1))
+    open = 1
+    failed = differs(i, j, 1, grid, question...) | differs(i, j, 2, grid, question...) | beside_diagonal_is_zero(differs, next)
+
+    # The row of level `k + 1` is made with level `k`, so that both quotients by a pivot stand beside each other. All loads of a round
+    # are in front: what the divisors read, too, because they are checked in every round
+    for k in 2:(N - 2)
+        f = read_level(i, j, k, rhs)
+        b = divisors(i, j, max(k - W, 1), grid, arguments...)
+        failed |= differs(i, j, k + 1, grid, question...)
+        above = next_row(i, j, k + 1, grid, matrices, map(last, next), Val(false))
+        done = eliminate_rows(next, f, h, t, above)
+        failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | beside_diagonal_is_zero(differs, above)
+        h, t, next = map(d -> d[1], done), map(d -> d[2], done), above
+        levels = push_level(levels, h, t)
+        if k > W
+            open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
+            failed |= outside
+        end
+    end
+
+    k = N - 1
+    f = read_level(i, j, k, rhs)
+    b = divisors(i, j, k - W, grid, arguments...)
+    tops = map((system, f, ϕ) -> (Base.@_inline_meta; with_right_hand_side(system, top_right_hand_side(i, j, N, f, ϕ))), systems, rhs, ϕ)
+    above = next_row(i, j, N, grid, tops, map(last, next), Val(true))
+    done = eliminate_rows(next, f, h, t, above)
+    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | beside_diagonal_is_zero(differs, above)
+    failed |= differs(i, j, N, grid, question...) | differs(i, j, N + 1, grid, question...)
+    h, t = map(d -> d[1], done), map(d -> d[2], done)
+    levels = push_level(levels, h, t)
+    open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
+    failed |= outside
+
+    done = map((r, h, t) -> (Base.@_inline_meta; eliminate_with_reciprocal(row(r)[2], row(r)[3], row(r)[4], h, t, zero(t))), above, h, t)
+    x = map(first, done)
+    b = divisors(i, j, N, grid, arguments...)
+    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | finish_level!(i, j, N, ϕ, quotients, b, x, limit)
+    x, outside = finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, levels, limit, Val(W))
+    failed |= outside
+    open < N - W && (failed |= finish_levels_below!(i, j, N - W, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit))
+    return failed
+end
+
+# A column as the ordinary sweep solves it, with the ratios in global memory
+@inline function sweep_column!(i, j, grid, ϕ, columns, t)
+    N = size(grid, 3)
+    (β, f¹), state = first_row(i, j, grid, columns)
+    ϕ⁻ = store_level!(i, j, 1, ϕ, divide(f¹, β))
+    for k in 2:(N - 1)
+        rows, state = next_rows(i, j, k, grid, columns, state, Val(1), Val(false))
+        β, ϕ⁻ = eliminate_levels!(i, j, k, t, ϕ, rows, β, ϕ⁻)
+    end
+    top = with_right_hand_side(columns, top_right_hand_side(i, j, N, columns.f, ϕ))
+    rows, _ = next_rows(i, j, N, grid, top, state, Val(1), Val(true))
+    _, ϕ⁺ = eliminate_levels!(i, j, N, t, ϕ, rows, β, ϕ⁻)
+    sweep_down!(i, j, N, ϕ, t, ϕ, ϕ⁺, nothing, nothing, nothing)
+    return nothing
+end
+
+@inline sweep_columns!(i, j, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}) = nothing
+@inline function sweep_columns!(i, j, grid, ϕ::Tuple, systems::Tuple, ratios::Tuple)
+    sweep_column!(i, j, grid, first(ϕ), first(systems), first(ratios))
+    return sweep_columns!(i, j, grid, Base.tail(ϕ), Base.tail(systems), Base.tail(ratios))
+end
+
+@inline divide_levels!(i, j, grid, ϕ, ::Tuple{}, divisors, arguments) = nothing
+@inline function divide_levels!(i, j, grid, ϕ, quotients, divisors, arguments)
+    for k in 1:size(grid, 3)
+        store_level!(i, j, k, quotients, map(/, read_level(i, j, k, ϕ), divisors(i, j, k, grid, arguments...)))
+    end
+    return nothing
+end
+
+@kernel function _march_columns!(ϕ, systems, simpler, ratios, quotients, divisors, arguments, differs, question, grid, limit, window)
+    i, j = @index(Global, NTuple)
+    columns = tuple_of_systems(systems)
+    if march_column!(i, j, grid, ϕ, map(simpler, columns), ratios, quotients, divisors, arguments, differs, question, limit, window)
+        sweep_columns!(i, j, grid, ϕ, columns, ratios)
+        divide_levels!(i, j, grid, ϕ, quotients, divisors, arguments)
+    end
+end
+
+"""
+    marches_columns(arch, grid)
+
+Whether [`march_columns!`](@ref) is used on `arch`: only where that has been timed, and where all warps of a launch are whole.
+"""
+marches_columns(arch, grid) = false
+
+"""
+    march_columns!(ϕ::Tuple, systems, grid; ratios, quotients = (), divisors, arguments = (), simpler = identity, differs, question, limit = 2^14, window = 4)
+
+Solve the vertical `systems` for the arrays `ϕ` in one march up each column, and return whether this was possible. It has the bits of
+[`solve_columns_locally!`](@ref), if that divides exactly. The right-hand sides of the systems are arrays that aren't in `ϕ`. `ratios` are
+as many arrays that nobody needs. No system may read what another one solves for.
+
+- `quotients` are arrays for `ϕ[n] / divisors(i, j, k, grid, arguments...)[n]`, such as velocities for momenta. Nothing that they overwrite may
+  be read in the launch.
+- `simpler(columns)` leaves something out of a system that is zero in most columns. `differs(i, j, k, grid, question...)` says for each face
+  from 1 to `Nz + 1` whether it may be another number than zero there. The columns where it is are solved a second time.
+
+A level is finished `window` levels behind the elimination, if the solution doesn't depend on what is above within `±limit`. Any number is
+right for `limit`: a column with values beyond it is solved a second time.
+"""
+function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), divisors = no_divisors, arguments::Tuple = (),
+                        simpler = identity, differs = never_differs, question::Tuple = (), limit = 2^14, window = 4, hints = (;))
+    FT = eltype(grid)
+    columns = tuple_of_systems(systems)
+    length(ratios) == length(ϕ) && length(quotients) in (0, length(ϕ)) ||
+        throw(ArgumentError("There have to be as many ratios as solutions, and as many quotients or none."))
+    (simpler === identity) == (differs === never_differs) ||
+        throw(ArgumentError("`simpler` systems need the question `differs`, and the other way round."))
+    FT === Float32 && size(grid, 3) >= 2window + 4 && all(a -> has_eltype(a, FT), (ϕ..., ratios..., quotients...)) &&
+        all(computes_rows_ahead, columns) &&
+        all(system -> system.f isa AbstractArray{FT, 3}, columns) || return false
+    launch!(architecture(grid), grid, :xy, HintedKernel(_march_columns!, hints), ϕ, systems, simpler, ratios, quotients, divisors, arguments,
+            differs, question, grid, convert(FT, limit), Val(window); workgroup = Val((32, 4)))
+    return true
+end
