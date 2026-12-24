@@ -78,8 +78,13 @@ keep their scratch in global memory.
 """
 local_scratch_size(arch) = 0
 
-# How many levels a sweep loads at a time. On a Tesla T4, 4 are faster than 2 or 8.
-levels_per_block(arch) = 4
+"""
+    levels_per_block(arch, fields)
+
+How many levels a sweep up the columns loads at a time in a launch that solves for `fields` arrays. With more of them it waits
+less often for memory and needs more registers. On a Tesla T4, 4 are faster than 2 or 8.
+"""
+levels_per_block(arch, fields) = 4
 
 """
     column_scratch_width(arch, grid, slots, Nz=size(grid, 3))
@@ -610,8 +615,9 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = n
     isnothing(width) && return false
 
     all_marks = (; marks, marks_of_zeros, marks_of_doubts)
-    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints, all_marks...)
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, all_marks...)
+    rows = Val(levels_per_block(child_architecture(arch), sum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)))
+    scratch = fastest_scratch(ϕ, systems, grid, width, slots, rows; hints, all_marks...)
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), rows; hints, all_marks...)
     return true
 end
 
@@ -625,7 +631,7 @@ splits_scratch(arch) = false
 
 # `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
 # them. With more of them, fewer groups fit, and more levels can stay.
-function fastest_scratch(ϕ, systems, grid, width, slots; options...)
+function fastest_scratch(ϕ, systems, grid, width, slots, rows; options...)
     arch = child_architecture(architecture(grid))
     splits_scratch(arch) || return slots
     registers = 0
@@ -633,7 +639,7 @@ function fastest_scratch(ϕ, systems, grid, width, slots; options...)
         K = levels_in_local_memory(arch, grid, width, slots - 1, registers)
         isnothing(K) && return slots
         scratch = (slots - 1, K, levels_per_block_down(arch))
-        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); options..., launching = Utils.registers_of_launch)
+        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), rows; options..., launching = Utils.registers_of_launch)
         isnothing(needed) && return slots
         K == levels_in_local_memory(arch, grid, width, slots - 1, max(needed, registers)) && return scratch
         registers = max(needed, registers)

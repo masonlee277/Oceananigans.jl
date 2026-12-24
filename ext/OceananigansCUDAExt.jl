@@ -92,6 +92,10 @@ SO.splits_scratch(::CUDAGPU) =
 
 SO.tries_one_more_group(::CUDAGPU) = UT.switched_on("F140f")
 
+# One array alone needs few registers, so there is room for more levels: 0.87 of the time with 8 of them. Timed on compute capability
+# 9.0 only. Listing `F167a` in `AEOLUS_INFRA_DISABLE` turns it off.
+SO.levels_per_block(::CUDAGPU, fields) = fields == 1 && CUDA.capability(CUDA.device()) == v"9.0" && !UT.switched_off("F167a") ? 8 : 4
+
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
 function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)) # all that a processor has
