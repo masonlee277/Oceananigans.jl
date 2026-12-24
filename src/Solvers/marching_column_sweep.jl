@@ -224,9 +224,22 @@ Whether [`march_columns!`](@ref) is used on `arch`: only where that has been tim
 marches_columns(arch, grid) = false
 
 """
+    can_march_columns(ϕ::Tuple, systems, grid; ratios, quotients = (), window = 4)
+
+Whether [`march_columns!`](@ref) can solve these `systems`. Whoever stores right-hand sides elsewhere for its sake has to ask first.
+"""
+function can_march_columns(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), window = 4)
+    columns = tuple_of_systems(systems)
+    right_hand_sides = map(system -> system.f, columns)
+    return eltype(grid) === Float32 && size(grid, 3) >= 2window + 4 && all(computes_rows_ahead, columns) &&
+           all(f -> f isa AbstractArray{<:Any, 3}, right_hand_sides) &&
+           all(a -> has_eltype(a, Float32), (ϕ..., right_hand_sides..., ratios..., quotients...))
+end
+
+"""
     march_columns!(ϕ::Tuple, systems, grid; ratios, quotients = (), divisors, arguments = (), simpler = identity, differs, question, limit = 2^14, window = 4)
 
-Solve the vertical `systems` for the arrays `ϕ` in one march up each column, and return whether this was possible. It has the bits of
+Solve the vertical `systems` for the arrays `ϕ` in one march up each column, if [`can_march_columns`](@ref). It has the bits of
 [`solve_columns_locally!`](@ref), if that divides exactly. The right-hand sides of the systems are arrays that aren't in `ϕ`. `ratios` are
 as many arrays that nobody needs. No system may read what another one solves for.
 
@@ -240,16 +253,13 @@ right for `limit`: a column with values beyond it is solved a second time.
 """
 function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), divisors = no_divisors, arguments::Tuple = (),
                         simpler = identity, differs = never_differs, question::Tuple = (), limit = 2^14, window = 4, hints = (;))
-    FT = eltype(grid)
-    columns = tuple_of_systems(systems)
     length(ratios) == length(ϕ) && length(quotients) in (0, length(ϕ)) ||
         throw(ArgumentError("There have to be as many ratios as solutions, and as many quotients or none."))
     (simpler === identity) == (differs === never_differs) ||
         throw(ArgumentError("`simpler` systems need the question `differs`, and the other way round."))
-    FT === Float32 && size(grid, 3) >= 2window + 4 && all(a -> has_eltype(a, FT), (ϕ..., ratios..., quotients...)) &&
-        all(computes_rows_ahead, columns) &&
-        all(system -> system.f isa AbstractArray{FT, 3}, columns) || return false
+    can_march_columns(ϕ, systems, grid; ratios, quotients, window) ||
+        throw(ArgumentError("These systems can't be solved in one march, see `can_march_columns`."))
     launch!(architecture(grid), grid, :xy, HintedKernel(_march_columns!, hints), ϕ, systems, simpler, ratios, quotients, divisors, arguments,
-            differs, question, grid, convert(FT, limit), Val(window); workgroup = Val((32, 4)))
-    return true
+            differs, question, grid, convert(Float32, limit), Val(window); workgroup = Val((32, 4)))
+    return nothing
 end

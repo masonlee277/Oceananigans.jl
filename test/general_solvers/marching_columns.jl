@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Random: Xoshiro
 using Oceananigans.Architectures: array_type
-using Oceananigans.Solvers: Solvers, TridiagonalColumns, ZDirection, march_columns!
+using Oceananigans.Solvers: Solvers, TridiagonalColumns, ZDirection, can_march_columns, march_columns!
 using Oceananigans.Utils: exact_quotient, launch!, reciprocal, reciprocal_is_exact
 
 same_bits(x, y) = reinterpret(UInt32, x) == reinterpret(UInt32, y) || isnan(x) && isnan(y)
@@ -21,11 +21,11 @@ Adapt.@adapt_structure WithMatrix
 @inline (matrix::WithMatrix)(columns) = TridiagonalColumns(matrix.a, matrix.b, columns.c, columns.f, columns.p, columns.args)
 
 # Two systems with random matrices in a march, against the ordinary sweep of each. Return how many numbers are others
-function other_numbers_of_march(arch; Nz = 40, coupling, window = 4, limit = 2^14, bad = 0, marked = 0, tell = true)
+function other_numbers_of_march(arch; Nz = 40, coupling, window = 4, limit = 2^14, bad = 0, marked = 0, tell = true, zeros = 0.05)
     Nx, Ny = 32, 8
     rng, on_arch = Xoshiro(Nz + window), array_type(arch)
     grid = RectilinearGrid(arch, Float32; size=(Nx, Ny, Nz), extent=(1, 1, 1))
-    entries() = [rand(rng) < 0.05 ? -0f0 : -coupling * rand(rng, Float32) for i = 1:Nx, j = 1:Ny, k = 1:Nz]
+    entries() = [rand(rng) < zeros ? -0f0 : -coupling * rand(rng, Float32) for i = 1:Nx, j = 1:Ny, k = 1:Nz]
 
     marks = fill(false, Nx, Ny, Nz + 1)
     foreach(n -> marks[rand(rng, 1:Nx), rand(rng, 1:Ny), rand(rng, 2:Nz)] = true, 1:marked)
@@ -44,8 +44,8 @@ function other_numbers_of_march(arch; Nz = 40, coupling, window = 4, limit = 2^1
     ϕ, ratios, quotients = ntuple(_ -> (nans(), nans()), 3)
     question = (on_arch(tell ? marks : fill(false, Nx, Ny, Nz + 1)),)
     different = marked > 0 ? (; simpler = WithMatrix(on_arch(simpler_a), on_arch(diagonal(simpler_a))), differs = is_marked, question) : (;)
-    @test march_columns!(ϕ, map(f -> TridiagonalColumns(a, b, c, f, nothing, ()), fs), grid;
-                         ratios, quotients, divisors = marching_test_divisors, arguments = (ρ,), window, limit, different...)
+    march_columns!(ϕ, map(f -> TridiagonalColumns(a, b, c, f, nothing, ()), fs), grid;
+                   ratios, quotients, divisors = marching_test_divisors, arguments = (ρ,), window, limit, different...)
 
     others = 0
     for n = 1:2
@@ -82,11 +82,17 @@ for arch in archs
         @test other_numbers_of_march(arch; coupling = 0.3f0, limit = 5) == 0
         @test other_numbers_of_march(arch; coupling = 0.3f0, marked = 40) == 0
         @test other_numbers_of_march(arch; coupling = 0.3f0, marked = 40, tell = false) > 0
+        # ... also by the sign of a zero, which can only be seen where both entries beside the diagonal are zero
+        @test other_numbers_of_march(arch; coupling = 0.3f0, marked = 1, zeros = 0.6) == 0
 
-        # What it doesn't solve, it leaves alone
-        grid = RectilinearGrid(arch, Float32; size=(4, 4, 8), extent=(1, 1, 1))
-        a, f, ϕ, t = ntuple(_ -> array_type(arch)(zeros(Float32, 4, 4, 8)), 4)
-        @test !march_columns!((ϕ,), (TridiagonalColumns(a, a, a, f, nothing, ()),), grid; ratios = (t,))
-        @test_throws ArgumentError march_columns!((ϕ,), (TridiagonalColumns(a, a, a, f, nothing, ()),), grid; ratios = ())
+        # Whoever asks gets the same answer as whoever tries
+        for (FT, Nz, answer) in ((Float32, 12, true), (Float32, 11, false), (Float64, 40, false))
+            grid = RectilinearGrid(arch, FT; size=(32, 4, Nz), extent=(1, 1, 1))
+            a, b, f, ϕ, t = map(x -> array_type(arch)(fill(FT(x), 32, 4, Nz)), (0, 1, 1, 0, 0))
+            systems = (TridiagonalColumns(a, b, a, f, nothing, ()),)
+            @test can_march_columns((ϕ,), systems, grid; ratios = (t,)) == answer
+            answer ? march_columns!((ϕ,), systems, grid; ratios = (t,)) : @test_throws ArgumentError march_columns!((ϕ,), systems, grid; ratios = (t,))
+            @test_throws ArgumentError march_columns!((ϕ,), systems, grid; ratios = ())
+        end
     end
 end
