@@ -45,6 +45,8 @@ struct TracerLines{B, H, C, S}
     owner :: S         # on the host: what the bits are of, see below
 end
 
+Utils.follows_the_fields(::TracerLines) = true
+
 # Lines are only left out if the launches before this one have found them for the same limiter of the same field. The launch
 # that marks the occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
 # them they are OLD. A limiter that is computed without marks makes them OLD, too. With OLD ones the fluxes go in batches

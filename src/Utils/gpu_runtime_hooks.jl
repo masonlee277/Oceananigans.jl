@@ -32,6 +32,15 @@ They never hold fields or other model data.
 """
 abstract type DeviceRuntimeObject end
 
+"""
+    follows_the_fields(x)
+
+Whether kernels write the arrays of `x` in each step, from the fields of a model. Maps of the cells that hold something are
+like that. They can lie beside coefficients, but they are state: whoever compares or saves what a model computes before its
+first step leaves them out.
+"""
+follows_the_fields(x) = false
+
 #####
 ##### Green context fork-join hooks (extended by GPU extensions)
 #####
