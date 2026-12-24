@@ -246,8 +246,12 @@ end
 OffsetArrays.offsets(x::CoWPointerSwapArray) = OffsetArrays.offsets(x.active.data)
 KernelInterface.get_backend(x::CoWPointerSwapArray) = KernelInterface.get_backend(x.active.data)
 Architectures.architecture(x::CoWPointerSwapArray) = Architectures.architecture(x.active.data)
-Architectures.on_architecture(arch::Architectures.AbstractSerialArchitecture, x::CoWPointerSwapArray) =
-    Architectures.on_architecture(arch, x.active.data)
+
+# On its own architecture the array stays what it is, so that whoever keeps it reads the buffer in use, not the one of now
+function Architectures.on_architecture(arch::Architectures.AbstractSerialArchitecture, x::CoWPointerSwapArray)
+    moved = Architectures.on_architecture(arch, x.active.data)
+    return moved === x.active.data ? x : moved
+end
 
 slot_id(x::CoWPointerSwapArray) = x.active.id
 
