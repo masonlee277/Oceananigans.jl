@@ -332,7 +332,7 @@ end
     fill_halo_regions!((w, ρ, q))
 
     solver = implicit_diffusion_solver(VerticallyImplicitTimeDiscretization(), grid)
-    factorized_solver = BatchedTridiagonalSolver(grid; lower_diagonal=solver.a, diagonal=solver.b, upper_diagonal=solver.c, factorized=true)
+    factorized_solver = BatchedTridiagonalSolver(grid; lower_diagonal=solver.a, diagonal=solver.b, upper_diagonal=solver.c, factorized=true, leave_out_identity=true)
     foreach(factor -> fill!(factor, NaN), (factorized_solver.factors.β, factorized_solver.factors.a, factorized_solver.t))
 
     bcs = q.boundary_conditions
