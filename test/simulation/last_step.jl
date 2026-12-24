@@ -4,7 +4,8 @@ using Dates: DateTime, Second
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
-using Oceananigans.TimeSteppers: LastStep, continues!, fields_were_written!, finish_step!, may_write_fields, only_steps_write_fields, remembers_fields, tick!, update_state!
+using Oceananigans.TimeSteppers: LastStep, complete_fields!, continues!, fields_were_written!, finish_step!, left_something, may_write_fields, nothing_is_left!,
+                                 only_steps_write_fields, reads_only_clock, remembers_fields, tick!, update_state!
 
 # A model that remembers: `q` is a copy of `c`, and a cell that held zero and will hold zero isn't written.
 # If anybody else writes such a cell of `q`, it stays wrong for ever, unless the model forgets what is empty
@@ -76,6 +77,60 @@ function writes_and_fails_after_step_3(sim)
     write_into_an_empty_cell!(sim)
     error("a callback that fails after it has written")
 end
+
+# A model that computes `q` from `c` at the start of a step, or at the end of the last one, if somebody else could read it or change `c`
+mutable struct LeavingModel{A, G, K, F} <: AbstractModel{Nothing, A}
+    architecture :: A
+    grid :: G
+    clock :: K
+    c :: F
+    q :: F
+    last_step :: LastStep
+    completed :: Int
+end
+
+function LeavingModel()
+    grid = RectilinearGrid(CPU(), size = (4, 1, 1), extent = (1, 1, 1))
+    return LeavingModel(CPU(), grid, Clock(time = 0.0), CenterField(grid), CenterField(grid), LastStep(), 0)
+end
+
+Oceananigans.fields(model::LeavingModel) = (; model.c, model.q)
+Oceananigans.prognostic_fields(model::LeavingModel) = (; model.c)
+Oceananigans.TimeSteppers.update_state!(model::LeavingModel, callbacks = []; kw...) = compute_q!(model)
+compute_q!(model) = (parent(model.q) .= 2 .* parent(model.c); nothing)
+
+function Oceananigans.TimeSteppers.complete_fields!(model::LeavingModel)
+    left_something(model.last_step) || return nothing
+    model.completed += 1
+    compute_q!(model)
+    return nothing_is_left!(model.last_step)
+end
+
+function Oceananigans.TimeSteppers.time_step!(model::LeavingModel, Δt; callbacks = ())
+    goes_on = continues!(model.last_step, model)
+    goes_on || complete_fields!(model)
+    left_something(model.last_step) && compute_q!(model)
+    Δt isa Number && isnan(Δt) && error("a step that ends in the middle")
+    parent(model.c) .+= 1 .+ parent(model.q)
+    tick!(model.clock, Δt)
+    leaves = only_steps_write_fields(model)
+    leaves ? fill!(parent(model.q), NaN) : compute_q!(model)
+    finish_step!(model.last_step, model.clock, leaves)
+    return nothing
+end
+
+# What a model computes that never leaves anything
+function c_after(steps; write_after = 0)
+    model = LeavingModel()
+    for step in 1:steps
+        time_step!(model, 1.0)
+        step == write_after && change_c!(model)
+    end
+    return Array(interior(model.c))
+end
+
+change_c!(model::LeavingModel) = (model.c[2, 1, 1] += 5; nothing)
+complete(model) = interior(model.q) == 2 .* interior(model.c)
 
 message(sim) = nothing
 silent_message(sim) = nothing
@@ -285,5 +340,60 @@ end
             time_step!(model, 1)
         end
         @test right(model)
+    end
+
+    @testset "What a step leaves to the next one is computed before anybody else reads or writes" begin
+        model = LeavingModel()
+        foreach(_ -> time_step!(model, 1.0), 1:3)
+        @test complete(model) && model.completed == 0      # outside, a step leaves nothing
+
+        # Only at the end, also if it is an error
+        model = LeavingModel()
+        only_steps_write_fields(model) do
+            foreach(_ -> time_step!(model, 1.0), 1:3)
+            @test !complete(model)
+        end
+        @test complete(model) && model.completed == 1
+        @test interior(model.c) == c_after(3)
+        @test_throws ErrorException only_steps_write_fields(() -> (time_step!(model, 1.0); error("in the middle")), model)
+        @test complete(model) && interior(model.c) == c_after(4)
+
+        # Inside of itself, and after a step that ended with an error
+        only_steps_write_fields(model) do
+            time_step!(model, 1.0)
+            only_steps_write_fields(() -> (@test complete(model); time_step!(model, 1.0)), model)
+            @test complete(model)
+            time_step!(model, 1.0)
+            @test_throws ErrorException time_step!(model, NaN)
+            time_step!(model, 1.0)
+        end
+        @test complete(model) && interior(model.c) == c_after(8)
+    end
+
+    @testset "A run computes what a step has left before callbacks, output and diagnostics" begin
+        @test all(reads_only_clock, (stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded))
+        @test !reads_only_clock(NaNChecker(fields = (;), erroring = false)) && !reads_only_clock(Callback(TimeStepWizard(cfl = 0.5)))
+
+        run_steps(steps, prepare! = sim -> nothing) = (model = LeavingModel(); sim = Simulation(model, Δt = 1.0, stop_iteration = steps, verbose = false); prepare!(sim); run!(sim); model)
+        model = run_steps(6)
+        @test complete(model) && model.completed == 1 && interior(model.c) == c_after(6)
+
+        seen = Bool[]
+        see(model::LeavingModel) = push!(seen, complete(model))
+        see(sim) = see(sim.model)
+        model = run_steps(6, sim -> add_callback!(sim, see, IterationInterval(2)))
+        @test all(seen) && length(seen) == 4      # (the first one before the first step)
+        @test model.completed == 3 && interior(model.c) == c_after(6)
+
+        writes_after_2(sim) = sim.model.clock.iteration == 2 && change_c!(sim.model)
+        @test interior(run_steps(6, sim -> add_callback!(sim, writes_after_2)).c) == c_after(6; write_after = 2)
+
+        # A callback that writes and makes a step itself, which leaves nothing
+        model = LeavingModel()
+        steps_itself(sim) = sim.model.clock.iteration == 2 && (change_c!(sim.model); time_step!(sim.model, 1.0); @test(complete(sim.model)); nothing)
+        sim = Simulation(model, Δt = 1.0, stop_iteration = 6, verbose = false)
+        add_callback!(sim, steps_itself)
+        run!(sim)
+        @test model.clock.iteration == 6 && interior(model.c) == c_after(6; write_after = 2)
     end
 end
