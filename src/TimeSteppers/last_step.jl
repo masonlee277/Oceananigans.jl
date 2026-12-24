@@ -60,7 +60,9 @@ Oceananigans.TimeSteppers.only_steps_write_fields(model) do
 end
 ```
 
-Whoever writes into a field inside of `f` nevertheless, calls [`fields_were_written!`](@ref) afterwards.
+Whoever writes into a field inside of `f` nevertheless, calls [`fields_were_written!`](@ref) afterwards. So does a callback
+of a `run!` that writes into a field and then calls `time_step!(model, Δt)` itself: the run tells the model only when the
+callback has ended.
 """
 function only_steps_write_fields(f, model)
     fields_were_written!(model)      # before the first of these steps
