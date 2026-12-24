@@ -231,7 +231,7 @@ marches_columns(arch, grid) = false
 end
 
 # With 96 registers 20 warps run beside each other on an H100, with the 128 that the compiler would choose only 16. Then some numbers are spilled,
-# but none inside of a loop
+# but hardly any inside of the loop up a column
 const registers_of_march = (; maxregs = 96)
 
 # The interval that the solutions are expected in, `±SOLUTION_INTERVAL[]`. With zero, every column is solved a second time
