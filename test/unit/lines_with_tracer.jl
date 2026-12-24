@@ -92,6 +92,39 @@ function lines_by_definition(grid, c)
     return occupied, reached
 end
 
+# A scheme that two kernels calculate with to the last digit. On a processor the default division of the weights is a fast one, which a compiler puts
+# together in another way in each kernel: there the weights get ordinary divisions
+same_in_each_kernel(::GPU, scheme) = scheme
+same_in_each_kernel(::CPU, scheme::WENO{N, FT}) where {N, FT} =
+    WENO{N, FT, Oceananigans.Utils.NormalDivision}(scheme.bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
+
+# A warp of a processor has one thread and is never a line, so a kernel that marks lines says that something is everywhere, and its words show no
+# fault. During `f` each thread stands for its line
+with_threads_as_lines(f, ::GPU) = f()
+function with_threads_as_lines(f, ::CPU)
+    Core.eval(Advection, :(@inline has_one_line(i::Int, ::Val{true}) = true))
+    try
+        return Base.invokelatest(f)
+    finally
+        Base.delete_method(Base.invokelatest(which, Advection.has_one_line, (Int, Val{true})))
+    end
+end
+
+# The visits level by level, each asking for its own bit: what the words of bits have to give
+KernelAbstractions.@kernel function visit_level_by_level!(G, grid, scheme, ρ, u, v, w, offset, c, reached, sign, accumulate)
+    i, j = KernelAbstractions.@index(Global, NTuple)
+    line = Advection.line_index(i)
+    below, F = -1, zero(grid)
+    for k in 1:size(grid, 3)
+        if (@inbounds(reached[(k - 1) ÷ 32 + 1, line, j]) >> ((k - 1) % 32)) & 1 != 0
+            F = Advection.visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1)
+            below = k
+        elseif accumulate isa Val{false}
+            Advection.store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
+        end
+    end
+end
+
 unpacked(bits, Nz = Nz) = (b = Array(bits); [(b[(k - 1) ÷ 32 + 1, line, j] >> ((k - 1) % 32)) & 1 == 1 for k in 1:Nz, line in axes(b, 2), j in axes(b, 3)])
 
 for arch in archs, FT in (Float32,)
@@ -431,6 +464,81 @@ for arch in archs, FT in (Float32,)
             @test unpacked(lines.last_cells, height) == [a[L*line, j, k] for k in 1:height, line in 1:Nx÷L, j in 1:Ny]
             @test sum(count_ones, Array(lines.occupied)) == count(occupied)
         end
+    end
+
+    # A word of bits says at once which levels get a zero and which are visited. (The last level of a word, columns that end within one or
+    # with one, and nothing above the last level.) Between walls and in a periodic box, and with tendencies that are there already
+    @testset "Visits of $height levels [$(typeof(arch)), $T, $(nameof(z_topology)) in z]" for T in (Float32, Float64), z_topology in (Bounded, Periodic),
+                                                                                     height in (1, 2, 3, 4, 7, 8, 9, 31, 32, 33, 40, 63, 64, 65, 100)
+        z_topology === Periodic && height < 6 && continue      # (a periodic halo can't be larger than the grid)
+        g = test_grid(arch, T; Nz = height, topology = (Periodic, Periodic, z_topology))
+        V, density, fall = winds(g), CenterField(g), ZFaceField(g)
+        set!(density, (x, y, z) -> exp(-z) * (1 + x / 10)); set!(fall, (x, y, z) -> -1 - x); foreach(fill_halo_regions!, (density, fall))
+        c = tracer(g, Tuple((i, j, k) => 1 + rand() for i in 1:Nx, j in 1:Ny, k in 1:height))
+        s = same_in_each_kernel(arch, scheme_with_lines(test_grid(arch, T; Nz = height)))      # (only a grid with walls has lines of its own)
+        parent(s.bounds.limiter) .= on_architecture(arch, rand(T, size(parent(s.bounds.limiter))))
+        reached, counts, workgroup = s.bounds.lines.reached, (s.bounds.lines.counts,), Advection.advection_workgroup(arch)
+        below_the_top(word) = ~UInt32(0) >> (32 - min(32, height - 32(word - 1)))
+        maps = Any[(word, line, j) -> UInt32(0), (word, line, j) -> ~UInt32(0), (word, line, j) -> rand(UInt32), (word, line, j) -> rand(UInt32) & rand(UInt32) & rand(UInt32)]
+        for level in (1, 8, 9, 32, 33, height)
+            push!(maps, (word, line, j) -> word == (level - 1) ÷ 32 + 1 ? one(UInt32) << ((level - 1) % 32) : UInt32(0))
+        end
+        for bits in maps, accumulate in (false, true)
+            copyto!(reached, [bits(word, line, j) & below_the_top(word) for word in axes(reached, 1), line in axes(reached, 2), j in axes(reached, 3)])
+            results = map((visit_level_by_level!, Advection._visit_flux_divergence!, Advection._visit_words_of_lines!)) do kernel!
+                G = CenterField(g); fill!(parent(G), accumulate ? 3 : NaN)
+                asks_counts = kernel! === visit_level_by_level! ? () : (counts,)
+                launch!(arch, g, :xy, kernel!, G, g, s, density, V.u, V.v, V.w, fall, c, reached, asks_counts..., Val(-1), Val(accumulate); workgroup)
+                Array(parent(G))
+            end
+            @test isequal(results[1], results[2])      # (also in the halos, where nothing is written)
+            @test isequal(results[1], results[3])
+        end
+    end
+
+    # The kernel whose levels load their stencils by address, against the one that hands values on: the limiter, and every bit of the map. (Where a
+    # processor has no warps, each thread answers for itself. With `Val(true)` it stores the bits that it finds, too)
+    with_threads_as_lines(arch) do
+    @testset "The limiter by address, $height levels [$(typeof(arch)), $T, $(nameof(z_topology)) in z]" for T in (Float32, Float64), z_topology in (Bounded, Periodic),
+                                                                                                   height in (1, 2, 3, 4, 7, 8, 9, 31, 32, 33, 40, 63, 64, 65, 98, 100, 103, 104)
+        z_topology === Periodic && height < 6 && continue
+        g = test_grid(arch, T; Nz = height, topology = (Periodic, Periodic, z_topology))
+        Advection.reads_whole_blocks(g) || (@test height in (1, 9, 33, 65); continue)      # (these end more than six levels, the halo of this grid, before the end of a block)
+        some = (T(1), T(-2), T(1.0f-30), T(-0.0f0), T(NaN), T(3.0f5))
+        contents = Any[(), Tuple((i, j, k) => 1 + rand(T) for i in 1:Nx, j in 1:Ny, k in 1:height), Tuple((rand(1:Nx), rand(1:Ny), rand(1:height)) => rand(some) for _ in 1:300),
+                       Tuple((rand(1:Nx), rand(1:Ny), rand(1:height)) => rand(T) for _ in 1:20)]
+        foreach(level -> level <= height && push!(contents, ((L, 3, level) => T(1), (L + 1, 5, level) => T(2), (50, 4, level) => T(1e-20))), unique((1, 8, 9, 32, 33, height)))
+        some_bits = 0
+        for (n, content) in enumerate(contents), maximum in (Inf, 4), warps in (Val(false), Val(true))
+            c = tracer(g, content)
+            n == 1 && (view(parent(c), 12, 9, height + 7) .= 1; view(parent(c), 70, 8, 6) .= 1)      # (nothing but in the halos above and below)
+            results = map((Advection._limit_and_mark!, Advection._limit_and_mark_by_address!)) do kernel!
+                s = same_in_each_kernel(arch, scheme_with_lines(test_grid(arch, T; Nz = height))); b = s.bounds
+                bounds = BoundsPreservation(b.minimum_value, T(maximum), b.maximum_courant_number; b.limiter, b.lines)
+                s = WENO{3, T, typeof(s).parameters[3]}(bounds, s.boundary_extrapolation, s.advecting_velocity_scheme, s.time_discretization)
+                launched = kernel! === Advection._limit_and_mark! ? s : Advection.without_infinite_maximum(s)
+                fill!(parent(b.limiter), 7)
+                names = (:occupied, :first_cells, :last_cells, :beyond)
+                foreach(name -> fill!(getfield(b.lines, name), 0xaaaaaaaa), names)
+                launch!(arch, g, :xy, kernel!, b.limiter, g, launched, c, b.lines, warps, Val(8); workgroup = Advection.GROUP_OF_LINES)
+                (Array(parent(b.limiter)), map(name -> Array(getfield(b.lines, name)), names))
+            end
+            (θ, words), (θ′, words′) = results
+            @test isequal(θ, θ′)
+            @test words == words′
+            warps === Val(true) && (some_bits += count(word -> count_ones(word) in 1:min(height, 32)-1, first(words)))      # (of the words of the occupied lines)
+        end
+        @test height == 1 || some_bits > 0
+    end
+    end
+
+    @testset "An infinite maximum leaves the launch, and a finite one stays [$(typeof(arch)), $FT]" begin
+        with(maximum) = (b = scheme.bounds; WENO{3, FT, typeof(scheme).parameters[3]}(BoundsPreservation(b.minimum_value, FT(maximum), b.maximum_courant_number; b.limiter, b.lines),
+                                                                                    scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization))
+        @test Advection.without_infinite_maximum(with(Inf)).bounds isa Advection.BoundsPreservationFromBelow
+        @test Advection.without_infinite_maximum(with(1)) === with(1) && Advection.without_infinite_maximum(with(-Inf)) === with(-Inf)
+        @test Advection.reads_whole_blocks(test_grid(arch, FT; Nz = 100)) && !Advection.reads_whole_blocks(test_grid(arch, FT; Nz = 97))
+        arch isa CPU && @test !Advection.has_one_line(1, Val(true))      # (`with_threads_as_lines` is over)
     end
 
     # The rim is copied where both directions are periodic, and computed elsewhere

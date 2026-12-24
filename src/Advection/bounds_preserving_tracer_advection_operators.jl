@@ -51,7 +51,28 @@ Architectures.on_architecture(to, bounds::BoundsPreservation) =
 const _ε₂ = 1e-20
 
 # Note: this can probably be generalized to include UpwindBiased
-const BoundsPreservingWENO  = WENO{<:Any, <:Any, <:Any, <:Any, <:BoundsPreservation}
+# The same without a maximum, for the launch of a limiter whose maximum is infinite: a scheme in a model keeps its type
+struct BoundsPreservationFromBelow{FT, L, Z}
+    minimum_value :: FT
+    maximum_courant_number :: FT
+    harmless_distance :: FT
+    limiter :: L
+    lines :: Z
+end
+
+Adapt.adapt_structure(to, bounds::BoundsPreservationFromBelow) =
+    BoundsPreservationFromBelow(Adapt.adapt(to, bounds.minimum_value), Adapt.adapt(to, bounds.maximum_courant_number), Adapt.adapt(to, bounds.harmless_distance),
+                                Adapt.adapt(to, bounds.limiter), nothing)
+
+without_infinite_maximum(scheme) = scheme
+function without_infinite_maximum(scheme::WENO{N, FT, WCT, <:Any, <:BoundsPreservation}) where {N, FT, WCT}
+    b = scheme.bounds
+    isinf(b.maximum_value) && b.maximum_value > 0 || return scheme
+    bounds = BoundsPreservationFromBelow(b.minimum_value, b.maximum_courant_number, b.harmless_distance, b.limiter, b.lines)
+    return WENO{N, FT, WCT}(bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
+end
+
+const BoundsPreservingWENO  = WENO{<:Any, <:Any, <:Any, <:Any, <:Union{BoundsPreservation, BoundsPreservationFromBelow}}
 const BoundsPreservingWENO5 = WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation}
 
 # The factor is one wherever nothing had to be limited
@@ -92,6 +113,10 @@ end
 end
 @inline centered_stencil_has_data(i, j, k, grid, scheme, dir) = false
 
+# Between two walls, the lowest node of a stencil can only lie below the first cell, and the highest one above the last
+@inline centered_stencil_has_data(i, j, k, grid::AbstractUnderlyingGrid{<:Any, <:Any, <:Any, Bounded}, ::WENO{N, <:Any, <:Any, <:Any, <:BoundsPreservationFromBelow}, ::Val{3}) where N =
+    (k - N >= 0) & ((k + N - 1) % Int32 <= size(grid, 3) % Int32)
+
 @inline function centered_stencil_values(i, j, k, grid, ::WENO{N}, dir, c, cᵢ) where N
     return ntuple(@inline(m -> m == N ? cᵢ : getvalue(c, shifted_indices(i, j, k, dir, m - N)..., grid)), Val(2N - 1))
 end
@@ -123,6 +148,9 @@ for buffer in advection_buffers[2:end], FT in fully_supported_float_types
     @eval @inline inverse_farthest_reconstruction(::WENO{$buffer, $FT}) = $(FT(1 / farthest_reconstruction(buffer)))
 end
 
+@inline distance_from_bounds(bounds, cᵢ) = min(abs(cᵢ - bounds.minimum_value), abs(bounds.maximum_value - cᵢ))
+@inline distance_from_bounds(bounds::BoundsPreservationFromBelow, cᵢ) = abs(cᵢ - bounds.minimum_value)
+
 """
     harmless_slope(scheme, cᵢ)
 
@@ -130,11 +158,11 @@ How much the value may change from cell to cell around a cell with the value `c�
 bounds-preserving `scheme` can't change its rescaling factor.
 """
 @inline function harmless_slope(scheme::BoundsPreservingWENO, cᵢ::FT) where FT
-    (; minimum_value, maximum_value, harmless_distance) = scheme.bounds
+    (; harmless_distance) = scheme.bounds
     ε₂ = convert(FT, _ε₂)
     # the smoothness indicators of values beyond √floatmax overflow
     largest = convert(FT, 1e17)
-    distance = min(abs(cᵢ - minimum_value), abs(maximum_value - cᵢ), largest)
+    distance = min(distance_from_bounds(scheme.bounds, cᵢ), largest)
     slope_at_one = harmless_distance * inverse_farthest_reconstruction(scheme)
 
     # The second term, and the 1 % in `harmless_distance`, are more than all sums, products and approximate divisions are rounded by,
@@ -200,8 +228,6 @@ end
     FT = eltype(c)
     ε₂ = convert(FT, _ε₂)
 
-    cᵐⁱⁿ = scheme.bounds.minimum_value
-    cᵐᵃˣ = scheme.bounds.maximum_value
     cᵢ = center_value(i, j, k, c, loads_first)
 
     ψx, ψy, ψz = centered_stencils(i, j, k, grid, scheme, c, cᵢ, loads_first)
@@ -210,11 +236,17 @@ end
     m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(2), c, cᵢ, m, M, ψy, slope)
     m, M = reconstruction_extrema(i, j, k, grid, scheme, Val(3), c, cᵢ, m, M, ψz, slope)
 
-    θᵐᵃˣ = abs((cᵐᵃˣ - cᵢ) / (M - cᵢ + ε₂))
-    θᵐⁱⁿ = abs((cᵐⁱⁿ - cᵢ) / (m - cᵢ - ε₂))
-
-    return min(θᵐᵃˣ, θᵐⁱⁿ, one(FT))
+    return rescaling_factor(scheme.bounds, cᵢ, m, M, ε₂)
 end
+
+@inline function rescaling_factor(bounds, cᵢ, m, M, ε₂)
+    θᵐᵃˣ = abs((bounds.maximum_value - cᵢ) / (M - cᵢ + ε₂))
+    θᵐⁱⁿ = abs((bounds.minimum_value - cᵢ) / (m - cᵢ - ε₂))
+    return min(θᵐᵃˣ, θᵐⁱⁿ, one(cᵢ))
+end
+
+# (with an infinite maximum θᵐᵃˣ is infinite, too, as long as M - cᵢ is finite)
+@inline rescaling_factor(bounds::BoundsPreservationFromBelow, cᵢ, m, M, ε₂) = min(abs((bounds.minimum_value - cᵢ) / (m - cᵢ - ε₂)), one(cᵢ))
 
 @kernel function _compute_bounds_preserving_limiter!(θ, grid, scheme, c)
     i, j, k = @index(Global, NTuple)

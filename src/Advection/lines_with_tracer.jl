@@ -260,7 +260,12 @@ const MOST_LINES = 75        # percent
 #####
 ##### Visit the levels of a line whose bit is set
 #####
+##### There are two kernels, with the same bits. `_visit_flux_divergence!` asks for the bit of each level. `_visit_words_of_lines!` loads a
+##### word once, and it says everything about its levels: the ones that are left out get their zeros first, and then the others are visited.
+##### There levels are counted in 32 bits.
+#####
 
+# (other packages ask it, too: does the advection of any water reach this cell's line?)
 @inline is_set(bits, k, line, row) =
     (@inbounds(bits[(k - 1) ÷ LEVELS_PER_WORD + 1, line, row]) >> ((k - 1) % LEVELS_PER_WORD)) & 1 != 0
 
@@ -276,6 +281,16 @@ const MOST_LINES = 75        # percent
     return state
 end
 
+# The same for bits that somebody has made from a few levels, the lowest bit for the one above `k₀`. (`f` must not capture a variable that
+# is assigned again, or it can't be compiled for a GPU.)
+@inline function visit_set_levels(f::F, state, bits, k₀) where F
+    while bits != 0
+        state = f(k₀ + trailing_zeros(bits) % Int32 + Int32(1), state)
+        bits &= bits - one(bits)
+    end
+    return state
+end
+
 # All values of a level are loaded before anything is computed, so that a warp waits for them once. From here on, `c` is
 # only asked for what an extrapolation at a wall needs.
 @inline values_along(c, i, j, k, dir, c₀) =
@@ -284,9 +299,9 @@ end
 
 @inline limiters_along(θ, i, j, k, dir, θ₀) = @inbounds (θ[shifted_indices(i, j, k, dir, -1)...], θ₀, θ[shifted_indices(i, j, k, dir, 1)...])
 
-# The value at the lower face of (i, j, k) along `dir`, from the three cells on each side
-@inline function limited_face_value(i, j, k, grid, scheme, dir, velocity, ψ::NTuple{6, Any}, θ⁻, θ⁺, c)
-    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, scheme, dir, (Center(), Center(), Center()), c)
+# The value at the lower face of (i, j, k) along `dir`, from the three cells on each side. (`at_walls` says how the stencil is extrapolated there)
+@inline function limited_face_value(i, j, k, grid, scheme, dir, velocity, ψ::NTuple{6, Any}, θ⁻, θ⁺, c, at_walls = scheme)
+    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, at_walls, dir, (Center(), Center(), Center()), c)
     ĉ = weno_reconstruct_stencil(ψₛ, grid, scheme, bias(velocity))
     return @inbounds rescaled_upwind_reconstruction(ĉ, velocity, θ⁻, θ⁺, ψ[3], ψ[4])
 end
@@ -300,19 +315,38 @@ end
     return M⁺ * c⁺ - M⁻ * c⁻
 end
 
-@inline function vertical_tracer_flux(i, j, k, grid, scheme, ρAz, wᵀ, ψ, θ⁻, θ⁺, c)
+@inline function vertical_tracer_flux(i, j, k, grid, scheme, ρAz, wᵀ, ψ, θ⁻, θ⁺, c, at_walls)
     w̃ = explicit_velocity_scale_scalar(wᵀ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), time_discretization(scheme)) * wᵀ
     M = ρAz * w̃
-    return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c))
+    return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c, at_walls))
 end
 
 @inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{true}) = nothing
 @inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{false}) =
     store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
 
+# The bits of the first `n` levels of a word, with `n` ≥ 1. (The compiler doesn't see by itself that the shift is smaller than a word)
+@inline first_bits(n::Int32) = ~zero(LevelBits) >> ((Int32(LEVELS_PER_WORD) - min(n, Int32(LEVELS_PER_WORD))) & Int32(LEVELS_PER_WORD - 1))
+
+@inline store_zero_if!(G, i, j, k, yes, grid, sign) = (yes && store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false)); nothing)
+
+@inline store_block_of_zeros!(G, i, j, k₀, missing_levels, grid, sign, ::Val{N}) where N =
+    (ntuple(@inline(n -> store_zero_if!(G, i, j, Int(k₀) + n, missing_levels & (one(LevelBits) << (n - 1)) != 0, grid, sign)), Val(N)); nothing)
+
+# Zeros on the levels above `k₀` whose bit is set in `missing_levels`, unless there is something to add to
+@inline store_zeros_of_word!(G, i, j, k₀, missing_levels, grid, sign, ::Val{true}) = nothing
+@inline function store_zeros_of_word!(G, i, j, k₀, missing_levels, grid, sign, ::Val{false})
+    while missing_levels != 0
+        store_block_of_zeros!(G, i, j, k₀, missing_levels, grid, sign, Val(LOADED_AHEAD))
+        missing_levels >>= LOADED_AHEAD
+        k₀ += Int32(LOADED_AHEAD)
+    end
+    return nothing
+end
+
 # The flux divergence of one level. `F⁻` is the flux through its lower face if the level below was visited, and is
 # computed here if this level is a `fresh` start. Returns the flux through the upper face
-@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh)
+@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh, at_walls = scheme)
     θ = scheme.bounds.limiter
     x, y, z = Val(1), Val(2), Val(3)
     c₀, θ₀ = @inbounds c[i, j, k], θ[i, j, k]
@@ -333,11 +367,11 @@ end
     N⁻ = ℑyᵃᶠᵃ(i, j,   k, grid, ρ) * Ayᶜᶠᶜ(i, j,   k, grid) * v⁻
 
     if fresh
-        F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c)
+        F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c, at_walls)
     end
     dx = flux_difference(i, j, k, grid, scheme, x, M⁻, M⁺, u⁻, u⁺, ψx, θx, c)
     dy = flux_difference(i, j, k, grid, scheme, y, N⁻, N⁺, v⁻, v⁺, ψy, θy, c)
-    F⁺ = @inbounds vertical_tracer_flux(i, j, k + 1, grid, scheme, ρAz⁺, w⁺, upper_face(ψz), θz[2], θz[3], c)
+    F⁺ = @inbounds vertical_tracer_flux(i, j, k + 1, grid, scheme, ρAz⁺, w⁺, upper_face(ψz), θz[2], θz[3], c, at_walls)
     store_flux_divergence!(G, i, j, k, V⁻¹ᶜᶜᶜ(i, j, k, grid) * ((dx + dy) + (F⁺ - F⁻)), sign, accumulate)
     return F⁺
 end
@@ -353,6 +387,32 @@ end
         visit_levels((-1, zero(grid)), reached, line, j) do k, (below, F)
             @inline
             (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1))
+        end
+    end
+end
+
+# The levels above `k₀` whose bit is set, from the bottom to the top. `below` is the last level that was visited, and `F` the flux through
+# its upper face: it is the one through the lower face of the next level, if that is visited, too
+@inline function visit_word!(below, F, bits, k₀, i, j, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate)
+    while bits != 0
+        k = k₀ + trailing_zeros(bits) % Int32 + Int32(1)
+        F = visit_flux_divergence!(i, j, Int(k), G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - Int32(1), ExtrapolationBetweenWalls(scheme))
+        below = k
+        bits &= bits - one(LevelBits)
+    end
+    return below, F
+end
+
+@accuracy approximate_divisions @kernel function _visit_words_of_lines!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
+    i, j = @index(Global, NTuple)
+    if visit_lines(counts, grid)
+        line, last = line_index(i), size(grid, 3) % Int32
+        below, F = Int32(-1), zero(grid)
+        for word in Int32(1):(size(reached, 1) % Int32)
+            bits = @inbounds reached[word, line, j]
+            k₀ = Int32(LEVELS_PER_WORD) * (word - Int32(1))
+            store_zeros_of_word!(G, i, j, k₀, ~bits & first_bits(last - k₀), grid, sign, accumulate)
+            below, F = visit_word!(below, F, bits, k₀, i, j, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate)
         end
     end
 end
@@ -436,6 +496,87 @@ end
     has_first_cell && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
 end
 
+#####
+##### The same limiter, in which a level that holds something loads its whole stencil by address
+#####
+##### The kernel above hands the values of a block on from level to level, so that each is loaded once. That takes 14 registers and moves
+##### all of them at each level. The values of the block were loaded just before, so they are near: a level can load them again. Then a block
+##### only has to know which of its levels hold something. Its eight addresses are one address with eight constants.
+#####
+##### The last block loads halo cells where it ends above the last level, see `reads_whole_blocks`.
+#####
+
+@inline raw_bits(c) = reinterpret(Base.uinttype(typeof(c)), c)
+@inline line_has(yes) = Utils.warp_ballot(yes) != 0
+
+# (`k` is an `Int`, and nothing is clamped, so that all levels have one address)
+@inline values_of_levels(c, i, j, k, ::Val{N}) where N = ntuple(@inline(n -> @inbounds(c[i, j, k + n - 1])), Val(N))
+@inline levels_of_cell(values::NTuple{N, Any}) where N = reduce(|, ntuple(@inline(n -> bit(holds_something(@inbounds(values[n])), n - 1)), Val(N)))
+@inline levels_of_line(values::NTuple{N, Any}) where N = reduce(|, ntuple(@inline(n -> bit(line_has(holds_something(@inbounds(values[n]))), n - 1)), Val(N)))
+
+@inline store_zero_there!(θ, i, j, k, there, grid) = (there && (@inbounds θ[i, j, k] = zero(grid)); nothing)
+@inline store_zeros_where!(θ, i, j, k, levels, grid, ::Val{N}) where N =
+    (ntuple(@inline(n -> store_zero_there!(θ, i, j, k + n - 1, levels & (one(LevelBits) << (n - 1)) != 0, grid)), Val(N)); nothing)
+
+# The limiter on the levels from `k₀` on whose bits are set
+@inline function limit_levels!(θ, i, j, k₀, bits, grid, scheme, c)
+    while bits != 0
+        k = Int(k₀ + trailing_zeros(bits) % Int32)
+        @inbounds θ[i, j, k] = bounds_preserving_limiter(i, j, k, grid, scheme, c, Val(true))
+        bits &= bits - one(LevelBits)
+    end
+    return nothing
+end
+
+@accuracy approximate @kernel function _limit_and_mark_by_address!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
+    i, j = @index(Global, NTuple)
+    Nz, W, N = Int32(size(grid, 3)), Int32(LEVELS_PER_WORD), Int32(ahead)
+    line, cell = line_index(i), (i - 1) % LINE_LENGTH
+    one_line = has_one_line(i, warps)      # (see above)
+    everywhere = ifelse(one_line, zero(LevelBits), ~zero(LevelBits))
+    has_first_cell = warps === Val(true) && ((cell == 0) | !one_line)
+    has_last_cell = warps === Val(true) && ((cell == LINE_LENGTH - 1) | !one_line)
+
+    for word in Int32(1):cld(Nz, W)
+        k₁, k₂ = W * (word - Int32(1)) + Int32(1), min(W * word, Nz)
+        inside = ~zero(LevelBits) >> ((W - Int32(1) - (k₂ - k₁)) & Int32(LEVELS_PER_WORD - 1))      # the last block can end above the last level
+        occupied = own = zero(LevelBits)
+
+        for block in Int32(0):(k₂ - k₁) ÷ N
+            k₀ = k₁ + N * block
+            values = values_of_levels(c, i, j, Int(k₀), Val(ahead))
+            if !line_has(reduce(|, map(raw_bits, values)) != 0) && k₀ + N - Int32(1) <= Nz
+                store_zeros!(θ, i, j, Int(k₀), grid, Val(ahead))
+            else
+                shift = (N * block) & Int32(LEVELS_PER_WORD - 1)
+                here = levels_of_line(values) & (inside >> shift)
+                occupied |= here << shift
+                own |= levels_of_cell(values) << shift
+                store_zeros_where!(θ, i, j, Int(k₀), ~here & (inside >> shift), grid, Val(ahead))
+                limit_levels!(θ, i, j, k₀, here, grid, scheme, c)
+            end
+        end
+
+        if has_first_cell
+            @inbounds lines.occupied[word, line, j] = (occupied | everywhere) & inside
+            @inbounds lines.first_cells[word, line, j] = (own | everywhere) & inside
+        end
+        if has_last_cell
+            @inbounds lines.last_cells[word, line, j] = (own | everywhere) & inside
+        end
+    end
+
+    below = line_has(holds_something(@inbounds c[i, j, 0]))
+    above = line_has(holds_something(@inbounds c[i, j, Int(Nz) + 1]))
+    has_first_cell && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
+end
+
+# Is there memory up to the end of the last block?
+reads_whole_blocks(grid) = LOADED_AHEAD * cld(size(grid, 3), LOADED_AHEAD) <= size(grid, 3) + Grids.halo_size(grid, 3)
+
+# Listing `F228` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on
+limits_by_address(grid) = Utils.switched_on("F228") && reads_whole_blocks(grid)
+
 # The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column
 @inline function rim_column(n, side, grid)
     Nx, Ny = size(grid, 1), size(grid, 2)
@@ -475,8 +616,16 @@ is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where
 ##### Launches
 #####
 
-@inline Utils.kernel_backend(arch, grid, ::typeof(_visit_flux_divergence!)) =
+# Listing `F224` in the environment variable `AEOLUS_INFRA_ENABLE` turns the second kernel on
+visits_words() = Utils.switched_on("F224")
+
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_visit_flux_divergence!), typeof(_visit_words_of_lines!)}) =
     Utils.with_kernel_hints(device(arch); dual_scalar_slp = true, maxregs = 64)
+
+# (It takes 55 registers, so 32 warps fit beside each other. With a limit of 48 there would be 40, and nothing would be spilled, but on an
+# H100 that was 2 % slower in a young storm and no faster in an old one)
+@inline Utils.kernel_backend(arch, grid, ::typeof(_limit_and_mark_by_address!)) =
+    Utils.with_kernel_hints(device(arch); maxregs = 64)
 
 """
     with_tracer_lines(scheme, grid)
@@ -533,10 +682,10 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
                                  x_faces = nothing, maxregs = zstream_registers(Val(K))) where K
     workgroup = advection_workgroup(arch)
     counts = line_counts(lines)
-    ntuple(Val(K)) do n
-        launch!(arch, grid, :xy, _visit_flux_divergence!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
-                offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
-    end
+    visit!(kernel!, n) = launch!(arch, grid, :xy, kernel!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
+                                 offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
+    words = visits_words()
+    ntuple(@inline(n -> words ? visit!(_visit_words_of_lines!, n) : visit!(_visit_flux_divergence!, n)), Val(K))
     K > 1 && launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
                      offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
     foreach(l -> use_lines!(l, accumulate), lines)
@@ -549,8 +698,13 @@ function limit_and_mark_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, 
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     warps = supports_warp_compaction(child_architecture(arch))
+    by_address = limits_by_address(grid)
     ntuple(Val(K)) do n
-        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        if by_address
+            launch!(arch, grid, :xy, _limit_and_mark_by_address!, limiters[n], grid, without_infinite_maximum(schemes[n]), fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        else
+            launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        end
         warps || launch!(arch, grid, KernelParameters((Nx ÷ LINE_LENGTH, Ny), (0, 0)), _mark_lines_without_warps!, lines[n], fields[n], Nz)
         lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
     end

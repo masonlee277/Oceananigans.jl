@@ -48,7 +48,6 @@ const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 function __init__()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
-    !precompiling && UT.switched_on("F148") && @eval fills_places() = true
     !precompiling && (UT.switched_off("F99") || UT.switched_off("F116") || GD.gpu_layout_mode() !== :aligned_pitched) &&
         @eval @inline UT.line_start(::CUDABackend) = nothing
     UT.name_accuracies!(UT.APPROXIMATE_MATH[])
@@ -108,11 +107,8 @@ function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     return min(by_memory, warps ÷ cld(width, 32))
 end
 
-UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args) =
-    (kernel = compiled_kernel(loop!, ndrange, launch_args); isnothing(kernel) ? nothing : Int(CUDA.registers(kernel)))
-
 # As `launch_kernel` of KernelAbstractions, up to the launch
-function compiled_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
+function UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
     device_backend, sizes_loop = backend(loop!), KernelAbstractions.sizes_only(loop!)
     skip, ndrange, workgroup, iterspace = KernelAbstractions.launch_setup(sizes_loop, ndrange, nothing)
     skip && return nothing
@@ -128,7 +124,7 @@ function compiled_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_args)
                   first(KernelAbstractions.expect_coverage(device_backend, mode, range, iterspace, false, Val(1)))
         kernel = KernelAbstractions.kernel_function_converted(device_backend, loop!.f, covered ? KernelAbstractions.without_bounds_check(types) : types,
                                                               types, context, arguments; KernelAbstractions.compiler_options(loop!)...)
-        return kernel.kern.kernel
+        return Int(CUDA.registers(kernel.kern.kernel))
     finally
         KernelAbstractions.release_converted_state(device_backend, state)
     end
@@ -290,24 +286,6 @@ function row_workgroup(widths, Wx, Wy, Wz...)
 end
 
 row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
-
-# The place of a warp is free again only when all warps of its group have ended, so in groups of 8 warps some places are always empty.
-# Groups of two rows fill them. Listing `F148` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts turns that on.
-# A kernel whose groups go up the columns keeps its 8 rows: it runs for long, and its rows share what they load on each level.
-fills_places() = false
-const CellGroups = Union{StaticSize{(32, 8)}, StaticSize{(16, 16)}}
-
-@inline UT.choose_group_rows(loop!::Kernel{<:CUDABackend, <:CellGroups}, worksize::StaticSize, device_args, ndrange_of) =
-    fills_places() && length(NDIteration.get(worksize)) == 3 ? with_small_groups(loop!, worksize, device_args, ndrange_of) : loop!
-
-function with_small_groups(loop!::Kernel{B, StaticSize{S}, N, F}, worksize, device_args, ndrange_of) where {B, S, N, F}
-    small_loop! = Kernel{B, StaticSize{(S[1], 64 ÷ S[1])}, N, F}(backend(loop!), loop!.f)
-    launch_args = map(arg -> UT.specialize_for_launch(arg, KernelAbstractions.workgroupsize(small_loop!), worksize), device_args)
-    kernel = compiled_kernel(small_loop!, ndrange_of(small_loop!, worksize), launch_args)
-    return isnothing(kernel) || goes_up_columns(kernel) ? loop! : small_loop!
-end
-
-goes_up_columns(kernel) = isdefined(CUDA.CUDACore, :GOES_UP_COLUMNS) && kernel.levels_in_use & CUDA.CUDACore.GOES_UP_COLUMNS != 0
 
 @inline UT.workgroup_layout(::CUDABackend, grid_size) = StaticSize(row_workgroup((32,), grid_size...))
 @inline UT.workgroup_layout(::CUDABackend, grid_size, ::Val{:yz}) = StaticSize(UT.heuristic_workgroup(grid_size...))
@@ -626,6 +604,11 @@ end
 
 # Use faster versions of `newton_div` on Nvidia GPUs
 CUDA.@device_override UT.newton_div(::Type{UT.BackendOptimizedDivision}, a, b) = a * fast_inv_cuda(b)
+
+# (Julia's fast functions keep subnormal numbers, which takes 3 to 6 instructions more for each)
+CUDA.@device_override UT.approximate_log2(x::Float32) = ccall("llvm.nvvm.lg2.approx.ftz.f", llvmcall, Float32, (Float32,), x)
+CUDA.@device_override UT.approximate_exp2(x::Float32) = ccall("llvm.nvvm.ex2.approx.ftz.f", llvmcall, Float32, (Float32,), x)
+CUDA.@device_override UT.approximate_inverse(x::Float32) = ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Float32, (Float32,), x)
 
 function fast_inv_cuda(a::Float64)
     # Get the approximate reciprocal
@@ -2073,10 +2056,10 @@ end
 CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot_sync(UInt32(0xffffffff), predicate)
 
 # Exact quotients without a branch (`Utils.exact_quotient`). The product is an instruction of its own, which nothing fuses with a sum. For all
-# divisors with 24 ones, two corrections of the first guess gave the nearest number on an H100 (24 December 2026). No other chip was tested
+# 2^23 mantissas, one correction of the first guess gave the nearest number on an H100 (24 December 2026). No other chip was tested
 CUDA.@device_override @inline UT.approximate_reciprocal(b::Float32) = ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Float32, (Float32,), b)
 CUDA.@device_override @inline UT.rounded_product(x::Float32, y::Float32) = ccall("llvm.nvvm.mul.rn.f", llvmcall, Float32, (Float32, Float32), x, y)
-CUDA.@device_override @inline UT.corrects_all_ones() = (capability = CUDA.compute_capability(); (capability.major == 9) & (capability.minor == 0))
+CUDA.@device_override @inline UT.one_correction_is_enough() = (capability = CUDA.compute_capability(); (capability.major == 9) & (capability.minor == 0))
 
 # (timed on an H100 only. A warp whose columns aren't all in the grid can't vote)
 SO.marches_columns(::CUDAGPU, grid) =

@@ -5,7 +5,8 @@ using Oceananigans.Diagnostics: nan_detected, reset_nan_checker!
 using Oceananigans.DistributedComputations: all_reduce, check_field_tags
 using Oceananigans.Fields: set!
 using Oceananigans.OutputWriters: WindowedTimeAverage, TimeFilteredOutput, TimeDerivative, checkpoint_path, load_checkpoint_state
-using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, only_steps_write_fields, remembers_fields, time_step!, unit_time, update_state!
+using Oceananigans.TimeSteppers: anybody_may_write_fields, complete_fields!, fields_were_written!, may_write_fields, next_time, only_steps_write_fields,
+                                 reads_only_clock, remembers_fields, time_step!, unit_time, update_state!
 using Oceananigans.Utils: IterationInterval, PrecedingIterations, schedule_aligned_time_step
 
 # Simulations are for running
@@ -167,7 +168,7 @@ function run!(sim; pickup=false, checkpoint_at_end=false)
     sim.run_wall_time = 0.0
     reset_nan_checker!(sim)
 
-    only_steps_write_fields(sim.model) do      # and the callbacks, after which `time_step!` tells the model
+    only_steps_write_fields(sim.model; nobody_reads = true) do      # but callbacks and output, before and after which `time_step!` tells the model
         while sim.running
             time_step!(sim)
         end
@@ -216,6 +217,12 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation, Δt)
     return time_step!(sim)
 end
 
+# A schedule may read fields to find out
+function is_due(item, model)
+    reads_only_clock(item.schedule) || complete_fields!(model)
+    return item.schedule(model)
+end
+
 runs_after_each_step(schedule) = false
 runs_after_each_step(schedule::IterationInterval) = schedule.interval == 1
 
@@ -241,7 +248,10 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
     start_time_step = time_ns()
 
     initial_time_step = !(sim.initialized)
-    initial_time_step && initialize!(sim)
+    if initial_time_step
+        complete_fields!(sim.model)      # it may have made steps before
+        initialize!(sim)
+    end
 
     Δt = if sim.align_time_step
         aligned_time_step(sim, sim.Δt)
@@ -265,15 +275,19 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
         time_step!(sim.model, Δt, callbacks=model_callbacks)
     end
 
-    # Callbacks and callback-like things
+    # Callbacks and callback-like things, each behind what the step has left to the next one
     for diag in values(sim.diagnostics)
-        diag.schedule(sim.model) && run_diagnostic!(diag, sim.model)
+        if is_due(diag, sim.model)
+            complete_fields!(sim.model)
+            run_diagnostic!(diag, sim.model)
+        end
     end
 
     for (name, callback) in pairs(sim.callbacks)
-        if callback.callsite isa TimeStepCallsite && callback.schedule(sim.model)
+        if callback.callsite isa TimeStepCallsite && is_due(callback, sim.model)
+            reads_only_clock(callback) || complete_fields!(sim.model)
             try
-                callback(sim)
+                anybody_may_write_fields(() -> callback(sim))      # also if it makes time steps itself
             finally      # a callback that ends with an error may have written, too
                 may_write_fields(callback) && forget_after_callback!(sim.model, name, callback)
             end
@@ -281,7 +295,10 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
     end
 
     for writer in values(sim.output_writers)
-        writer.schedule(sim.model) && write_output!(writer, sim)
+        if is_due(writer, sim.model)
+            complete_fields!(sim.model)
+            write_output!(writer, sim)
+        end
     end
 
     if initial_time_step && sim.verbose
