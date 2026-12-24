@@ -496,6 +496,87 @@ end
     has_first_cell && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
 end
 
+#####
+##### The same limiter, in which a level that holds something loads its whole stencil by address
+#####
+##### The kernel above hands the values of a block on from level to level, so that each is loaded once. That takes 14 registers and moves
+##### all of them at each level. The values of the block were loaded just before, so they are near: a level can load them again. Then a block
+##### only has to know which of its levels hold something. Its eight addresses are one address with eight constants.
+#####
+##### The last block loads halo cells where it ends above the last level, see `reads_whole_blocks`.
+#####
+
+@inline raw_bits(c) = reinterpret(Base.uinttype(typeof(c)), c)
+@inline line_has(yes) = Utils.warp_ballot(yes) != 0
+
+# (`k` is an `Int`, and nothing is clamped, so that all levels have one address)
+@inline values_of_levels(c, i, j, k, ::Val{N}) where N = ntuple(@inline(n -> @inbounds(c[i, j, k + n - 1])), Val(N))
+@inline levels_of_cell(values::NTuple{N, Any}) where N = reduce(|, ntuple(@inline(n -> bit(holds_something(@inbounds(values[n])), n - 1)), Val(N)))
+@inline levels_of_line(values::NTuple{N, Any}) where N = reduce(|, ntuple(@inline(n -> bit(line_has(holds_something(@inbounds(values[n]))), n - 1)), Val(N)))
+
+@inline store_zero_there!(θ, i, j, k, there, grid) = (there && (@inbounds θ[i, j, k] = zero(grid)); nothing)
+@inline store_zeros_where!(θ, i, j, k, levels, grid, ::Val{N}) where N =
+    (ntuple(@inline(n -> store_zero_there!(θ, i, j, k + n - 1, levels & (one(LevelBits) << (n - 1)) != 0, grid)), Val(N)); nothing)
+
+# The limiter on the levels from `k₀` on whose bits are set
+@inline function limit_levels!(θ, i, j, k₀, bits, grid, scheme, c)
+    while bits != 0
+        k = Int(k₀ + trailing_zeros(bits) % Int32)
+        @inbounds θ[i, j, k] = bounds_preserving_limiter(i, j, k, grid, scheme, c, Val(true))
+        bits &= bits - one(LevelBits)
+    end
+    return nothing
+end
+
+@kernel function _limit_and_mark_by_address!(θ, grid, scheme, c, lines, warps, ::Val{ahead}) where ahead
+    i, j = @index(Global, NTuple)
+    Nz, W, N = Int32(size(grid, 3)), Int32(LEVELS_PER_WORD), Int32(ahead)
+    line, cell = line_index(i), (i - 1) % LINE_LENGTH
+    one_line = has_one_line(i, warps)      # (see above)
+    everywhere = ifelse(one_line, zero(LevelBits), ~zero(LevelBits))
+    has_first_cell = warps === Val(true) && ((cell == 0) | !one_line)
+    has_last_cell = warps === Val(true) && ((cell == LINE_LENGTH - 1) | !one_line)
+
+    for word in Int32(1):cld(Nz, W)
+        k₁, k₂ = W * (word - Int32(1)) + Int32(1), min(W * word, Nz)
+        inside = ~zero(LevelBits) >> ((W - Int32(1) - (k₂ - k₁)) & Int32(LEVELS_PER_WORD - 1))      # the last block can end above the last level
+        occupied = own = zero(LevelBits)
+
+        for block in Int32(0):(k₂ - k₁) ÷ N
+            k₀ = k₁ + N * block
+            values = values_of_levels(c, i, j, Int(k₀), Val(ahead))
+            if !line_has(reduce(|, map(raw_bits, values)) != 0) && k₀ + N - Int32(1) <= Nz
+                store_zeros!(θ, i, j, Int(k₀), grid, Val(ahead))
+            else
+                shift = (N * block) & Int32(LEVELS_PER_WORD - 1)
+                here = levels_of_line(values) & (inside >> shift)
+                occupied |= here << shift
+                own |= levels_of_cell(values) << shift
+                store_zeros_where!(θ, i, j, Int(k₀), ~here & (inside >> shift), grid, Val(ahead))
+                limit_levels!(θ, i, j, k₀, here, grid, scheme, c)
+            end
+        end
+
+        if has_first_cell
+            @inbounds lines.occupied[word, line, j] = (occupied | everywhere) & inside
+            @inbounds lines.first_cells[word, line, j] = (own | everywhere) & inside
+        end
+        if has_last_cell
+            @inbounds lines.last_cells[word, line, j] = (own | everywhere) & inside
+        end
+    end
+
+    below = line_has(holds_something(@inbounds c[i, j, 0]))
+    above = line_has(holds_something(@inbounds c[i, j, Int(Nz) + 1]))
+    has_first_cell && store_beyond!(lines, below | !one_line, above | !one_line, line, j)
+end
+
+# Is there memory up to the end of the last block?
+reads_whole_blocks(grid) = LOADED_AHEAD * cld(size(grid, 3), LOADED_AHEAD) <= size(grid, 3) + Grids.halo_size(grid, 3)
+
+# Listing `F228` in the environment variable `AEOLUS_INFRA_ENABLE` turns it on
+limits_by_address(grid) = Utils.switched_on("F228") && reads_whole_blocks(grid)
+
 # The limiter of the first halo cells beside the interior: on each of two sides a row with its corners, and then a column
 @inline function rim_column(n, side, grid)
     Nx, Ny = size(grid, 1), size(grid, 2)
@@ -543,6 +624,11 @@ visits_words() = Utils.switched_on("F224")
 
 @inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_mark!), typeof(_limit_halo_cells!)}) =
     Utils.with_kernel_hints(device(arch); Utils.math_hints()...)
+
+# (It takes 55 registers, so 32 warps fit beside each other. With a limit of 48 there would be 40, and nothing would be spilled, but on an
+# H100 that was 2 % slower in a young storm and no faster in an old one)
+@inline Utils.kernel_backend(arch, grid, ::typeof(_limit_and_mark_by_address!)) =
+    Utils.with_kernel_hints(device(arch); Utils.math_hints()..., maxregs = 64)
 
 """
     with_tracer_lines(scheme, grid)
@@ -615,8 +701,13 @@ function limit_and_mark_lines!(limiters::NTuple{K, Any}, grid, schemes, fields, 
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     warps = supports_warp_compaction(child_architecture(arch))
+    by_address = limits_by_address(grid)
     ntuple(Val(K)) do n
-        launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        if by_address
+            launch!(arch, grid, :xy, _limit_and_mark_by_address!, limiters[n], grid, without_infinite_maximum(schemes[n]), fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        else
+            launch!(arch, grid, :xy, _limit_and_mark!, limiters[n], grid, schemes[n], fields[n], lines[n], Val(warps), Val(LOADED_AHEAD); workgroup)
+        end
         warps || launch!(arch, grid, KernelParameters((Nx ÷ LINE_LENGTH, Ny), (0, 0)), _mark_lines_without_warps!, lines[n], fields[n], Nz)
         lines[n].owner.state, lines[n].owner.field = MARKED, fields[n]
     end
