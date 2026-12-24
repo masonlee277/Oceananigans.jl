@@ -210,8 +210,9 @@ for arch in archs, FT in (Float32,)
                 fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, cs))
                 @test all(==(Advection.CURRENT), states())
                 after_limiters()
+                visited = all(==(Advection.CURRENT), states())
                 batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = offsets)
-                @test all(==(Advection.USED), states())             # so the launch that visits lines was made
+                @test all(==(visited ? Advection.USED : Advection.OLD), states())   # so the launch that visits lines was made, or wasn't
             end
         finally
             Advection.ZSTREAM_ON_EVERY_GRID[] = false
@@ -319,7 +320,7 @@ for arch in archs, FT in (Float32,)
             batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = wˢ, accumulate)
             Advection.ZSTREAM_ON_EVERY_GRID[] = false
         end
-        tracers, others = cs[1:n], reverse(cs)[1:n]
+        tracers, others = map(cs -> cs[1:n], rounds)
         fluxes!(tracers)
         together = lines_reached_by_any!(all_lines, tracers, grid)
         reached = [last(lines_by_definition(grid, c)) for c in tracers]

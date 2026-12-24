@@ -213,7 +213,7 @@ end
 
 @kernel function _unite_reached_lines!(united, others)
     word, line, row = @index(Global, NTuple)
-    @inbounds united[word, line, row] = reduce(|, map(@inline(bits -> bits[word, line, row]), others); init = united[word, line, row])
+    @inbounds united[word, line, row] = reduce(|, map(@inline(bits -> @inbounds(bits[word, line, row])), others); init = united[word, line, row])
 end
 
 """
@@ -223,7 +223,8 @@ The words of the lines that the advection of any of the tracers `fields` can rea
 fluxes, see [`is_set`](@ref). In all other lines the tracers are zero, and so are the tendencies that the fluxes have
 stored. `nothing` if that isn't known: a tracer has no `lines`, or something else than its fluxes is in its tendency.
 
-The words are in the memory of the first tracer's lines, so they are gone when its limiter is computed again.
+The words are in the memory of the first tracer's lines, so they are gone when its limiter is computed again. Until then,
+who reads the lines of this tracer gets those of all of them.
 """
 function lines_reached_by_any!(lines::Tuple, fields::Tuple, grid)
     known = all(map(are_used, lines, fields))
