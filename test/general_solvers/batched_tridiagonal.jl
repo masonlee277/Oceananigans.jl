@@ -359,6 +359,34 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     return map(Array, alone) == solutions[1] && all(map((ϕ, solution) -> map(Array, ϕ) == solution, batch, solutions))
 end
 
+# Zeros of both signs, numbers so small that products of them are subnormal or zero, large ones, and ordinary ones
+hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-34, 1e30, -1]) : randn(FT) for _ in CartesianIndices(n)]
+
+# How many columns differ between a sweep with all of its scratch in local memory and one that keeps levels 1 to `K` of the partial solutions
+# there. With `diagonal = 0` hardly any system is diagonally dominant.
+function columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal, D = 8)
+    Nx, Ny = 5, 3
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    numbers() = on_architecture(arch, hostile_numbers(FT, Nx, Ny, Nz))
+    a, b, c = numbers(), numbers() .+ FT(diagonal), numbers()
+    right_hand_sides = ntuple(_ -> numbers(), num_rhs)
+    one_or_tuple(x) = num_rhs == 1 ? first(x) : x
+
+    whole, split = map((num_rhs + 1, (num_rhs, K, D))) do scratch
+        f = map(copy, right_hand_sides)
+        ϕ = in_place ? f : map(f -> fill!(similar(f), NaN), f)
+        system = Solvers.TridiagonalColumns(a, b, c, one_or_tuple(f), nothing, ())
+        Solvers.launch_columns_locally!((one_or_tuple(ϕ),), (system,), grid, Val(4), Val(scratch), Val(4))
+        cat(map(Array, ϕ)...; dims = 4)
+    end
+    return count(ij -> !isequal(whole[ij, :, :], split[ij, :, :]), CartesianIndices((Nx, Ny)))
+end
+
+# A chip with the memory and registers of an H100
+struct TestChip end
+Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
+    min(232448 ÷ (bytes + 1024), 4 * min(16, 512 ÷ max(8, 8cld(registers, 8))) ÷ cld(width, 32))
+
 @testset "Batched tridiagonal solvers" begin
     @testset "Batched tridiagonal solver [$arch]" for arch in archs
         for Nx in [3, 8], Ny in [5, 16], Nz in [8, 11]
@@ -404,6 +432,14 @@ end
         @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
         @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
 
+        # `K` is such that whole blocks of `D` levels are left for the arrays of the solution
+        for FT in float_types, Nz in (10, 17, 40, 64, 99, 100, 101, 128, 137), num_rhs in (1, 4), in_place in (false, true), diagonal in (0, 4)
+            for K in unique((Nz - 9, mod1(Nz - 1, 8), mod1(Nz - 1, 8) + 8 * ((Nz - 10) ÷ 16)))
+                @test columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal) == 0
+            end
+        end
+        @test columns_that_differ_with_split_scratch(arch, Float32, 24, 2, 11; in_place = true, diagonal = 4, D = 4) == 0
+
         let grid = RectilinearGrid(arch, size=(2, 2, 3), extent=(1, 1, 1)),
             FT = eltype(grid),
             solver = BatchedTridiagonalSolver(grid;
@@ -415,6 +451,28 @@ end
             @test_throws ArgumentError solve!((a,), solver, (a, a))
             @test_throws ArgumentError solve!((a,), solver, a)
             @test_throws ArgumentError solve!(a, solver, (a,))
+        end
+    end
+
+    @testset "Levels of a partial solution in local memory" begin
+        column_of(FT, Nz) = RectilinearGrid(CPU(), FT; size=Nz, z=(0, 1), topology=(Flat, Flat, Bounded))
+        levels(FT, Nz, fields, registers = 0) = Solvers.levels_in_local_memory(TestChip(), column_of(FT, Nz), 32, fields, registers)
+        @test isnothing(Solvers.levels_in_local_memory(CPU(), column_of(Float32, 100), 32, 1))
+
+        # 12 groups in place of 8, and 5 in place of 3
+        @test levels(Float32, 100, 1) == levels(Float32, 100, 1, 168) == 43
+        @test levels(Float32, 100, 4) == 59
+        # with one register more only 8 groups fit, as many as with everything in local memory
+        @test isnothing(levels(Float32, 100, 1, 169))
+        # 24 groups in place of 16. With 96 registers only 20 of them fit, so more levels stay, and with 104 only the 16
+        @test levels(Float32, 50, 1) == 17 && levels(Float32, 50, 1, 96) == 25 && isnothing(levels(Float32, 50, 1, 104))
+
+        for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200)
+            K = levels(FT, Nz, fields, registers)
+            isnothing(K) && continue
+            groups(numbers) = Solvers.groups_beside_each_other(TestChip(), 32, 32 * numbers * sizeof(FT), registers)
+            @test 1 ≤ K < Nz - 1 && (Nz - 1 - K) % Solvers.levels_per_block_down(TestChip()) == 0
+            @test groups(Nz + fields * K) > groups(Nz + fields * Nz)
         end
     end
 end
