@@ -246,8 +246,8 @@ function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_directio
     a, c = ArrayType(rand(FT, Nx, Ny, Nz)), ArrayType(rand(FT, Nx, Ny, Nz))
     b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
     solver() = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
-    expected, made, at_once, untouched = solver(), solver(), solver(), solver()
-    for s in (expected, made, at_once, untouched), array in (s.factors.a, s.factors.β, s.t)
+    expected, made, at_once, untouched, in_registers = solver(), solver(), solver(), solver(), solver()
+    for s in (expected, made, at_once, untouched, in_registers), array in (s.factors.a, s.factors.β, s.t)
         fill!(array, -1)
     end
     compute_factorization!(expected)
@@ -257,15 +257,19 @@ function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_directio
         sum = ArrayType(zeros(FT, batch...))
         launch!(arch, grid, KernelParameters(batch, (0, 0)), _eliminate_with_factors!, sum, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
         Array(sum)
-    end, ((made, Val(true)), (expected, Val(false))))
+    end, ((made, Val(true)), (expected, Val(false)), (in_registers, Solvers.factors_for_solve(true)), (in_registers, Solvers.factors_for_solve(false))))
 
-    @test sums[1] == sums[2]
+    @test allequal(sums)
+    # Two solves that make a and β in registers store only t, and it is the same
+    @test all(==(-1), Array(in_registers.factors.a)) && all(==(-1), Array(in_registers.factors.β))
+    @test Array(in_registers.t) == Array(expected.t)
+    @test withenv(() -> Solvers.factors_for_solve(true), "AEOLUS_INFRA_DISABLE" => "F207") === Val(true)
     @test Array(made.factors.a) == Array(expected.factors.a)
     @test Array(made.factors.β) == Array(expected.factors.β)
     @test Array(made.t) == Array(expected.t)
 
     # All levels at once, or nothing
-    for (s, makes) in ((at_once, Val(true)), (untouched, Val(false)))
+    for (s, makes) in ((at_once, Solvers.factors_for_solve(true)), (untouched, Solvers.factors_for_solve(false)))
         launch!(arch, grid, KernelParameters(batch, (0, 0)), _make_factors_of_system!, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
     end
     arrays(s) = map(Array, (s.factors.a, s.factors.β, s.t))

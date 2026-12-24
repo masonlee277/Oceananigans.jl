@@ -326,6 +326,31 @@ end
 @inline factors_of_system!(m₁, m₂, N, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, ::Val{true}) =
     compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
 
+struct FactorsInRegisters{is_first} end
+
+"""
+$(SIGNATURES)
+
+How each of several solves with one matrix comes by its factors, for a kernel that eliminates level by level ([`factors_of_level!`](@ref)).
+Every solve makes `a` and `β` on its way up, and keeps them in registers: they are made from few numbers, which such a kernel often holds
+anyway. The first one stores `t`, which the ways down load. Systems that need all factors at once ([`factors_of_system!`](@ref)) store them
+in the first solve and load them in the others. Listing `F207` in `AEOLUS_INFRA_DISABLE` does so for all systems.
+"""
+factors_for_solve(is_first) = switched_off("F207") ? Val(is_first) : FactorsInRegisters{is_first}()
+
+@inline ratios_of_solve(t, ::FactorsInRegisters{true}) = t
+@inline ratios_of_solve(t, ::FactorsInRegisters{false}) = NowhereStored{eltype(t)}()
+@inline unstored_factors(factors) = (; a = NowhereStored{eltype(factors.a)}(), β = NowhereStored{eltype(factors.β)}())
+
+@inline first_pivot!(m₁, m₂, factors, t, grid, coefficients, p, tridiagonal_direction, args, made::FactorsInRegisters) =
+    first_pivot!(m₁, m₂, unstored_factors(factors), ratios_of_solve(t, made), grid, coefficients, p, tridiagonal_direction, args, Val(true))
+
+@inline factors_of_level!(m₁, m₂, n, factors, t, grid, coefficients, p, tridiagonal_direction, args, β⁻, made::FactorsInRegisters) =
+    factors_of_level!(m₁, m₂, n, unstored_factors(factors), ratios_of_solve(t, made), grid, coefficients, p, tridiagonal_direction, args, β⁻, Val(true))
+
+@inline factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, p, tridiagonal_direction, args, ::FactorsInRegisters{is_first}) where is_first =
+    factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, p, tridiagonal_direction, args, Val(is_first))
+
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
