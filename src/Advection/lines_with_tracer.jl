@@ -51,10 +51,11 @@ Utils.follows_the_fields(::TracerLines) = true
 
 # Lines are only left out if the launches before this one have found them for the same limiter of the same field. The launch
 # that marks the occupied lines makes them MARKED, `find_reached_lines!` makes those CURRENT, and once the fluxes have used
-# them they are OLD. A limiter that is computed without marks makes them OLD, too. With OLD ones the fluxes go in batches
+# them they are USED if a tendency holds nothing but these fluxes, see `lines_reached_by_any!`, and otherwise OLD. A limiter that is
+# computed without marks makes them OLD, too. With OLD or USED ones the fluxes go in batches
 # and read no bits, so that costs time, and no tracer. This also holds for a recorded graph, because the host decides
 # about its launches when it is recorded. (The values must not change between limiter and fluxes, with or without lines.)
-@enum LinesState OLD MARKED CURRENT
+@enum LinesState OLD MARKED CURRENT USED
 
 # It keeps the field and not its `objectid`, which another field could get once this one is collected. As a `DeviceRuntimeObject`
 # it is left out when a model is searched for time series. Otherwise one could hide behind `Any`, and no step would be recorded.
@@ -67,6 +68,11 @@ end
 @inline forget_lines!(lines) = (lines.owner.state = OLD; lines.owner.field = nothing)
 @inline are_current(::Nothing, field) = false
 @inline are_current(lines, field) = lines.owner.state === CURRENT && lines.owner.field === field
+@inline are_used(::Nothing, field) = false
+@inline are_used(lines, field) = lines.owner.state === USED && lines.owner.field === field
+# (Only if `F164` is on, for which somebody asks for used lines. Otherwise they would hold on to their field for nothing)
+use_lines!(lines, ::Val{false}) = Utils.switched_on("F164") ? (lines.owner.state = USED; nothing) : forget_lines!(lines)
+use_lines!(lines, ::Val{true}) = forget_lines!(lines)
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)
@@ -211,6 +217,30 @@ function find_reached_lines!(lines::Tuple, grid)
     launch!(arch, grid, KernelParameters(range, (0, 0)), _count_lines!, lines, width, stride)
     foreach(l -> l.owner.state = CURRENT, lines)
     return nothing
+end
+
+@kernel function _unite_reached_lines!(united, others)
+    word, line, row = @index(Global, NTuple)
+    @inbounds united[word, line, row] = reduce(|, map(@inline(bits -> @inbounds(bits[word, line, row])), others); init = united[word, line, row])
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+The words of the lines that the advection of any of the tracers `fields` can reach, for the kernel that comes behind their
+fluxes, see [`is_set`](@ref). In all other lines the tracers are zero, and so are the tendencies that the fluxes have
+stored. `nothing` if that isn't known: a tracer has no `lines`, or something else than its fluxes is in its tendency.
+
+The words are in the memory of the first tracer's lines, so they are gone when its limiter is computed again. Until then,
+who reads the lines of this tracer gets those of all of them.
+"""
+function lines_reached_by_any!(lines::Tuple, fields::Tuple, grid)
+    known = all(map(are_used, lines, fields))
+    foreach(forget_lines!, lines)
+    known || return nothing
+    united, others... = map(l -> l.reached, lines)
+    launch!(architecture(grid), grid, KernelParameters(size(united), (0, 0, 0)), _unite_reached_lines!, united, others)
+    return united
 end
 
 #####
@@ -512,7 +542,7 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
     end
     K > 1 && launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
                      offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
-    foreach(forget_lines!, lines)
+    foreach(l -> use_lines!(l, accumulate), lines)
     return nothing
 end
 
