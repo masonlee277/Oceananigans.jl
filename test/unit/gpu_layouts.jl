@@ -817,6 +817,15 @@ end
     @test_throws ArgumentError Utils.record_graph(() -> 1, body -> throw(ArgumentError("")), is_capture_error)
 end
 
+@testset "Launches of a recorded graph that wait only for those that they need, and the way back" begin
+    if !isnothing(CUDAExt) && hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges))
+        is_on(enable, hold_off) = withenv(CUDAExt.needed_edges_only, "AEOLUS_INFRA_ENABLE" => enable, "HOLD_OFF_F154" => hold_off)
+        @test is_on("F1,F154", nothing) && is_on("F154", "0")
+        @test !is_on("F154", "1")
+        @test !is_on("F1", nothing) && !is_on(nothing, "0")
+    end
+end
+
 @testset "Lookup-table loads from a single base pointer, $T" for T in (Float32, Float64, NTuple{2, Float32}, NTuple{2, Float64},
                                                                        NTuple{4, Float32}, NTuple{4, Float64})
     # The entries of a table on a GPU are aligned to their size

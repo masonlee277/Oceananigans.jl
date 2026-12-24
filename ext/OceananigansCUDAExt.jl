@@ -676,7 +676,7 @@ const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTU
 
 # In a recorded step a launch waits only for those that it shares memory with, if one of both writes it. The others run
 # beside each other: when the last blocks of a launch leave room, the next one begins. Listing `F154` in the environment
-# variable `AEOLUS_INFRA_ENABLE` turns it on.
+# variable `AEOLUS_INFRA_ENABLE` turns it on, and `HOLD_OFF_F154=1` off again, with the same compiled kernels.
 needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154") && get(ENV, "HOLD_OFF_F154", "0") != "1"
 
 function record_cuda_graph(f)
