@@ -1,6 +1,6 @@
 using Base: @propagate_inbounds
 
-using Adapt: adapt_structure
+using Adapt: adapt, adapt_structure
 
 """
     SumOfArrays{N, F}
@@ -30,6 +30,20 @@ end
     getindex(s.arrays[1], i...) + getindex(s.arrays[2], i...) + getindex(s.arrays[3], i...) + getindex(s.arrays[4], i...)
 
 Adapt.adapt_structure(to, sum::SumOfArrays{N}) where N = SumOfArrays{N}(map(Base.Fix1(adapt_structure, to), sum.arrays)...)
+
+"""
+    DifferenceOfArrays(minuend, subtrahend)
+
+The first array less the second when indexed. For a kernel that is the only reader of a difference: nobody has to store it.
+"""
+struct DifferenceOfArrays{A, B}
+    minuend :: A
+    subtrahend :: B
+end
+
+Base.eltype(d::DifferenceOfArrays) = promote_type(eltype(d.minuend), eltype(d.subtrahend))
+Adapt.adapt_structure(to, d::DifferenceOfArrays) = DifferenceOfArrays(adapt(to, d.minuend), adapt(to, d.subtrahend))
+@propagate_inbounds Base.getindex(d::DifferenceOfArrays, i...) = d.minuend[i...] - d.subtrahend[i...]
 
 # Convenience constructors for velocities with components (u, v, w) that
 # throw away the `nothing` values. We assume that we pass at least one valid velocity field.
