@@ -28,13 +28,22 @@ end
 # The product isn't masked as in `substitute`. That only matters where `x⁺` is infinite or NaN, and then a check fails
 @inline substitute_unmasked(h, t, x⁺) = map((h, t, x⁺) -> (Base.@_inline_meta; h - Utils.rounded_product(t, x⁺)), h, t, x⁺)
 
-# The solution `W` levels below an unknown one, from both ends of its interval. (The product of a ratio and a power of two is exact, so the first
-# step can fuse it with the sum)
-@inline substitute_limit(h, t, limit) = map((h, t) -> (Base.@_inline_meta; fma(-t, limit, h)), h, t)
+# The interval `±limit` that the solutions are expected in, and the steps of the quotients. With `ExactOrDoubtful()` a column in doubt is
+# solved again, and steps go that a check makes needless (`F216` switches it on)
+struct Expectation{S}
+    limit :: Float32
+    steps :: S
+end
 
-@generated function substitute_from_both_ends(last, limit, ::Val{W}) where W
+# The first step from both ends of the interval. The product of a ratio and a power of two is exact, so the sum can be fused with it
+@inline substitute_limits(h, t, e::Expectation) = substitute_unmasked(h, t, map(_ -> -e.limit, h)), substitute_unmasked(h, t, map(_ -> e.limit, h))
+@inline substitute_limits(h, t, e::Expectation{Utils.ExactOrDoubtful}) =
+    map((h, t) -> (Base.@_inline_meta; fma(-t, -e.limit, h)), h, t), map((h, t) -> (Base.@_inline_meta; fma(-t, e.limit, h)), h, t)
+
+# The solution `W` levels below an unknown one, from both ends of its interval
+@generated function substitute_from_both_ends(last, e, ::Val{W}) where W
     steps = [:(x₁ = substitute_unmasked(last.h[$d], last.t[$d], x₁); x₂ = substitute_unmasked(last.h[$d], last.t[$d], x₂)) for d in 2:(W + 1)]
-    return :(Base.@_inline_meta; x₁ = substitute_limit(last.h[1], last.t[1], -limit); x₂ = substitute_limit(last.h[1], last.t[1], limit); $(steps...); return x₁, x₂)
+    return :(Base.@_inline_meta; (x₁, x₂) = substitute_limits(last.h[1], last.t[1], e); $(steps...); return x₁, x₂)
 end
 
 @inline same_bits(x::T, y::T) where T = reinterpret(Unsigned, x) == reinterpret(Unsigned, y)
@@ -44,14 +53,18 @@ end
 @inline any_outside(x, limit) = any_of(map(x -> (Base.@_inline_meta; !(abs(x) <= limit)), x))
 @inline any_inexact(divisors) = any_of(map(b -> (Base.@_inline_meta; !Utils.reciprocal_is_exact(b)), divisors))
 
-# Row `k` of one system: its partial solution, the ratio to the level above, and whether a quotient fails its check. (An ordinary sweep doesn't
-# divide by a pivot below `10eps`. The least one here is larger, so a column with such a pivot fails, too)
-@inline function eliminate_with_reciprocal(b, a, f, h⁻, t⁻, c)
+# An ordinary sweep keeps the right-hand side instead of dividing by a pivot below `10eps`
+@inline keep_if_tiny(::Utils.AlwaysExact, h, f, β) = ifelse(abs(β) > 10 * eps(typeof(β)), h, f), !Utils.reciprocal_is_exact(β)
+@inline keep_if_tiny(::Utils.ExactOrDoubtful, h, f, β) = h, !Utils.reciprocal_is_exact(β, 2f0^-19)      # (larger than that)
+
+# Row `k` of one system: its partial solution, the ratio to the level above, and whether a quotient fails its check
+@inline function eliminate_with_reciprocal(steps, b, a, f, h⁻, t⁻, c)
     β = b - Utils.rounded_product(a, t⁻)
-    β⁻¹ = Utils.reciprocal(β)
-    h, h_fails = Utils.exact_quotient(f - Utils.rounded_product(a, h⁻), β, β⁻¹)
-    t, t_fails = Utils.exact_quotient(c, β, β⁻¹)
-    return h, t, h_fails | t_fails | !Utils.reciprocal_is_exact(β, 2f0^-19)
+    β⁻¹ = Utils.reciprocal(β, steps)
+    h, h_fails = Utils.exact_quotient(f - Utils.rounded_product(a, h⁻), β, β⁻¹, steps)
+    t, t_fails = Utils.exact_quotient(c, β, β⁻¹, steps)
+    h, β_fails = keep_if_tiny(steps, h, f, β)
+    return h, t, h_fails | t_fails | β_fails
 end
 
 # An entry beside the diagonal can be a zero whose sign comes from what the march leaves out. Its product is a zero, too, and
@@ -76,9 +89,9 @@ with_right_hand_side(columns::TridiagonalColumns, f) = TridiagonalColumns(column
 @inline next_row(i, j, k, grid, columns, states, at_top) =
     map((columns, state) -> (Base.@_inline_meta; next_rows(i, j, k, grid, columns, state, Val(1), at_top)), columns, states)
 
-@inline divide_level(::Tuple{}, x) = (), false
-@inline function divide_level(divisors::Tuple, x)
-    quotients = map((x, b) -> (Base.@_inline_meta; Utils.exact_quotient(x, b, Utils.reciprocal(b))), x, divisors)
+@inline divide_level(steps, ::Tuple{}, x) = (), false
+@inline function divide_level(steps, divisors::Tuple, x)
+    quotients = map((x, b) -> (Base.@_inline_meta; Utils.exact_quotient(x, b, Utils.reciprocal(b, steps), steps)), x, divisors)
     return map(first, quotients), any_of(map(last, quotients))
 end
 
@@ -92,29 +105,29 @@ end
 @inline entries_below(rows) = map(r -> row(r)[3], rows)
 
 # Store a finished level and its quotients, and return whether the solution is outside of the interval or a quotient fails its check
-@inline function finish_level!(i, j, k, ϕ, quotients, divisors, x, limit)
+@inline function finish_level!(i, j, k, ϕ, quotients, divisors, x, e)
     store_level!(i, j, k, ϕ, x)
-    q, fails = divide_level(divisors, x)
+    q, fails = divide_level(e.steps, divisors, x)
     store_level!(i, j, k, quotients, q)
-    return any_outside(x, limit) | fails
+    return any_outside(x, e.limit) | fails
 end
 
-@inline function finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit)
+@inline function finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, e)
     failed = false
     for n in 1:(m - open)      # (counting down needs a call in the loop)
         k = m - n
         x = substitute_unmasked(read_level(i, j, k, ϕ), read_level(i, j, k, ratios), x)
         b = divisors(i, j, k, grid, arguments...)
-        failed |= finish_level!(i, j, k, ϕ, quotients, b, x, limit) | any_inexact(b)
+        failed |= finish_level!(i, j, k, ϕ, quotients, b, x, e) | any_inexact(b)
     end
     return failed
 end
 
-@inline function finish_or_store_level!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, b, last, limit, ::Val{W}) where W
-    x, x₂ = substitute_from_both_ends(last, limit, Val(W))
+@inline function finish_or_store_level!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, b, last, e, ::Val{W}) where W
+    x, x₂ = substitute_from_both_ends(last, e, Val(W))
     if iszero(warp_ballot(!same_bits(x, x₂)))
-        failed = finish_level!(i, j, m, ϕ, quotients, b, x, limit)
-        open < m && (failed |= finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit))
+        failed = finish_level!(i, j, m, ϕ, quotients, b, x, e)
+        open < m && (failed |= finish_levels_below!(i, j, m, open, grid, ϕ, ratios, quotients, divisors, arguments, x, e))
         return m + 1, failed
     end
     store_level!(i, j, m, ϕ, last.h[W + 1])
@@ -123,16 +136,16 @@ end
 end
 
 # The rest of the way down, from the top row on
-@generated function finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, last, limit, ::Val{W}) where W
+@generated function finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, last, e, ::Val{W}) where W
     steps = [:(x = substitute_unmasked(last.h[$d], last.t[$d], x); b = divisors(i, j, N - $d, grid, arguments...);
-               failed |= finish_level!(i, j, N - $d, ϕ, quotients, b, x, limit) | any_inexact(b)) for d in 1:W]
+               failed |= finish_level!(i, j, N - $d, ϕ, quotients, b, x, e) | any_inexact(b)) for d in 1:W]
     return :(Base.@_inline_meta; failed = false; $(steps...); return x, failed)
 end
 
-@inline eliminate_rows(rows, f, h, t, above) =
-    map((r, f, h, t, r⁺) -> (Base.@_inline_meta; eliminate_with_reciprocal(row(r)[2], row(r)[3], f, h, t, row(r⁺)[1])), rows, f, h, t, above)
+@inline eliminate_rows(steps, rows, f, h, t, above) =
+    map((r, f, h, t, r⁺) -> (Base.@_inline_meta; eliminate_with_reciprocal(steps, row(r)[2], row(r)[3], f, h, t, row(r⁺)[1])), rows, f, h, t, above)
 
-@inline function march_column!(i, j, grid, ϕ, systems, ratios, quotients, divisors, arguments, differs, question, limit, ::Val{W}) where W
+@inline function march_column!(i, j, grid, ϕ, systems, ratios, quotients, divisors, arguments, differs, question, e, ::Val{W}) where W
     N = size(grid, 3)
     matrices = map(system -> with_right_hand_side(system, NoRightHandSide()), systems)
     rhs = map(system -> system.f, systems)
@@ -153,13 +166,13 @@ end
         b = divisors(i, j, max(k - W, 1), grid, arguments...)
         failed |= differs(i, j, k + 1, grid, question...)
         above = next_row(i, j, k + 1, grid, matrices, map(last, next), Val(false))
-        done = eliminate_rows(next, f, h, t, above)
+        done = eliminate_rows(e.steps, next, f, h, t, above)
         failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | any_zero_sign_matters(differs, entries_below(next), f)
         h, t, next = map(d -> d[1], done), map(d -> d[2], done), above
         failed |= any_zero_sign_matters(differs, entries_above(next), h)
         levels = push_level(levels, h, t)
         if k > W
-            open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
+            open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, e, Val(W))
             failed |= outside
         end
     end
@@ -170,7 +183,7 @@ end
     rhs_of_top = read_level(i, j, N, rhs)
     tops = map((system, f, ϕ) -> (Base.@_inline_meta; with_right_hand_side(system, top_right_hand_side(i, j, N, f, ϕ))), systems, rhs, ϕ)
     above = next_row(i, j, N, grid, tops, map(last, next), Val(true))
-    done = eliminate_rows(next, f, h, t, above)
+    done = eliminate_rows(e.steps, next, f, h, t, above)
     failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | any_zero_sign_matters(differs, entries_below(next), f)
     failed |= differs(i, j, N, grid, question...) | differs(i, j, N + 1, grid, question...)
     h, t = map(d -> d[1], done), map(d -> d[2], done)
@@ -178,16 +191,16 @@ end
     # (the right-hand side of the top row can hold the product of a zero entry with a value on the lid)
     failed |= any_zero_sign_matters(differs, map(zero, rhs_of_top), rhs_of_top)
     levels = push_level(levels, h, t)
-    open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
+    open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, e, Val(W))
     failed |= outside
 
-    done = map((r, h, t) -> (Base.@_inline_meta; eliminate_with_reciprocal(row(r)[2], row(r)[3], row(r)[4], h, t, zero(t))), above, h, t)
+    done = map((r, h, t) -> (Base.@_inline_meta; eliminate_with_reciprocal(e.steps, row(r)[2], row(r)[3], row(r)[4], h, t, zero(t))), above, h, t)
     x = map(first, done)
     b = divisors(i, j, N, grid, arguments...)
-    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | finish_level!(i, j, N, ϕ, quotients, b, x, limit)
-    x, outside = finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, levels, limit, Val(W))
+    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | finish_level!(i, j, N, ϕ, quotients, b, x, e)
+    x, outside = finish_last_levels!(i, j, N, grid, ϕ, quotients, divisors, arguments, x, levels, e, Val(W))
     failed |= outside
-    open < N - W && (failed |= finish_levels_below!(i, j, N - W, open, grid, ϕ, ratios, quotients, divisors, arguments, x, limit))
+    open < N - W && (failed |= finish_levels_below!(i, j, N - W, open, grid, ϕ, ratios, quotients, divisors, arguments, x, e))
     return failed
 end
 
@@ -221,10 +234,10 @@ end
     return nothing
 end
 
-@kernel function _march_columns!(ϕ, systems, simpler, ratios, quotients, divisors, arguments, differs, question, grid, limit, window)
+@kernel function _march_columns!(ϕ, systems, simpler, ratios, quotients, divisors, arguments, differs, question, grid, expectation, window)
     i, j = @index(Global, NTuple)
     columns = tuple_of_systems(systems)
-    if march_column!(i, j, grid, ϕ, map(simpler, columns), ratios, quotients, divisors, arguments, differs, question, limit, window)
+    if march_column!(i, j, grid, ϕ, map(simpler, columns), ratios, quotients, divisors, arguments, differs, question, expectation, window)
         sweep_columns!(i, j, grid, ϕ, columns, ratios)
         divide_levels!(i, j, grid, ϕ, quotients, divisors, arguments)
     end
@@ -243,7 +256,7 @@ marches_columns(arch, grid) = false
 end
 
 # With 96 registers 20 warps run beside each other on an H100, with the 128 that the compiler would choose only 16. Then some numbers are spilled,
-# but none inside of a loop
+# but hardly any inside of the loop up a column
 const registers_of_march = (; maxregs = 96)
 
 # The interval that the solutions are expected in, `±SOLUTION_INTERVAL[]`. With zero, every column is solved a second time
@@ -279,7 +292,8 @@ A level is finished `window` levels behind the elimination, if the solution does
 zero or a power of two, and any of these is right: a column with values beyond it is solved a second time.
 """
 function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), divisors = no_divisors, arguments::Tuple = (),
-                        simpler = identity, differs = never_differs, question::Tuple = (), limit = SOLUTION_INTERVAL[], window = 4, hints = registers_of_march)
+                        simpler = identity, differs = never_differs, question::Tuple = (), limit = SOLUTION_INTERVAL[], window = 4, hints = registers_of_march,
+                        steps = Utils.switched_on("F216") ? Utils.ExactOrDoubtful() : Utils.AlwaysExact())
     length(ratios) == length(ϕ) && length(quotients) in (0, length(ϕ)) ||
         throw(ArgumentError("There have to be as many ratios as solutions, and as many quotients or none."))
     (simpler === identity) == (differs === never_differs) ||
@@ -287,8 +301,9 @@ function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tupl
     iszero(limit) || ispow2(limit) || throw(ArgumentError("`limit` has to be zero or a power of two, and is $limit."))
     can_march_columns(ϕ, systems, grid; ratios, quotients, window) ||
         throw(ArgumentError("These systems can't be solved in one march, see `can_march_columns`."))
+    expectation = Expectation(convert(Float32, limit), steps)
     launch!(architecture(grid), grid, :xy, HintedKernel(_march_columns!, hints), ϕ, systems, simpler, ratios, quotients, divisors, arguments,
-            differs, question, grid, convert(Float32, limit), Val(window); workgroup = Val((32, 4)))
+            differs, question, grid, expectation, Val(window); workgroup = Val((32, 4)))
     Utils.SPOIL_UNREAD[] &&
         launch!(architecture(grid), grid, :xyz, _spoil_levels!, (map(system -> system.f, tuple_of_systems(systems))..., ratios...))
     return nothing
