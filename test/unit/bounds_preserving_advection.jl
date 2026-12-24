@@ -460,12 +460,13 @@ end
         @testset "Values at faces in x from the neighbor thread [$(typeof(arch)), $FT]" begin
             dev = Oceananigans.Architectures.device(arch)
             W = KernelInterface.sub_group_size(dev)
-            levels = Oceananigans.Advection.levels_ahead
             # each thread has one tracer on one level, and is found again by both
-            for k₀ in (1, 9, 17), thread in 1:4levels
-                n, k = Oceananigans.Advection.eastern_task(thread, k₀)
-                @test Oceananigans.Advection.eastern_thread(n, k, k₀) == thread
+            for levels in (8, 16), k₀ in 1 .+ (0, levels, 2levels), thread in 1:32
+                x_faces = Oceananigans.Advection.SharedXFaces{32, levels}()
+                n, k = Oceananigans.Advection.eastern_task(x_faces, thread, k₀)
+                @test Oceananigans.Advection.eastern_thread(x_faces, n, k, k₀) == thread
             end
+            levels = Oceananigans.Advection.levels_ahead(W, 1)
 
             # (a number of levels that isn't a multiple of those that are computed ahead)
             row = RectilinearGrid(arch, FT; size=(2W, 5, 13), halo=(5, 5, 5), x=(0, 1), y=(0, 1), z=(0, 1))
@@ -488,8 +489,8 @@ end
                                            workgroup=Val((W, 1)))
                 return map(G -> Array(interior(G)), Gs)
             end
-            for K in 1:min(4, W ÷ levels)
-                shared, computed = divergences(K, Oceananigans.Advection.SharedXFaces{W}()), divergences(K, nothing)
+            for L in filter(L -> L ≤ W, (8, 16)), K in 1:min(4, W ÷ L)
+                shared, computed = divergences(K, Oceananigans.Advection.SharedXFaces{W, L}()), divergences(K, nothing)
                 if FT === Float32 && arch isa CPU
                     # compilers for processors choose themselves which products and sums of Float32 they round together
                     @test all(map((G₁, G₂) -> maximum(abs, G₁ - G₂) ≤ 4 * eps(maximum(abs, G₂)), shared, computed))

@@ -94,26 +94,28 @@ end
 #
 # Where the `W` threads of a subgroup (a warp) are neighbors in x, each of them reconstructs the tracers at the western face of its cell
 # only. The value at the eastern face is the western one of the next thread. The last thread has no neighbor: the subgroup computes its
-# eastern values together, each thread that of one tracer on one of the next `levels_ahead` levels, so this takes one more pass for
-# `W ÷ levels_ahead` tracers and that many levels.
+# eastern values together, each thread that of one tracer on one of the next `L` levels, so this takes one more pass for `W ÷ L` tracers and
+# that many levels.
 #
 # Values are exchanged and not fluxes, so that the difference of two fluxes is rounded as in a thread that computes both.
 
-const levels_ahead = 8
+# With more levels at once the subgroup does that less often, but loads what later levels need earlier: it may leave the cache before.
+# (`F219` switches 16 on, where there are enough threads)
+levels_ahead(W, tracers) = Utils.switched_on("F219") ? min(16, W ÷ tracers) : 8
 
-struct SharedXFaces{W} end
+struct SharedXFaces{W, L} end
 
 # The thread that computes the eastern value of tracer `n` on level `k`, and what a thread computes, for levels from `k₀` on
-@inline eastern_thread(n, k, k₀) = levels_ahead * (n - 1) + (k - k₀) + 1
-@inline eastern_task(thread, k₀) = (thread - 1) ÷ levels_ahead + 1, k₀ + (thread - 1) % levels_ahead
+@inline eastern_thread(::SharedXFaces{W, L}, n, k, k₀) where {W, L} = L * (n - 1) + (k - k₀) + 1
+@inline eastern_task(::SharedXFaces{W, L}, thread, k₀) where {W, L} = (thread - 1) ÷ L + 1, k₀ + (thread - 1) % L
 
 @inline nth(n, elements::Tuple{Any}) = first(elements)
 @inline nth(n, elements::Tuple) = ifelse(n == 1, first(elements), nth(n - 1, Base.tail(elements)))
 
 # The value at the western face of cell `i₀`, the first one behind the subgroup, for the tracer and level of this thread. (Threads without
 # a task repeat that of the last tracer or level.)
-@inline function eastern_value(thread, i₀, j, k₀, grid, schemes, u, fields)
-    n, k = eastern_task(thread, k₀)
+@inline function eastern_value(shared, thread, i₀, j, k₀, grid, schemes, u, fields)
+    n, k = eastern_task(shared, thread, k₀)
     k = min(k, size(grid, 3))
     return upwind_reconstructed_tracer_x(i₀, j, k, grid, nth(n, schemes), @inbounds(u[i₀, j, k]), nth(n, fields))
 end
@@ -125,7 +127,7 @@ end
 
 @inline eastern_values(::SharedXFaces, thread, k, k₀, of_last_thread, ::Tuple{}, n) = ()
 @inline function eastern_values(shared::SharedXFaces{W}, thread, k, k₀, of_last_thread, western::Tuple, n) where W
-    c⁺ = ifelse(thread == W, KI.shfl(of_last_thread, eastern_thread(n, k, k₀)), KI.shfl_down(first(western), 1))
+    c⁺ = ifelse(thread == W, KI.shfl(of_last_thread, eastern_thread(shared, n, k, k₀)), KI.shfl_down(first(western), 1))
     return (c⁺, eastern_values(shared, thread, k, k₀, of_last_thread, Base.tail(western), n + 1)...)
 end
 
@@ -133,10 +135,10 @@ end
 @inline batch_flux_div_x(::Nothing, i, j, k, grid, schemes, ρ, u, fields, later) =
     batch_flux_div_x(i, j, k, grid, schemes, ρ, u, fields), later
 
-@inline function batch_flux_div_x(shared::SharedXFaces{W}, i, j, k, grid, schemes, ρ, u, fields, later) where W
+@inline function batch_flux_div_x(shared::SharedXFaces{W, L}, i, j, k, grid, schemes, ρ, u, fields, later) where {W, L}
     thread = KI.get_sub_group_local_id()
-    k₀ = k - (k - 1) % levels_ahead
-    of_last_thread = k == k₀ ? eastern_value(thread, i - thread + W + 1, j, k₀, grid, schemes, u, fields) : later
+    k₀ = k - (k - 1) % L
+    of_last_thread = k == k₀ ? eastern_value(shared, thread, i - thread + W + 1, j, k₀, grid, schemes, u, fields) : later
 
     u⁺ = @inbounds u[i+1, j, k]
     u⁻ = @inbounds u[i,   j, k]
@@ -159,10 +161,11 @@ have_one_type(elements) = allequal(map(element -> typeof(Adapt.adapt(nothing, el
 # Every subgroup has to be full, because its threads wait for each other, and a thread chooses its tracer from arrays of one type
 function shared_x_faces(arch, grid, workgroup, schemes::NTuple{K, Any}, fields) where K
     W = first_threads(workgroup)
-    (shares_x_faces() && W ≥ levels_ahead * K && size(grid, 1) % W == 0) || return nothing
+    L = levels_ahead(W, K)
+    (shares_x_faces() && W ≥ L * K && size(grid, 1) % W == 0) || return nothing
     have_one_type(schemes) && have_one_type(fields) || return nothing
     dev = device(arch)
-    return KI.sub_group_size(dev) == W && KI.supports_shuffle(dev, eltype(grid)) ? SharedXFaces{W}() : nothing
+    return KI.sub_group_size(dev) == W && KI.supports_shuffle(dev, eltype(grid)) ? SharedXFaces{W, L}() : nothing
 end
 
 @inline batch_add_flux_div_y_step(i, j, k, grid, ::Tuple{}, ::Tuple{}, ::Tuple{}, M⁻, M⁺, v⁻, v⁺) = ()
