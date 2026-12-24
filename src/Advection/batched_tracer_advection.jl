@@ -32,7 +32,9 @@ end
 # and avoids L2 thrashing. Small planes, Float64 (where K=4 z-streaming spills), CPU, Flat
 # grids, and ActiveInteriorIBG use the O(1)-register `:xyz` path.
 const zstream_min_horizontal_columns = 256 * 256
-const ZSTREAM_ON_EVERY_GRID = Ref(false)      # for tests, whose grids are small
+# For tests, whose grids are small. The two kernels round other last digits, so only models with the same value here can have the same bits, and a
+# small model has those of a large one only with `true`. Set it before the model is built
+const ZSTREAM_ON_EVERY_GRID = Ref(false)
 
 @inline function use_zstream_advection(grid, schemes)
     large = child_architecture(architecture(grid)) isa GPU && size(grid, 1) * size(grid, 2) >= zstream_min_horizontal_columns
