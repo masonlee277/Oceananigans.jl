@@ -457,6 +457,35 @@ function zero_entries_are_marked(arch, FT, Nx, Ny, Nz, N, zeros_of_a, zeros_of_c
     return map(Array, plain) == map(Array, marking) && Array(marks) == right
 end
 
+# A sweep that asks once a column, on systems of which some have a zero, a tiny pivot, NaN or Inf: every column without a mark has the bits of the
+# sweep in global memory, no healthy column has a mark, and `(1, 1)`, whose doubt is planted, has one. Returns how many columns have none
+function columns_without_doubt(arch, FT, Nz, N, scratch, width, plant!)
+    Nx, Ny = 4width + 1, 7
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    healthy = [mod(i + j, 3) != 0 for i in 1:Nx, j in 1:Ny]
+    a, b, c = -rand(FT, Nx, Ny, Nz) .- FT(1e-3), 3 .+ rand(FT, Nx, Ny, Nz), -rand(FT, Nx, Ny, Nz) .- FT(1e-3)
+    f = ntuple(_ -> randn(FT, Nx, Ny, Nz), N)
+    strange() = rand(FT[0, -0.0, NaN, Inf, -Inf, 1e-38, 1e30, -3])
+    for x in (a, b, c, f...), I in CartesianIndices(x)
+        healthy[I[1], I[2]] || rand() > 2 / Nz || (x[I] = strange())
+    end
+    healthy[1, 1] = false
+    plant!(a, b, c, f)
+    on(x) = on_architecture(arch, x)
+    systems = (Solvers.TridiagonalColumns(on(a), on(b), on(c), map(on, f), nothing, ()),)
+    zero_solutions() = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N)
+    expected, ϕ, marks, t = zero_solutions(), zero_solutions(), zeros(arch, FT, Nx, Ny, max(Nz, N)), zeros(arch, FT, Nx, Ny, Nz)
+    launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, expected, systems[1].a, systems[1].b, systems[1].c, systems[1].f, t, grid, nothing, (), ZDirection(), nothing)
+    Solvers.launch_columns_locally!((ϕ,), systems, grid, Val(width), Val(scratch), Val(4); marks_of_doubts = marks)
+    marked = Array(marks)[:, :, 1]
+    has_mark(i, j) = marked[cld(i, width), j] == 1
+    solution(ϕ, i, j) = map(x -> reinterpret(FT === Float32 ? UInt32 : UInt64, Array(x)[i, j, :]), ϕ)
+    @test all(has_mark(i, j) || solution(ϕ, i, j) == solution(expected, i, j) for i in 1:Nx, j in 1:Ny)
+    @test all(!has_mark(i, j) || any(!healthy[l, j] for l in (width * (cld(i, width) - 1) + 1):min(width * cld(i, width), Nx)) for i in 1:Nx, j in 1:Ny)
+    @test has_mark(1, 1)
+    return count(!has_mark(i, j) for i in 1:Nx, j in 1:Ny)
+end
+
 # Zeros of both signs, numbers so small that products of them are subnormal or zero, large ones, and ordinary ones
 hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-34, 1e30, -1]) : randn(FT) for _ in CartesianIndices(n)]
 
@@ -547,6 +576,15 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
                 # the first and the last row, both beside the diagonal, and more arrays than levels
                 @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, ((2, 1, 1), (9, 5, Nz-1)), ((5, 3, 4),))
                 @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 8, (), ((6, 2, Nz-1),))
+            end
+        end
+
+        @testset "Sweeps that ask once a column" begin
+            plants = (zero_below = (a, b, c, f) -> a[1, 1, 3] = 0, zero_above = (a, b, c, f) -> c[1, 1, 2] = -0.0,
+                      tiny_pivot = (a, b, c, f) -> (a[1, 1, 4] = 1; c[1, 1, 4] = 1; b[1, 1, 4] = 1; b[1, 1, 5] = 1; a[1, 1, 3] = 1e-20; c[1, 1, 3] = 1e-20),
+                      not_a_number = (a, b, c, f) -> b[1, 1, 5] = NaN)
+            for FT in float_types, plant! in plants, (Nz, N, scratch) in ((6, 1, 2), (7, 3, 4), (11, 2, 3), (100, 1, (1, 67, 8)), (100, 5, (5, 59, 8)), (24, 2, (2, 11, 4)))
+                @test columns_without_doubt(arch, FT, Nz, N, scratch, 4, plant!) > 0
             end
         end
 
