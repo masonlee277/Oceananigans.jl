@@ -50,6 +50,7 @@ function __init__()
     !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
     !precompiling && (UT.switched_off("F99") || UT.switched_off("F116") || GD.gpu_layout_mode() !== :aligned_pitched) &&
         @eval @inline UT.line_start(::CUDABackend) = nothing
+    UT.name_accuracies!(UT.APPROXIMATE_MATH[])
     if CUDA.functional()
         @debug "CUDA-enabled GPU(s) detected:"
         for (gpu, dev) in enumerate(CUDA.devices())
@@ -305,7 +306,9 @@ const CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
 const GPUCompiler = CUDACore.GPUCompiler
 const compiler_passes = isdefined(GPUCompiler, :registered_passes) ? GPUCompiler.registered_passes : Ref(())
 UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && GPUCompiler.is_enabled(pass), compiler_passes[])
-UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError}
+# (also a kernel that says how accurate it is, beside one for which its launch says it)
+UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError} ||
+                                     isdefined(GPUCompiler, :AccuraciesNeeded) && err isa GPUCompiler.AccuraciesNeeded
 
 @static isdefined(CUDACore, :device_type) && (UT.device_type(::CUDAGPU, T) = CUDACore.device_type(T))
 
@@ -339,6 +342,22 @@ end
     end
 
     CUDA.@device_override @inline UT.with_accuracy(f, accuracy::Val, args...) = GPUCompiler.with_math(f, accuracy, args...)
+end
+
+@static if isdefined(CUDACore, :name_accuracy!)
+    CUDA.@device_override @inline UT.begin_accuracy(::UT.Accuracy{name}) where name = GPUCompiler.begin_calculation(Val(name))
+    CUDA.@device_override @inline UT.end_accuracy() = GPUCompiler.end_calculation()
+
+    function UT.name_accuracies!(approximate::Bool)
+        accuracy(; prec_div = 2, math_diet = :none, shared_recip = :none) = GPUCompiler.MathOptions(prec_div, math_diet, shared_recip)
+        name! = CUDACore.name_accuracy!
+        name!(:exact, accuracy())
+        name!(:approximate, approximate ? accuracy(prec_div = 0, math_diet = :sfu_diet_keep_pow) : accuracy(math_diet = :exact_0ulp); kernel = (; codegen = :nvvm))
+        name!(:approximate_divisions, approximate ? accuracy(prec_div = 0) : accuracy(); kernel = (; codegen = :nvvm))
+        # (with memory that a group shares, this code generator gives worse code)
+        name!(:corrected_divisions, accuracy(shared_recip = :rcp_2nr_markstein_all); without_shared_memory = (; codegen = :llvmgpu, lsr = false))
+        return nothing
+    end
 end
 
 const HAS_CUDA_MAXREGS     = hasfield(CUDABackend, :maxregs)
