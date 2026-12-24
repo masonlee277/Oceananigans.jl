@@ -92,6 +92,9 @@ SO.splits_scratch(::CUDAGPU) =
 
 SO.tries_one_more_group(::CUDAGPU) = UT.switched_on("F140f")
 
+# Measured on compute capability 9.0 only: a warp stands still from about the 56th load on, until the first ones are back
+SO.most_open_loads(::CUDAGPU) = UT.switched_on("F218") && CUDA.capability(CUDA.device()) == v"9.0" ? 56 : nothing
+
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
 function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)) # all that a processor has
