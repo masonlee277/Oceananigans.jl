@@ -27,7 +27,8 @@ factors `A = L U` of each system, where `L` has diagonal `β` and sub-diagonal `
 upper triangular with super-diagonal `t`.
 
 `identity[m₁, m₂]` is `true` for a system whose matrix is the identity and whose other factors are not
-stored, see [`is_identity`](@ref). It is `nothing` if the solver doesn't look for such systems.
+stored, see [`is_identity`](@ref). It is `nothing` if the solver doesn't look for such systems, and then
+the factors of all systems are stored.
 """
 struct TridiagonalFactors{B, A, I}
     β :: B
@@ -56,8 +57,8 @@ Listing `F36` in the environment variable `AEOLUS_INFRA_DISABLE` factors and sol
 can_be_identity(diagonal) = false
 
 # One number for each system, in the two dimensions in which the solver is batched
-function identity_flags(grid, diagonal, tridiagonal_direction)
-    can_be_identity(diagonal) && !switched_off("F36") || return nothing
+function identity_flags(grid, diagonal, tridiagonal_direction, leave_out_identity)
+    leave_out_identity && can_be_identity(diagonal) && !switched_off("F36") || return nothing
     batch = [worksize(grid)...]
     deleteat!(batch, dimension(tridiagonal_direction))
     return zeros(architecture(grid), Bool, batch...)
@@ -136,8 +137,12 @@ The caller calls `compute_factorization!` before the first `solve!` and again wh
 coefficients change, including through `args`. A factorized `solve!` does not detect changed
 coefficients and solves the system that was last factored. The factorization uses the same
 floating-point operations as the unfactored sweep, so the solution is bitwise identical to that of
-the default, `factorized = false`. Only a negative zero in the right-hand side can have another sign in the
-solution of a system that is left out because its matrix is the identity ([`can_be_identity`](@ref)).
+the default, `factorized = false`.
+
+With `leave_out_identity = true`, systems whose matrix is the identity are neither factored nor solved, if many of
+them are expected ([`can_be_identity`](@ref)). Their factors are undefined. `solve!` knows that, and a kernel that reads
+`solver.factors` or `solver.t` itself has to ask [`is_identity`](@ref) first. Only a negative zero in the right-hand
+side can have another sign in the solution of such a system.
 
 """
 function BatchedTridiagonalSolver(grid;
@@ -147,10 +152,11 @@ function BatchedTridiagonalSolver(grid;
                                   scratch = zeros(architecture(grid), eltype(grid), worksize(grid)...),
                                   parameters = nothing,
                                   tridiagonal_direction = ZDirection(),
-                                  factorized = false)
+                                  factorized = false,
+                                  leave_out_identity = false)
 
     factors = if factorized
-        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction))
+        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction, leave_out_identity))
     else
         nothing
     end

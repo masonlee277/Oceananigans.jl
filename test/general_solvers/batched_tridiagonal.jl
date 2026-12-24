@@ -223,7 +223,7 @@ Solvers.can_be_identity(::OftenOnes) = true
 @inline Solvers.get_coefficient(i, j, k, grid, diagonal::OftenOnes, p, tridiagonal_direction, args...) = @inbounds diagonal.b[i, j, k]
 
 # Every fourth system has the identity as its matrix, and the others differ from it in all rows, in the first or in the last two
-function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "")
+function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "", leave_out_identity = true)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     a, b, c = zeros(FT, Nx, Ny, Nz), ones(FT, Nx, Ny, Nz), zeros(FT, Nx, Ny, Nz)
     dimension = tridiagonal_direction isa XDirection ? 1 : tridiagonal_direction isa YDirection ? 2 : 3
@@ -239,7 +239,7 @@ function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction
 
     solver = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction)
     factorized_solver = withenv("AEOLUS_INFRA_DISABLE" => disabled) do
-        BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
+        BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true, leave_out_identity)
     end
 
     # What isn't stored must not be read
@@ -391,6 +391,8 @@ end
             @test same
             @test arch isa GPU || left_out == 16 # a warp leaves out all of its systems or none
             @test leaves_out_identity_systems(arch, FT, 8, 8, 8; tridiagonal_direction, disabled = "F36") == (0, true)
+            # Without the request all factors are there, for kernels that read them without asking
+            @test leaves_out_identity_systems(arch, FT, 8, 8, 8; tridiagonal_direction, leave_out_identity = false) == (0, true)
         end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection()), factorized in (false, true), num_rhs in (1, 4)
