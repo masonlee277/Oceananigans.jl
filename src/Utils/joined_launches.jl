@@ -148,58 +148,88 @@ end
 @inline linear_position(index::NTuple{N, Int}, extent) where N =
     (N == 1 ? index[1] : index[1] + extent[1] * linear_position(Base.tail(index), Base.tail(extent))) % Int32
 
-# The kernels that the compiler refused to join, by type
-const REFUSED_JOINS = Set{DataType}()
+# The kernels that the compiler refused to join, by type, and why
+const REFUSED_JOINS = Dict{DataType, String}()
 const REFUSED_JOINS_LOCK = ReentrantLock()
+
+# The names of the kernels that asked to be one, with the reason if they aren't, and with "" if they are
+const JOINS = Set{Tuple{Vector{Symbol}, String}}()
+
+function note_join(launches, reason)
+    names = Symbol[Symbol(last(split(string(launch[2]), '.'))) for launch in launches]
+    @lock REFUSED_JOINS_LOCK push!(JOINS, (names, reason))
+    return isempty(reason)
+end
+
+"""
+    report_joins(io = stdout)
+
+Print how many kinds of launches have asked [`launch_together!`](@ref) to be one, how many of them are, and why the others aren't. Launches
+that aren't joined have the same results and only take longer, so nothing else tells.
+"""
+function report_joins(io::IO = stdout)
+    joins = @lock REFUSED_JOINS_LOCK sort!(collect(JOINS))
+    print(io, count(isempty ∘ last, joins), " of ", length(joins), " kinds of launches that asked for it are joined")
+    for (kernels, reason) in joins
+        isempty(reason) || print(io, "\n  NOT joined: ", join(kernels, " + "), ": ", reason)
+    end
+    println(io)
+    return nothing
+end
 
 index_ranges(worksize::StaticSize) = map(range -> range isa Integer ? (1:Int(range)) : (Int(first(range)):Int(last(range))), NDIteration.get(worksize))
 
 # The configured kernel and its device arguments, as `launch!` launches them
-function configured_launch(arch, grid, workspec, kernel!, kernel_args...)
+function configured_launch(arch, grid, workgroup, workspec, kernel!, kernel_args...)
     workspec = possibly_load_active_cells_map(grid, workspec isa Symbol ? Val(workspec) : workspec, false)
-    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!)
+    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!; workgroup)
     device_args = Architectures.convert_to_device(arch, kernel_args)
     return loop!, worksize, map(arg -> specialize_for_launch(arg, workgroupsize(loop!), worksize), device_args)
 end
 
-function join_launches(arch, grid, launches, unread; maxregs = nothing)
-    configured = map(launch -> configured_launch(arch, grid, launch...), launches)
+# The joined kernel, its arguments and its size, or why there is none
+function join_launches(arch, grid, launches, unread; maxregs = nothing, workgroup = nothing)
+    configured = map(launch -> configured_launch(arch, grid, workgroup, launch...), launches)
     loops, worksizes = map(first, configured), map(launch -> launch[2], configured)
 
-    all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(index_ranges, worksizes)) || return nothing
-    allequal(map(workgroupsize, loops)) && workgroupsize(first(loops)) <: StaticSize || return nothing
+    all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(index_ranges, worksizes)) || return "they are for other cells"
+    allequal(map(workgroupsize, loops)) && workgroupsize(first(loops)) <: StaticSize || return "their groups have other shapes"
     joined = join_backends(map(loop! -> loop!.backend, loops)...)
-    isnothing(joined) && return nothing
+    isnothing(joined) && return "their compiler options don't go together"
     backend, accuracies = joined
     isnothing(maxregs) || (backend = with_kernel_hints(backend; maxregs))
     ranges = index_ranges(first(worksizes))
-    any(isempty, ranges) && return nothing
+    any(isempty, ranges) && return "they have no cells"
 
     values, known = Any[], IdDict{Any, Any}()
     layouts = map(((_, _, args),) -> map(arg -> gather!(values, known, arch, arg), args), configured)
     places = filter(!isnothing, map(array -> get(known, array, nothing), Architectures.convert_to_device(arch, Tuple(unread))))
-    all(n -> n isa Int && ndims(values[n]) == length(ranges) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return nothing
+    all(n -> n isa Int && ndims(values[n]) == length(ranges) && all(layout -> all(l -> is_exchangeable(l, n), layout), layouts), places) || return "an array that nobody reads afterwards is within something else"
 
     kernels = Tuple{map((loop!, layout) -> JoinedKernel{typeof(loop!.f), layout}, loops, layouts)...}
     f = JoinedKernels{kernels, accuracies, map(last, ranges), places}()
     return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values), first(worksizes)
 end
 
-function launches_joined!(arch, grid, launches, unread, maxregs)
-    joined = join_launches(arch, grid, launches, unread; maxregs)
-    isnothing(joined) && return false
+function launches_joined!(arch, grid, launches, unread, maxregs, workgroup = nothing)
+    joined = join_launches(arch, grid, launches, unread; maxregs, workgroup)
+    joined isa String && return note_join(launches, joined)
     loop!, values, worksize = joined
     K = typeof(loop!.f)
-    (@lock REFUSED_JOINS_LOCK K in REFUSED_JOINS) && return false
+    refused = @lock REFUSED_JOINS_LOCK get(REFUSED_JOINS, K, nothing)
+    isnothing(refused) || return note_join(launches, refused)
     try
-        choose_group_rows(loop!, worksize, (values,), Returns(nothing))(values)
+        # (kernels that ask for no shape of their groups may get another one)
+        loop! = isnothing(workgroup) ? choose_group_rows(loop!, worksize, (values,), Returns(nothing)) : loop!
+        loop!(values)
     catch err
         refused_to_join(arch, err) || rethrow()
         @debug "Launching the kernels one after the other" err
-        @lock REFUSED_JOINS_LOCK push!(REFUSED_JOINS, K)
-        return false
+        reason = first(sprint(showerror, err), 300)
+        @lock REFUSED_JOINS_LOCK REFUSED_JOINS[K] = reason
+        return note_join(launches, reason)
     end
-    return true
+    return note_join(launches, "")
 end
 
 # Tests set this to `true` to find out who reads the fields in `unread` after all: they are full of NaN then
@@ -216,6 +246,7 @@ that this doesn't change anything, all of them are one launch, which loads an ar
 
 The values of the fields in `unread` are undefined afterwards: a joined launch doesn't store them. `maxregs` limits the registers
 of a thread of the joined kernel, see [`launch!`](@ref). Kernels that are launched one by one keep their own limits.
+`workgroup` is the shape of the groups, joined or not, as in [`launch!`](@ref).
 
 ```jldoctest
 using Oceananigans
@@ -238,10 +269,10 @@ c[1, 1, 1]
 4.0
 ```
 """
-function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = (), maxregs = nothing) where N
+function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = (), maxregs = nothing, workgroup = nothing) where N
     joined = joins_launches(arch) && AUTOTUNE_MODE[] === :off &&
-             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread, maxregs)::Bool
-    joined || map(launch -> (launch!(arch, grid, launch...); nothing), launches)
+             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread, maxregs, workgroup)::Bool
+    joined || map(launch -> (launch!(arch, grid, launch...; workgroup); nothing), launches)
     SPOIL_UNREAD[] && map(spoil!, unread)
     return nothing
 end
