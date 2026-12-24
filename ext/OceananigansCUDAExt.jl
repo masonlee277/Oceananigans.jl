@@ -296,7 +296,7 @@ end
     CUDA.@device_override @inline UT.begin_accuracy(::UT.Accuracy{name}) where name = GPUCompiler.begin_calculation(Val(name))
     CUDA.@device_override @inline UT.end_accuracy() = GPUCompiler.end_calculation()
 
-    function UT.name_accuracies!(approximate)
+    function UT.name_accuracies!(approximate::Bool)
         accuracy(; prec_div = 2, math_diet = :none, shared_recip = :none) = GPUCompiler.MathOptions(prec_div, math_diet, shared_recip)
         name! = CUDACore.name_accuracy!
         name!(:exact, accuracy())
