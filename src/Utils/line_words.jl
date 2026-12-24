@@ -18,10 +18,11 @@
 #####
 
 """
-    LineWords{N}(arch, grid)
+    LineWords{N}(arch, grid; levels_above = 1)
 
-`N` words of 32 bits for each line of 32 cells along x and each level, with one level more than `grid` for the uppermost face, and five more
-that always say "anything", so that a kernel can load the words of six levels at once also there (see [`nonzero_bounds_of_levels`](@ref)).
+`N` words of 32 bits for each line of 32 cells along x and each level, with one level more than `grid` for the uppermost face.
+A kernel that loads the words of six levels at once needs `levels_above = 6`, so that it can do that at the uppermost face, too (see
+[`nonzero_bounds_of_levels`](@ref)). Nobody writes them, and they say "anything".
 In memory the words of a line and level stand side by side, then come the levels, so that a kernel that goes up the columns
 loads several levels at once.
 
@@ -49,10 +50,10 @@ end
 
 const ANYTHING = typemax(UInt32)
 
-function LineWords{N}(arch, grid) where N
+function LineWords{N}(arch, grid; levels_above = 1) where N
     Nx, Ny, Nz = size(grid)
     ArrayType = Architectures.array_type(Architectures.child_architecture(arch))
-    return LineWords{N}(fill!(ArrayType{UInt32}(undef, N, Nz + BOUND_BITS, cld(Nx, 32), Ny), ANYTHING))
+    return LineWords{N}(fill!(ArrayType{UInt32}(undef, N, Nz + levels_above, cld(Nx, 32), Ny), ANYTHING))
 end
 
 Adapt.adapt_structure(to, words::LineWords{N}) where N = LineWords{N}(Adapt.adapt(to, words.array))

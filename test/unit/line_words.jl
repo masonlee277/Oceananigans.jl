@@ -63,8 +63,10 @@ end
     words = LineWords{1}(CPU(), grid)
     foreach(line -> store_line_word!(words, Val(1), 32line - 31, 1, 1, UInt32(line)), 1:2)
     @test [line_word(words, Val(1), i, 1, 1) for i in (1, 32, 33, 64)] == [1, 1, 2, 2]
-    @test all(line_word(words, Val(1), 1, 1, k) == typemax(UInt32) for k in 5:10)      # the uppermost face, and what six levels at once load
-    for (i, j, k) in ((0, 1, 1), (-3, 1, 1), (65, 1, 1), (1, 0, 1), (1, 3, 1), (1, 1, 0), (1, 1, 11))
+    @test line_word(words, Val(1), 1, 1, 5) == typemax(UInt32)      # the level above the uppermost one
+    six_levels = LineWords{1}(CPU(), grid; levels_above = 6)
+    @test all(line_word(six_levels, Val(1), 64, 2, k) == typemax(UInt32) for k in 5:10)
+    for (i, j, k) in ((0, 1, 1), (-3, 1, 1), (65, 1, 1), (1, 0, 1), (1, 3, 1), (1, 1, 0), (1, 1, 6))
         @test_throws BoundsError line_word(words, Val(1), i, j, k)
     end
 end
