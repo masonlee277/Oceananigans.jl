@@ -290,15 +290,37 @@ end
 ##### The sweep
 #####
 
+# What a sweep asks at every level: is a factor zero, whose product with an infinite number would be NaN, and is the pivot large enough to divide by it?
+struct AsksAtEveryLevel end
+
+"""
+    AsksOnceAColumn()
+
+A sweep that leaves these questions out, and says at the end whether a column was doubtful: whether an entry beside the diagonal was zero, or a pivot
+was tiny, or one of them NaN. The solution of any other column has the bits of a sweep that [asks at every level](@ref solve_columns_locally!).
+A doubtful one has to be solved again.
+"""
+struct AsksOnceAColumn end
+
+# (a sum would be fused with the bare product, and the masked one is rounded by itself)
+@inline multiply(::AsksAtEveryLevel, x, y) = masked_multiply(x, y)
+@inline multiply(::AsksOnceAColumn, x, y) = as_from_memory(x * y)
+
+# As in the sweep in global memory, the right-hand side is kept where the system isn't diagonally dominant
+@inline is_dominant(β, FT) = abs(β) > 10 * eps(FT)
+@inline quotient(::AsksAtEveryLevel, f, f★, β, FT) = ifelse(is_dominant(β, FT), f★ / β, f)
+@inline quotient(::AsksOnceAColumn, f, f★, β, FT) = f★ / β
+
+@inline is_doubtful(t, a, β) = !((abs(t) > 0) & (abs(a) > 0) & is_dominant(β, typeof(t)))
+
 @inline divide(f::Number, β) = f / β
 @inline divide(f::Tuple, β) = map(f -> divide(f, β), f)
 
-# As in the sweep in global memory, the right-hand side is kept where the system isn't diagonally dominant
-@inline eliminate(f::Number, a, ϕ⁻, β) = ifelse(abs(β) > 10 * eps(typeof(ϕ⁻)), (f - masked_multiply(a, ϕ⁻)) / β, f)
-@inline eliminate(f::Tuple, a, ϕ⁻::Tuple, β) = map((f, ϕ⁻) -> eliminate(f, a, ϕ⁻, β), f, ϕ⁻)
+@inline eliminate(asks, f::Number, a, ϕ⁻, β) = quotient(asks, f, f - multiply(asks, a, ϕ⁻), β, typeof(ϕ⁻))
+@inline eliminate(asks, f::Tuple, a, ϕ⁻::Tuple, β) = map((f, ϕ⁻) -> eliminate(asks, f, a, ϕ⁻, β), f, ϕ⁻)
 
-@inline substitute(ϕ★::Number, t, ϕ⁺) = ϕ★ - masked_multiply(t, ϕ⁺)
-@inline substitute(ϕ★::Tuple, t, ϕ⁺::Tuple) = map((ϕ★, ϕ⁺) -> substitute(ϕ★, t, ϕ⁺), ϕ★, ϕ⁺)
+@inline substitute(asks, ϕ★::Number, t, ϕ⁺) = ϕ★ - multiply(asks, t, ϕ⁺)
+@inline substitute(asks, ϕ★::Tuple, t, ϕ⁺::Tuple) = map((ϕ★, ϕ⁺) -> substitute(asks, ϕ★, t, ϕ⁺), ϕ★, ϕ⁺)
 
 # Return what is stored, which has the type of the array
 @inline function store_level!(i, j, k, ϕ, ϕᵏ)
@@ -318,8 +340,19 @@ end
     cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ = first(rows)
     tᵏ = store_level!(i, j, k, t, cᵏ⁻¹ / β)
     β = bᵏ - masked_multiply(aᵏ⁻¹, tᵏ)
-    ϕ⁻ = store_level!(i, j, k, ϕ★, eliminate(fᵏ, aᵏ⁻¹, ϕ⁻, β))
+    ϕ⁻ = store_level!(i, j, k, ϕ★, eliminate(AsksAtEveryLevel(), fᵏ, aᵏ⁻¹, ϕ⁻, β))
     return eliminate_levels!(i, j, k + 1, t, ϕ★, Base.tail(rows), β, ϕ⁻)
+end
+
+# The same without questions, and whether there is a doubt
+@inline eliminate_levels!(::AsksOnceAColumn, i, j, k, t, ϕ★, ::Tuple{}, β, ϕ⁻, doubt) = β, ϕ⁻, doubt
+
+@inline function eliminate_levels!(asks::AsksOnceAColumn, i, j, k, t, ϕ★, rows::Tuple, β, ϕ⁻, doubt)
+    cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ = first(rows)
+    tᵏ = store_level!(i, j, k, t, cᵏ⁻¹ / β)
+    β = bᵏ - multiply(asks, aᵏ⁻¹, tᵏ)
+    ϕ⁻ = store_level!(i, j, k, ϕ★, eliminate(asks, fᵏ, aᵏ⁻¹, ϕ⁻, β))
+    return eliminate_levels!(asks, i, j, k + 1, t, ϕ★, Base.tail(rows), β, ϕ⁻, doubt | is_doubtful(tᵏ, aᵏ⁻¹, β))
 end
 
 # Is an entry beside the diagonal zero? Only asked for if somebody wants to know
@@ -354,13 +387,59 @@ end
     _, ϕ⁺ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
     found |= has_zero_entry(looks_for, rows)
     store_level!(i, j, N, ϕ, ϕ⁺)
-    sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Val(Nz))
+    sweep_down!(AsksAtEveryLevel(), i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Val(Nz))
     return found
 end
 
-@inline function sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Nz)
+# Levels 1 to `K` of the partial solutions are in local memory, and those above in the arrays of the solution, where the last one always is
+@inline levels_below(::AbstractArray, ::Val{Nz}) where Nz = Nz - 1
+@inline levels_below(::SplitScratch{K}, ::Val) where K = K
+@inline partial_solutions_below(memory::AbstractArray, lane, ϕ, Nz) = last(scratch_columns(memory, lane, ϕ, Nz))
+@inline partial_solutions_below(scratch::SplitScratch, lane, ϕ, Nz) = lower_levels(scratch, lane, ϕ, Nz)
+
+# Levels `k₁` to `k₂`, first `R` of them and then `B` at a time
+@inline function eliminate_upward!(asks, i, j, k₁, k₂, grid, columns, t, ϕ★, state, β, ϕ⁻, doubt, ::Val{R}, ::Val{B}) where {R, B}
+    if R > 0
+        rows, state = next_rows(i, j, k₁, grid, columns, state, Val(R), Val(false))
+        β, ϕ⁻, doubt = eliminate_levels!(asks, i, j, k₁, t, ϕ★, rows, β, ϕ⁻, doubt)
+    end
+    for k = (k₁ + R):B:k₂
+        rows, state = next_rows(i, j, k, grid, columns, state, Val(B), Val(false))
+        β, ϕ⁻, doubt = eliminate_levels!(asks, i, j, k, t, ϕ★, rows, β, ϕ⁻, doubt)
+    end
+    return β, ϕ⁻, state, doubt
+end
+
+"""
+    solve_column_locally!(asks::AsksOnceAColumn, i, j, grid, ϕ, columns, scratch, lane, Val(Nz), Val(B))
+
+Solve the systems `columns` of column `(i, j)`, and return whether the column is doubtful, see [`AsksOnceAColumn`](@ref). Where a partial solution
+is stored isn't asked at every level either: one loop goes up through the levels in local memory and another one through those above.
+"""
+@inline function solve_column_locally!(asks::AsksOnceAColumn, i, j, grid, ϕ, columns, scratch, lane, ::Val{Nz}, ::Val{B}) where {Nz, B}
+    t, ϕ★ = scratch_columns(scratch, lane, ϕ, Nz)
+    below = partial_solutions_below(scratch, lane, ϕ, Nz)
+    N = size(grid, 3)
+    K = levels_below(scratch, Val(Nz))
+    k⁺ = N - (Nz - K) # `K`, which the compiler mustn't know (see above)
+
+    (β, f¹), state = first_row(i, j, grid, columns)
+    ϕ⁻ = store_level!(i, j, 1, below, divide(f¹, β))
+    doubt = false
+
+    β, ϕ⁻, state, doubt = eliminate_upward!(asks, i, j, 2, k⁺, grid, columns, t, below, state, β, ϕ⁻, doubt, Val(mod(K - 1, B)), Val(B))
+    if K < Nz - 1
+        β, ϕ⁻, state, doubt = eliminate_upward!(asks, i, j, k⁺ + 1, N - 1, grid, columns, t, ϕ, state, β, ϕ⁻, doubt, Val(mod(Nz - 1 - K, B)), Val(B))
+    end
+    rows, _ = next_rows(i, j, N, grid, columns, state, Val(1), Val(true))
+    _, ϕ⁺, doubt = eliminate_levels!(asks, i, j, N, t, ϕ, rows, β, ϕ⁻, doubt)
+    sweep_down!(asks, i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Val(Nz))
+    return doubt
+end
+
+@inline function sweep_down!(asks, i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Nz)
     for k = (N - 1):-1:1
-        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
+        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(asks, read_level(i, j, k, ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
     end
     return nothing
 end
@@ -368,25 +447,25 @@ end
 # The partial solutions of levels `k` to `k - D + 1` from the arrays of the solution
 @inline load_downwards(i, j, k, ϕ, ::Val{D}) where D = ntuple(m -> (Base.@_inline_meta; read_level(i, j, k - m + 1, ϕ)), Val(D))
 
-@inline substitute_levels!(i, j, k, ϕ, t, ::Tuple{}, ϕ⁺) = ϕ⁺
+@inline substitute_levels!(asks, i, j, k, ϕ, t, ::Tuple{}, ϕ⁺) = ϕ⁺
 
-@inline function substitute_levels!(i, j, k, ϕ, t, ϕ★::Tuple, ϕ⁺)
-    ϕ⁺ = store_level!(i, j, k, ϕ, substitute(first(ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
-    return substitute_levels!(i, j, k - 1, ϕ, t, Base.tail(ϕ★), ϕ⁺)
+@inline function substitute_levels!(asks, i, j, k, ϕ, t, ϕ★::Tuple, ϕ⁺)
+    ϕ⁺ = store_level!(i, j, k, ϕ, substitute(asks, first(ϕ★), read_level(i, j, k + 1, t), ϕ⁺))
+    return substitute_levels!(asks, i, j, k - 1, ϕ, t, Base.tail(ϕ★), ϕ⁺)
 end
 
-@inline function sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch::SplitScratch{K, D}, lane, ::Val{Nz}) where {K, D, Nz}
+@inline function sweep_down!(asks, i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch::SplitScratch{K, D}, lane, ::Val{Nz}) where {K, D, Nz}
     k = N - 1
     next_levels = load_downwards(i, j, k, ϕ, Val(D))
     for _ in 1:((Nz - 1 - K) ÷ D)
         levels = next_levels
         next_levels = load_downwards(i, j, max(k - D, K + D), ϕ, Val(D)) # in the last round nobody needs them: the same ones once more
-        ϕ⁺ = substitute_levels!(i, j, k, ϕ, t, levels, ϕ⁺)
+        ϕ⁺ = substitute_levels!(asks, i, j, k, ϕ, t, levels, ϕ⁺)
         k -= D
     end
     lower = lower_levels(scratch, lane, ϕ, Nz)
     for k = K:-1:1
-        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(read_level(i, j, k, lower), read_level(i, j, k + 1, t), ϕ⁺))
+        ϕ⁺ = store_level!(i, j, k, ϕ, substitute(asks, read_level(i, j, k, lower), read_level(i, j, k + 1, t), ϕ⁺))
     end
     return nothing
 end
@@ -452,6 +531,18 @@ end
     end
 end
 
+# The same with a sweep that asks once a column, and marks for all doubtful ones
+@kernel function solve_columns_and_mark_doubts_locally!(ϕ, columns, marks, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    if solve_column_locally!(AsksOnceAColumn(), i, j, grid, ϕ, columns, as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
+        for n = 1:length(ϕ)
+            @inbounds marks[(i - 1) ÷ W + 1, j, n] = 1
+        end
+    end
+end
+
 @kernel function _mark_columns!(marks, grid, question, args, ::Val{W}, ::Val{N}) where {W, N}
     i, j = @index(Global, NTuple)
     lane = @index(Local, Linear)
@@ -500,24 +591,27 @@ end
 @inline Utils.kernel_backend(arch, grid, hinted::HintedKernel) = Utils.with_kernel_hints(device(arch); hinted.hints...)
 
 """
-    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing)
+    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing, marks_of_doubts = nothing)
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
 `ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. The systems are solved at the same time and
 in any order, so none may read what another one solves for, also not in the coefficients of its boundary conditions. `hints` are keywords of `Utils.with_kernel_hints`.
 To have the bits of a sweep in global memory, divide like its kernel. With `marks` from [`mark_columns!`](@ref), columns without a mark
 keep what they have. With `marks_of_zeros`, one system for a tuple of arrays marks the columns whose matrix has a zero beside the
-diagonal, for each of these arrays: the sign of that zero can decide the sign of a zero in the solution.
+diagonal, for each of these arrays: the sign of that zero can decide the sign of a zero in the solution. With `marks_of_doubts` in its place, the
+sweep [asks once a column](@ref AsksOnceAColumn), and marks all doubtful columns, among them those with such a zero. Whoever solves them again needs
+right-hand sides that aren't the solutions.
 """
-function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing)
+function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing, marks_of_doubts = nothing)
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
     arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
     width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
 
-    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints, marks, marks_of_zeros)
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks, marks_of_zeros)
+    all_marks = (; marks, marks_of_zeros, marks_of_doubts)
+    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints, all_marks...)
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, all_marks...)
     return true
 end
 
@@ -531,7 +625,7 @@ splits_scratch(arch) = false
 
 # `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
 # them. With more of them, fewer groups fit, and more levels can stay.
-function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = nothing, marks_of_zeros = nothing)
+function fastest_scratch(ϕ, systems, grid, width, slots; options...)
     arch = child_architecture(architecture(grid))
     splits_scratch(arch) || return slots
     registers = 0
@@ -539,7 +633,7 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = n
         K = levels_in_local_memory(arch, grid, width, slots - 1, registers)
         isnothing(K) && return slots
         scratch = (slots - 1, K, levels_per_block_down(arch))
-        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks, marks_of_zeros, launching = Utils.registers_of_launch)
+        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); options..., launching = Utils.registers_of_launch)
         isnothing(needed) && return slots
         K == levels_in_local_memory(arch, grid, width, slots - 1, max(needed, registers)) && return scratch
         registers = max(needed, registers)
@@ -547,7 +641,8 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = n
 end
 
 # In groups of `W` columns with the scratch `S`, see `scratch_size`, which solve the rows of `B` levels at a time
-function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), marks = nothing, marks_of_zeros = nothing, launching = launch!) where {W, S, B}
+function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B};
+                                 hints = (;), marks = nothing, marks_of_zeros = nothing, marks_of_doubts = nothing, launching = launch!) where {W, S, B}
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     sizes = (Val(W), Val(Nz), Val(S), Val(B))
@@ -557,6 +652,9 @@ function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, :
     elseif !isnothing(marks_of_zeros)
         launching(arch, grid, :xy, HintedKernel(solve_columns_and_mark_zeros_locally!, hints),
                   only(ϕ), only(tuple_of_systems(systems)), marks_of_zeros, grid, sizes...; workgroup = Val((W, 1)))
+    elseif !isnothing(marks_of_doubts)
+        launching(arch, grid, :xy, HintedKernel(solve_columns_and_mark_doubts_locally!, hints),
+                  only(ϕ), only(tuple_of_systems(systems)), marks_of_doubts, grid, sizes...; workgroup = Val((W, 1)))
     elseif length(ϕ) == 1
         launching(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
                   first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
