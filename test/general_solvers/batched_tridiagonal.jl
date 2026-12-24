@@ -359,6 +359,54 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     return map(Array, alone) == solutions[1] && all(map((ϕ, solution) -> map(Array, ϕ) == solution, batch, solutions))
 end
 
+@inline asks_for(i, j, k, grid, faces) = map(face -> @inbounds(face[i, j, k]), faces)
+
+# Marks for groups of 4 columns, the last of which has only one, against marks that the host makes. Then a solve of the marked columns
+# only, on top of numbers that the others have to keep
+function marked_columns_are_solved(arch, FT, Nx, Ny, Nz, faces)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    N, width = length(faces), 4
+    groups = cld(Nx, width)
+    marks = zeros(arch, FT, Nx, Ny, Nz) .+ 7
+    Solvers.mark_columns!(marks, grid, Val(N), asks_for, map(array_type(arch), faces); width)
+    right = [any(faces[n][i, j, k] for i in (width * (g - 1) + 1):min(width * g, Nx), k in 1:(Nz + 1)) for g in 1:groups, j in 1:Ny, n in 1:N]
+    Array(marks)[1:groups, :, 1:N] == right || return false
+
+    systems = ntuple(N) do n
+        a, c = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz-1)), 2)
+        Solvers.TridiagonalColumns(a, array_type(arch)(3 .+ rand(FT, Nx, Ny, Nz)), c, array_type(arch)(rand(FT, Nx, Ny, Nz)), nothing, ())
+    end
+    sizes = (Val(width), Val(2), Val(4))
+    before = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz)), N)
+    all_columns, marked = map(copy, before), map(copy, before)
+    Solvers.launch_columns_locally!(all_columns, systems, grid, sizes...)
+    Solvers.launch_columns_locally!(marked, systems, grid, sizes...; marks)
+    return all(CartesianIndices((Nx, Ny, N))) do I
+        i, j, n = Tuple(I)
+        expected = right[cld(i, width), j, n] ? all_columns[n] : before[n]
+        Array(marked[n])[i, j, :] == Array(expected)[i, j, :]
+    end
+end
+
+# A sweep for several arrays that marks columns with a zero beside the diagonal: the same solutions, and marks only for these columns
+function zero_entries_are_marked(arch, FT, Nx, Ny, Nz, N, zeros_of_a, zeros_of_c)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a, c = rand(FT, Nx, Ny, Nz-1) .+ 1, rand(FT, Nx, Ny, Nz-1) .+ 1
+    foreach(I -> a[I...] = 0, zeros_of_a)
+    foreach(I -> c[I...] = -zero(FT), zeros_of_c)
+    f = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz)), N)
+    systems = (Solvers.TridiagonalColumns(array_type(arch)(a), array_type(arch)(3 .+ rand(FT, Nx, Ny, Nz)), array_type(arch)(c), f, nothing, ()),)
+    plain, marking = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N), ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N)
+    marks = zeros(arch, FT, Nx, Ny, max(Nz, N)) .+ 7
+    width = 4
+    sizes = (Val(width), Val(N + 1), Val(4))
+    Solvers.launch_columns_locally!((plain,), systems, grid, sizes...)
+    Solvers.launch_columns_locally!((marking,), systems, grid, sizes...; marks_of_zeros = marks)
+    right = fill(FT(7), Nx, Ny, max(Nz, N))
+    foreach(((i, j, k),) -> right[cld(i, width), j, 1:N] .= 1, (zeros_of_a..., zeros_of_c...))
+    return map(Array, plain) == map(Array, marking) && Array(marks) == right
+end
+
 # Zeros of both signs, numbers so small that products of them are subnormal or zero, large ones, and ordinary ones
 hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-34, 1e30, -1]) : randn(FT) for _ in CartesianIndices(n)]
 
@@ -433,6 +481,23 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         end
         @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
         @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
+
+        @testset "Solves of marked columns" begin
+            Nx, Ny, Nz = 9, 5, 7
+            none() = falses(Nx, Ny, Nz + 1)
+            only_at(faces...) = (x = none(); foreach(face -> x[face...] = true, faces); x)
+            sparse() = rand(Nx, Ny, Nz + 1) .< 0.02
+            for FT in float_types
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (sparse(), sparse(), sparse()))
+                # the ground, the lid, the last column of a group, and the only one of the last group
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (only_at((2, 1, 1)), only_at((5, 3, Nz + 1)), only_at((4, 2, 3), (9, 5, 4)), none()))
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (.!none(), none()))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, (), ())
+                # the first and the last row, both beside the diagonal, and more arrays than levels
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, ((2, 1, 1), (9, 5, Nz-1)), ((5, 3, 4),))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 8, (), ((6, 2, Nz-1),))
+            end
+        end
 
         # `K` is such that whole blocks of `D` levels are left for the arrays of the solution
         for FT in float_types, Nz in (10, 17, 40, 64, 99, 100, 101, 128, 137), num_rhs in (1, 4), in_place in (false, true), diagonal in (0, 4)
