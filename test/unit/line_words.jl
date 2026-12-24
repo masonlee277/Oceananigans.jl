@@ -45,6 +45,8 @@ end
                 codes = [(array[2, k, line, j] >> 6(n - 1)) & 0x3f for line in 1:3, j in 1:8, k in 1:12]
                 supports_warp_maximum(architecture(grid)) && workgroup in (Val((32, 4)), Val((32, 1))) && @test codes == bound_code.(largest)
             end
+            of_each = [[line_bound(word, Val(n), FT) for word in array[2, 1:12, :, :]] for n in 1:3]
+            @test [line_bound(word, (Val(1), Val(2), Val(3)), FT) for word in array[2, 1:12, :, :]] == max.(of_each...)
             @test all(==(typemax(UInt32)), array[1, :, :, :])        # the word of somebody else
             @test all(==(typemax(UInt32)), array[:, 13, :, :])       # and the uppermost faces, which this kernel doesn't compute
         end

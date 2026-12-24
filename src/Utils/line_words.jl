@@ -153,6 +153,9 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Return the bound of the `n`-th number in a `word` of [`bounds_of_line`](@ref) or [`pack_bounds`](@ref).
+Return the bound of the `n`-th number in a `word` of [`bounds_of_line`](@ref) or [`pack_bounds`](@ref), or one bound for several numbers.
 """
-@inline line_bound(word, ::Val{n}, FT = Float32) where n = bound_from_code((word >> (BOUND_BITS * (n - 1))) & LARGEST_CODE, FT)
+@inline line_bound(word, n::Val, FT = Float32) = bound_from_code(line_code(word, n), FT)
+@inline line_bound(word, numbers::Tuple, FT = Float32) = bound_from_code(reduce(max, map(n -> line_code(word, n), numbers)), FT)
+
+@inline line_code(word, ::Val{n}) where n = (word >> (BOUND_BITS * (n - 1))) & LARGEST_CODE

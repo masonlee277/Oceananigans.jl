@@ -71,9 +71,8 @@ struct WritesAtTheEnd end
 (::WritesAtTheEnd)(sim) = nothing
 Oceananigans.Simulations.finalize!(::WritesAtTheEnd, sim) = write_into_an_empty_cell!(sim)
 
-# (every callback also runs once when a run begins)
-function writes_and_fails(sim)
-    sim.model.clock.iteration == 0 && return nothing
+function writes_and_fails_after_step_3(sim)
+    sim.model.clock.iteration == 3 || return nothing      # (each callback is also called before the first step)
     write_into_an_empty_cell!(sim)
     error("a callback that fails after it has written")
 end
@@ -173,7 +172,7 @@ end
     @testset "It forgets after a callback that writes and fails" begin
         model = RememberingModel()
         simulation = Simulation(model, Δt = 1, stop_iteration = 10, verbose = false)
-        add_callback!(simulation, writes_and_fails, SpecifiedTimes(3); name = :fails)
+        add_callback!(simulation, writes_and_fails_after_step_3)
         foreach(_ -> time_step!(simulation), 1:2)
         @test_throws ErrorException time_step!(simulation)
         @test model.q[1, 1, 1] == 7
