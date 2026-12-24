@@ -28,6 +28,9 @@ struct RectilinearGrid{FT, TX, TY, TZ, CZ, DXF, DXC, XF, XC, DYF, DYC, YF, YC, A
     Δy⁻¹ᵃᶜᵃ :: DYC
 end
 
+# (its spacings are numbers where they are uniform, and arrays otherwise)
+Utils.keeps_its_numbers(::Type{<:RectilinearGrid}) = true
+
 RectilinearGrid{TX, TY, TZ}(arch, Nx, Ny, Nz, Hx, Hy, Hz, args...) where {TX, TY, TZ} =
     RectilinearGrid{TX, TY, TZ, typeof(GridSize(Nx, Ny, Nz, Hx, Hy, Hz))}(arch, Nx, Ny, Nz, Hx, Hy, Hz, args...)
 

@@ -10,6 +10,8 @@ struct FPlane{S, FT} <: AbstractRotation{S}
     f :: FT
 end
 
+Utils.keeps_its_numbers(::Type{<:FPlane}) = true
+
 """
 $(SIGNATURES)
 

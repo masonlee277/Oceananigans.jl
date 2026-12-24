@@ -195,6 +195,12 @@ if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :alias_pointer_offset)
     end
 end
 
+# Parameters of a scheme have the same values in all launches, so kernels are compiled for them (where the compiler has the pass for it)
+@static if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :constant_numbers)
+    CUDA.CUDACore.constant_numbers(T::Type) = UT.keeps_its_numbers(T)
+    CUDA.CUDACore.constant_integers(::Type{<:UT.KeptNumbers}) = true
+end
+
 # Page-locked host memory whose device pointer is also a valid host pointer, for MPI without CUDA support
 DC.host_mapped_zeros(::CUDAGPU, FT, dims...) = fill!(CuArray{FT, length(dims), CUDA.HostMemory}(undef, dims...), zero(FT))
 
