@@ -1146,7 +1146,7 @@ end
                 @test occursin("div.approx.f32", ptx_options) || occursin("rcp.approx.f32", ptx_options)
 
                 limiter! = Oceananigans.Advection._compute_batched_bounds_preserving_limiter!
-                @test kernel_backend(arch, grid, limiter!).options == (; prec_div = nothing, math_diet = :exact_0ulp)
+                @test kernel_backend(arch, grid, limiter!) == dev      # (its accuracy stands in the kernel, see unit/accuracy.jl)
                 @test_throws ArgumentError Oceananigans.Utils.approximate_math!()
 
                 noinline_dev = with_kernel_hints(dev; always_inline = false)
