@@ -664,7 +664,17 @@ const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL) :
                                                     (; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL)
 
-record_cuda_graph(f) = UT.record_graph(f, body -> CUDA.capture(body; CUDA_CAPTURE_OPTIONS..., throw_error = false), is_cuda_capture_error)
+# In a recorded step a launch waits only for those that it shares memory with, if one of both writes it. The others run
+# beside each other: when the last blocks of a launch leave room, the next one begins. Listing `F154` in the environment
+# variable `AEOLUS_INFRA_ENABLE` turns it on.
+needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154")
+
+function record_cuda_graph(f)
+    options = needed_edges_only() ? merge(CUDA_CAPTURE_OPTIONS, (; needed_edges = true)) : CUDA_CAPTURE_OPTIONS
+    graph = UT.record_graph(f, body -> CUDA.capture(body; options..., throw_error = false), is_cuda_capture_error)
+    isnothing(graph) || !haskey(options, :needed_edges) || UT.report_graph!(graph.report)
+    return graph
+end
 
 function UT.capture_graph(::CUDAGPU, f)
     graph = record_cuda_graph(f)
@@ -2041,5 +2051,15 @@ CUDA.@device_override @inline UT.warp_ballot(predicate::Bool) = CUDA.vote_ballot
 UT.supports_warp_maximum(::CUDAGPU) = true
 CUDA.@device_override @inline UT.warp_maximum(x) = CUDA.CUDACore.KI.sub_group_reduce(max, x)
 CUDA.@device_override @inline UT.warp_maximum(x::Float32) = reinterpret(Float32, CUDA.CUDACore.KI.sub_group_reduce(max, reinterpret(UInt32, abs(x))))
+
+# Exact quotients without a branch (`Utils.exact_quotient`). The product is an instruction of its own, which nothing fuses with a sum. For all
+# divisors with 24 ones, two corrections of the first guess gave the nearest number on an H100 (24 December 2026). No other chip was tested
+CUDA.@device_override @inline UT.approximate_reciprocal(b::Float32) = ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Float32, (Float32,), b)
+CUDA.@device_override @inline UT.rounded_product(x::Float32, y::Float32) = ccall("llvm.nvvm.mul.rn.f", llvmcall, Float32, (Float32, Float32), x, y)
+CUDA.@device_override @inline UT.corrects_all_ones() = (capability = CUDA.compute_capability(); (capability.major == 9) & (capability.minor == 0))
+
+# (timed on an H100 only. A warp whose columns aren't all in the grid can't vote)
+SO.marches_columns(::CUDAGPU, grid) =
+    size(grid, 1) % 32 == 0 && size(grid, 2) % 4 == 0 && CUDA.capability(CUDA.device()) == v"9.0" && !UT.switched_off("F192")
 
 end # module OceananigansCUDAExt
