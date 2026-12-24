@@ -4,7 +4,7 @@ using Dates: DateTime, Second
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
-using Oceananigans.TimeSteppers: LastStep, continues!, fields_were_written!, finish_step!, may_write_fields, remembers_fields, tick!, update_state!
+using Oceananigans.TimeSteppers: LastStep, continues!, fields_were_written!, finish_step!, may_write_fields, only_steps_write_fields, remembers_fields, tick!, update_state!
 
 # A model that remembers: `q` is a copy of `c`, and a cell that held zero and will hold zero isn't written.
 # If anybody else writes such a cell of `q`, it stays wrong for ever, unless the model forgets what is empty
@@ -54,7 +54,7 @@ function Oceananigans.TimeSteppers.update_state!(model::RememberingModel, callba
 end
 
 function Oceananigans.TimeSteppers.time_step!(model::RememberingModel, Δt; callbacks = ())
-    continues!(model.last_step, model.clock) || fields_were_written!(model)
+    continues!(model.last_step, model) || fields_were_written!(model)
     update_state!(model)
     Δt isa Number && isnan(Δt) && error("a step that ends in the middle")
     tick!(model.clock, Δt)
@@ -92,47 +92,76 @@ end
 @testset "A model that remembers something about its fields" begin
     @testset "The clock at the end of the last step, time of type $(typeof(time))" for (time, Δt) in ((0.0, 1), (0f0, 1), (DateTime(2005, 8, 29), Second(1)))
         clock = Clock(; time)
+        model = (; clock)
         last_step = LastStep()
-        @test !continues!(last_step, clock)
-        finish_step!(last_step, clock)
-        @test continues!(last_step, clock)
-        @test !continues!(last_step, clock)      # the answer is given once, until the next step has ended
-        for change! in (() -> clock.time += Δt, () -> clock.iteration += 1)
+        only_steps_write_fields(model) do
+            @test !continues!(last_step, model)
             finish_step!(last_step, clock)
-            change!()
-            @test !continues!(last_step, clock)
+            @test continues!(last_step, model)
+            @test !continues!(last_step, model)      # the answer is given once, until the next step has ended
+            for change! in (() -> clock.time += Δt, () -> clock.iteration += 1)
+                finish_step!(last_step, clock)
+                change!()
+                @test !continues!(last_step, model)
+            end
+            @test !continues!(nothing, model)
+            finish_step!(last_step, clock)
         end
-        @test !continues!(nothing, clock)
+        @test !continues!(last_step, model)          # outside, somebody may have written the fields
         @test isnothing(finish_step!(nothing, clock))
     end
 
-    @testset "It forgets before its first step and not in the next ones" begin
+    @testset "It forgets before each step, because somebody may have written its fields" begin
         model = RememberingModel()
-        foreach(_ -> time_step!(model, 1), 1:5)
-        @test model.forgotten == 1
+        for step in 1:5
+            write_into_an_empty_cell!(model)
+            time_step!(model, 1)
+            @test right(model) && model.forgotten == step
+        end
+    end
+
+    @testset "It keeps what it remembers if only its steps write" begin
+        model, other = RememberingModel(), RememberingModel()
+        result = only_steps_write_fields(model) do
+            @test model.forgotten == 1
+            foreach(_ -> time_step!(model, 1), 1:5)
+            @test model.forgotten == 2      # and before the first step
+            # That was said of this model only
+            only_steps_write_fields(() -> time_step!(model, 1), other)
+            @test model.forgotten == 3
+            foreach(_ -> time_step!(other, 1), 1:2)
+            @test other.forgotten == 3
+            # Whoever writes nevertheless isn't noticed. If this were right, the tests below would show nothing
+            time_step!(model, 1)
+            write_into_an_empty_cell!(model)
+            time_step!(model, 1)
+            @test !right(model)
+            fields_were_written!(model)
+            time_step!(model, 1)
+            right(model)
+        end
+        @test result
+        write_into_an_empty_cell!(model)
+        time_step!(model, 1)
+        @test right(model)
+        # also after an error
+        @test_throws ErrorException only_steps_write_fields(() -> error("in the middle"), model)
+        write_into_an_empty_cell!(model)
+        time_step!(model, 1)
         @test right(model)
     end
 
     @testset "It forgets after a step that ended with an error" begin
         model = RememberingModel()
-        foreach(_ -> time_step!(model, 1.0), 1:3)
-        @test_throws ErrorException time_step!(model, NaN)
-        @test model.forgotten == 1
-        time_step!(model, 1.0)
-        @test model.forgotten == 2
-        time_step!(model, 1.0)
-        @test model.forgotten == 2
-    end
-
-    @testset "This model notices nothing by itself" begin
-        model = RememberingModel()
-        time_step!(model, 1)
-        write_into_an_empty_cell!(model)
-        time_step!(model, 1)
-        @test !right(model)      # if this were right, the tests below would show nothing
-        fields_were_written!(model)
-        time_step!(model, 1)
-        @test right(model)
+        only_steps_write_fields(model) do
+            foreach(_ -> time_step!(model, 1.0), 1:3)
+            @test_throws ErrorException time_step!(model, NaN)
+            @test model.forgotten == 2
+            time_step!(model, 1.0)
+            @test model.forgotten == 3
+            time_step!(model, 1.0)
+            @test model.forgotten == 3
+        end
     end
 
     @testset "The callbacks that each simulation has only read" begin
@@ -144,7 +173,7 @@ end
         model = RememberingModel()
         run!(Simulation(model, Δt = 1, stop_iteration = 6, verbose = false))
         @test model.clock.iteration == 6
-        @test model.forgotten == 3      # when the run begins, before the first step, and when the run ends
+        @test model.forgotten == 2      # when the run begins, and before the first step
         @test right(model)
     end
 
@@ -156,7 +185,7 @@ end
         @test model.q[1, 1, 1] == 7     # written after step 6
         time_step!(model, 1)
         @test right(model)
-        @test model.forgotten == 5      # when the run begins, before the first step, after steps 3 and 6, and when the run ends
+        @test model.forgotten == 5      # when the run begins, before the first step, after steps 3 and 6, and before the step outside of the run
     end
 
     @testset "It forgets after a callback that writes when the run ends" begin
@@ -173,10 +202,12 @@ end
         model = RememberingModel()
         simulation = Simulation(model, Δt = 1, stop_iteration = 10, verbose = false)
         add_callback!(simulation, writes_and_fails_after_step_3)
-        foreach(_ -> time_step!(simulation), 1:2)
-        @test_throws ErrorException time_step!(simulation)
-        @test model.q[1, 1, 1] == 7
-        time_step!(simulation)
+        only_steps_write_fields(model) do      # as in a `run!`
+            foreach(_ -> time_step!(simulation), 1:2)
+            @test_throws ErrorException time_step!(simulation)
+            @test model.q[1, 1, 1] == 7
+            time_step!(simulation)
+        end
         @test right(model)
     end
 
@@ -211,9 +242,8 @@ end
         reference, result = results
         @test result.time == 5 && result.iteration == 10
         @test (result.q, result.seen) == (reference.q, reference.seen)
-        # When the run begins, before the first step, after steps 3, 6 and 9, after 5 and 10, because nobody said that `reads` only reads,
-        # and when the run ends
-        @test result.forgotten == 8
+        # When the run begins, before the first step, after steps 3, 6 and 9, and after 5 and 10, because nobody said that `reads` only reads
+        @test result.forgotten == 7
         @test reference.forgotten > result.forgotten
     end
 
@@ -233,13 +263,14 @@ end
         foreach(_ -> time_step!(simulation), 1:3)
         write_into_an_empty_cell!(model)
         state = deepcopy(prognostic_state(simulation))
-        fields_were_written!(model)
-        update_state!(model)      # from here on the model remembers again which cells are empty, at the time of the state
-        foreach(_ -> time_step!(simulation), 1:steps_in_between)
-        @test right(model) && any(model.empty)
-        restore_prognostic_state!(simulation, state)
-        @test model.q[1, 1, 1] == 7
-        time_step!(simulation)
+        only_steps_write_fields(model) do      # as in a callback of a `run!`
+            update_state!(model)      # from here on the model remembers again which cells are empty, at the time of the state
+            foreach(_ -> time_step!(simulation), 1:steps_in_between)
+            @test right(model) && any(model.empty)
+            restore_prognostic_state!(simulation, state)
+            @test model.q[1, 1, 1] == 7
+            time_step!(simulation)
+        end
         @test right(model)
     end
 
@@ -248,10 +279,11 @@ end
         foreach(_ -> time_step!(model, 1), 1:3)
         write_into_an_empty_cell!(model)
         state = deepcopy(prognostic_state(model))
-        fields_were_written!(model)
-        time_step!(model, 1)
-        restore_prognostic_state!(model, state)
-        time_step!(model, 1)
+        only_steps_write_fields(model) do
+            time_step!(model, 1)
+            restore_prognostic_state!(model, state)
+            time_step!(model, 1)
+        end
         @test right(model)
     end
 end
