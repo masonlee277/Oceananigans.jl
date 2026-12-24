@@ -463,7 +463,7 @@ end
 
 # A sweep that asks once a column, on systems of which some have a zero, a tiny pivot, NaN or Inf: every column without a mark has the bits of the
 # sweep in global memory, no healthy column has a mark, and `(1, 1)`, whose doubt is planted, has one. Returns how many columns have none
-function columns_without_doubt(arch, FT, Nz, N, scratch, width, plant!)
+function columns_without_doubt(arch, FT, Nz, N, scratch, width, plant!; rows = 4)
     Nx, Ny = 4width + 1, 7
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     healthy = [mod(i + j, 3) != 0 for i in 1:Nx, j in 1:Ny]
@@ -480,7 +480,7 @@ function columns_without_doubt(arch, FT, Nz, N, scratch, width, plant!)
     zero_solutions() = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N)
     expected, ϕ, marks, t = zero_solutions(), zero_solutions(), zeros(arch, FT, Nx, Ny, max(Nz, N)), zeros(arch, FT, Nx, Ny, Nz)
     launch!(arch, grid, :xy, Solvers.solve_batched_tridiagonal_system_kernel!, expected, systems[1].a, systems[1].b, systems[1].c, systems[1].f, t, grid, nothing, (), ZDirection(), nothing)
-    Solvers.launch_columns_locally!((ϕ,), systems, grid, Val(width), Val(scratch), Val(4); marks_of_doubts = marks)
+    Solvers.launch_columns_locally!((ϕ,), systems, grid, Val(width), Val(scratch), Val(rows); marks_of_doubts = marks)
     marked = Array(marks)[:, :, 1]
     has_mark(i, j) = marked[cld(i, width), j] == 1
     solution(ϕ, i, j) = map(x -> reinterpret(FT === Float32 ? UInt32 : UInt64, Array(x)[i, j, :]), ϕ)
@@ -495,7 +495,7 @@ hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-
 
 # How many columns differ between a sweep with all of its scratch in local memory and one that keeps levels 1 to `K` of the partial solutions
 # there. With `diagonal = 0` hardly any system is diagonally dominant.
-function columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal, D = 8)
+function columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal, D = 8, rows = 4)
     Nx, Ny = 5, 3
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     numbers() = on_architecture(arch, hostile_numbers(FT, Nx, Ny, Nz))
@@ -507,7 +507,7 @@ function columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_pla
         f = map(copy, right_hand_sides)
         ϕ = in_place ? f : map(f -> fill!(similar(f), NaN), f)
         system = Solvers.TridiagonalColumns(a, b, c, one_or_tuple(f), nothing, ())
-        Solvers.launch_columns_locally!((one_or_tuple(ϕ),), (system,), grid, Val(4), Val(scratch), Val(4))
+        Solvers.launch_columns_locally!((one_or_tuple(ϕ),), (system,), grid, Val(4), Val(scratch), Val(rows))
         cat(map(Array, ϕ)...; dims = 4)
     end
     return count(ij -> !isequal(whole[ij, :, :], split[ij, :, :]), CartesianIndices((Nx, Ny)))
@@ -564,6 +564,10 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
             @test local_sweep_reproduces_solve(arch, FT, 9, 5, Nz, num_rhs)
         end
         @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
+        # one array alone takes 8 levels a round on some chips
+        for FT in float_types, Nz in (2, 8, 9, 10, 17, 100, 101)
+            @test local_sweep_reproduces_solve(arch, FT, 9, 5, Nz, 1; levels_per_block = 8)
+        end
         @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
 
         @testset "Solves of marked columns" begin
@@ -589,6 +593,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
                       not_a_number = (a, b, c, f) -> b[1, 1, 5] = NaN)
             for FT in float_types, plant! in plants, (Nz, N, scratch) in ((6, 1, 2), (7, 3, 4), (11, 2, 3), (100, 1, (1, 67, 8)), (100, 5, (5, 59, 8)), (24, 2, (2, 11, 4)))
                 @test columns_without_doubt(arch, FT, Nz, N, scratch, 4, plant!) > 0
+                N == 1 && @test columns_without_doubt(arch, FT, Nz, N, scratch, 4, plant!; rows = 8) > 0
             end
         end
 
@@ -596,6 +601,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         for FT in float_types, Nz in (10, 17, 40, 64, 99, 100, 101, 128, 137), num_rhs in (1, 4), in_place in (false, true), diagonal in (0, 4)
             for K in unique((Nz - 9, mod1(Nz - 1, 8), mod1(Nz - 1, 8) + 8 * ((Nz - 10) ÷ 16)))
                 @test columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal) == 0
+                num_rhs == 1 && @test columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_place, diagonal, rows = 8) == 0
             end
         end
         @test columns_that_differ_with_split_scratch(arch, Float32, 24, 2, 11; in_place = true, diagonal = 4, D = 4) == 0
