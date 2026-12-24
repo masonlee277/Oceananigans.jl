@@ -223,6 +223,18 @@ Whether [`march_columns!`](@ref) is used on `arch`: only where that has been tim
 """
 marches_columns(arch, grid) = false
 
+@kernel function _spoil_levels!(arrays)
+    i, j, k = @index(Global, NTuple)
+    store_level!(i, j, k, arrays, map(a -> convert(eltype(a), NaN), arrays))
+end
+
+# With 96 registers 20 warps run beside each other on an H100, with the 128 that the compiler would choose only 16. Then some numbers are spilled,
+# but none inside of a loop
+const registers_of_march = (; maxregs = 96)
+
+# The interval that the solutions are expected in, `±SOLUTION_INTERVAL[]`. With zero, every column is solved a second time
+const SOLUTION_INTERVAL = Ref{Float64}(2^14)
+
 """
     can_march_columns(ϕ::Tuple, systems, grid; ratios, quotients = (), window = 4)
 
@@ -237,11 +249,12 @@ function can_march_columns(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::T
 end
 
 """
-    march_columns!(ϕ::Tuple, systems, grid; ratios, quotients = (), divisors, arguments = (), simpler = identity, differs, question, limit = 2^14, window = 4)
+    march_columns!(ϕ::Tuple, systems, grid; ratios, quotients = (), divisors, arguments = (), simpler = identity, differs, question, limit = SOLUTION_INTERVAL[], window = 4)
 
 Solve the vertical `systems` for the arrays `ϕ` in one march up each column, if [`can_march_columns`](@ref). It has the bits of
 [`solve_columns_locally!`](@ref), if that divides exactly. The right-hand sides of the systems are arrays that aren't in `ϕ`. `ratios` are
-as many arrays that nobody needs. No system may read what another one solves for.
+as many arrays that nobody needs. No system may read what another one solves for. (With `Utils.SPOIL_UNREAD`, all of these arrays are full of
+NaN afterwards, to find out who needs them after all.)
 
 - `quotients` are arrays for `ϕ[n] / divisors(i, j, k, grid, arguments...)[n]`, such as velocities for momenta. Nothing that they overwrite may
   be read in the launch.
@@ -252,7 +265,7 @@ A level is finished `window` levels behind the elimination, if the solution does
 right for `limit`: a column with values beyond it is solved a second time.
 """
 function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tuple = (), divisors = no_divisors, arguments::Tuple = (),
-                        simpler = identity, differs = never_differs, question::Tuple = (), limit = 2^14, window = 4, hints = (;))
+                        simpler = identity, differs = never_differs, question::Tuple = (), limit = SOLUTION_INTERVAL[], window = 4, hints = registers_of_march)
     length(ratios) == length(ϕ) && length(quotients) in (0, length(ϕ)) ||
         throw(ArgumentError("There have to be as many ratios as solutions, and as many quotients or none."))
     (simpler === identity) == (differs === never_differs) ||
@@ -261,5 +274,7 @@ function march_columns!(ϕ::Tuple, systems, grid; ratios::Tuple, quotients::Tupl
         throw(ArgumentError("These systems can't be solved in one march, see `can_march_columns`."))
     launch!(architecture(grid), grid, :xy, HintedKernel(_march_columns!, hints), ϕ, systems, simpler, ratios, quotients, divisors, arguments,
             differs, question, grid, convert(Float32, limit), Val(window); workgroup = Val((32, 4)))
+    Utils.SPOIL_UNREAD[] &&
+        launch!(architecture(grid), grid, :xyz, _spoil_levels!, (map(system -> system.f, tuple_of_systems(systems))..., ratios...))
     return nothing
 end
