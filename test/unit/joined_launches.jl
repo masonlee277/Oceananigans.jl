@@ -1,5 +1,6 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
+using InteractiveUtils: code_llvm
 using KernelAbstractions: KernelAbstractions as KA, @index, @kernel
 using Oceananigans.Architectures: device
 using Oceananigans.Utils: Utils, launch_together!, joins_launches, JoinedKernel, JoinedKernels, gather!, is_exchangeable,
