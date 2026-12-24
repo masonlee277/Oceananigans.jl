@@ -249,6 +249,7 @@ end
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 1}, p, ::YDirection,          args...) = @inbounds a[j]
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 1}, p, ::ZDirection,          args...) = @inbounds a[k]
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 3}, p, tridiagonal_direction, args...) = @inbounds a[i, j, k]
+@inline get_coefficient(i, j, k, grid, a::ThisLevel, p, tridiagonal_direction, args...) = a.value
 
 # `a * b` if `a != 0`, 0 otherwise (masks away NaNs in `b`)
 @inline masked_multiply(x, y) = x * y * (x != 0)
@@ -287,6 +288,37 @@ end
     off_diagonal_multiply(tridiagonal_direction, aᵏ⁻¹, tᵏ)
 
 @inline pivot(i, j, k, grid, factors::TridiagonalFactors, args...) = @inbounds factors.β[i, j, k]
+
+"""
+$(SIGNATURES)
+
+`aⁿ⁻¹` and `βⁿ` for a kernel that eliminates system `(m₁, m₂)` itself, level by level from `n = 2` on: loaded from `factors`, or with
+`makes = Val(true)` computed from the coefficients `(a, b, c)` and stored there and in `t`, as [`compute_factorization!`](@ref) does it.
+So the first of several solves with one matrix can make its factors. `β⁻` is the pivot of the level before, see [`first_pivot!`](@ref).
+"""
+@inline factors_of_level!(m₁, m₂, n, factors, t, grid, coefficients, p, tridiagonal_direction, args, β⁻, ::Val{false}) =
+    @inbounds factors.a[column_index(n-1, m₁, m₂, tridiagonal_direction)...], factors.β[column_index(n, m₁, m₂, tridiagonal_direction)...]
+
+@inline function factors_of_level!(m₁, m₂, n, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, β⁻, ::Val{true})
+    i⁻, j⁻, k⁻ = column_index(n-1, m₁, m₂, tridiagonal_direction)
+    i,  j,  k  = column_index(n,   m₁, m₂, tridiagonal_direction)
+    aⁿ⁻¹ = lower_diagonal(i⁻, j⁻, k⁻, grid, nothing, a, p, tridiagonal_direction, args)
+    tⁿ = elimination_ratio!(t, i, j, k, nothing, i⁻, j⁻, k⁻, grid, c, p, tridiagonal_direction, args, β⁻)
+    β = pivot(i, j, k, grid, nothing, b, p, tridiagonal_direction, args, aⁿ⁻¹, tⁿ)
+    @inbounds factors.a[i⁻, j⁻, k⁻] = aⁿ⁻¹
+    @inbounds factors.β[i, j, k] = β
+    return aⁿ⁻¹, β
+end
+
+"The pivot of the first level, for [`factors_of_level!`](@ref). Zero where the factors are loaded, because nobody needs it there."
+@inline first_pivot!(m₁, m₂, factors, t, grid, coefficients, p, tridiagonal_direction, args, ::Val{false}) = zero(eltype(t))
+
+@inline function first_pivot!(m₁, m₂, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, ::Val{true})
+    i, j, k = column_index(1, m₁, m₂, tridiagonal_direction)
+    β = pivot(i, j, k, grid, nothing, b, p, tridiagonal_direction, args, zero(eltype(t)), zero(eltype(t)))
+    @inbounds factors.β[i, j, k] = β
+    return β
+end
 
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)

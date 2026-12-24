@@ -223,6 +223,43 @@ Solvers.can_be_identity(::OftenOnes) = true
 @inline Solvers.get_coefficient(i, j, k, grid, diagonal::OftenOnes, p, tridiagonal_direction, args...) = @inbounds diagonal.b[i, j, k]
 
 # Every fourth system has the identity as its matrix, and the others differ from it in all rows, in the first or in the last two
+# A kernel that eliminates while the factors are made, level by level, stores what `compute_factorization!` stores and gets the same factors as one that loads them
+@kernel function _eliminate_with_factors!(sum, factors, t, grid, coefficients, tridiagonal_direction, N, makes)
+    m₁, m₂ = @index(Global, NTuple)
+    β = Solvers.first_pivot!(m₁, m₂, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), makes)
+    s = zero(eltype(sum))
+    for n in 2:N
+        a, β = Solvers.factors_of_level!(m₁, m₂, n, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), β, makes)
+        s = a - s / β
+    end
+    @inbounds sum[m₁, m₂] = s
+end
+
+function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection())
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    ArrayType = array_type(arch)
+    a, c = ArrayType(rand(FT, Nx, Ny, Nz)), ArrayType(rand(FT, Nx, Ny, Nz))
+    b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
+    solver() = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
+    expected, made = solver(), solver()
+    for s in (expected, made), array in (s.factors.a, s.factors.β, s.t)
+        fill!(array, -1)
+    end
+    compute_factorization!(expected)
+
+    N, batch = tridiagonal_direction isa ZDirection ? (Nz, (Nx, Ny)) : tridiagonal_direction isa YDirection ? (Ny, (Nx, Nz)) : (Nx, (Ny, Nz))
+    sums = map(((s, makes),) -> begin
+        sum = ArrayType(zeros(FT, batch...))
+        launch!(arch, grid, KernelParameters(batch, (0, 0)), _eliminate_with_factors!, sum, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
+        Array(sum)
+    end, ((made, Val(true)), (expected, Val(false))))
+
+    @test sums[1] == sums[2]
+    @test Array(made.factors.a) == Array(expected.factors.a)
+    @test Array(made.factors.β) == Array(expected.factors.β)
+    @test Array(made.t) == Array(expected.t)
+end
+
 function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "", leave_out_identity = true)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     a, b, c = zeros(FT, Nx, Ny, Nz), ones(FT, Nx, Ny, Nz), zeros(FT, Nx, Ny, Nz)
@@ -412,6 +449,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
             @test factorized_solve_reproduces_solve(arch, FT, 5, 6, 7; tridiagonal_direction)
+            makes_factors_level_by_level(arch, FT, 5, 6, 7; tridiagonal_direction)
         end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
