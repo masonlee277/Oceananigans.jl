@@ -67,8 +67,10 @@ with_right_hand_side(columns::TridiagonalColumns, f) = TridiagonalColumns(column
 @inline top_right_hand_side(i, j, N, f, ϕ) = LoadedLevels((@inbounds(f[i, j, N]),), i, j, N, ϕ)
 
 @inline row(rows) = first(first(rows))
-@inline next_row(i, j, k, grid, columns, states, at_top) =
-    map((columns, state) -> (Base.@_inline_meta; next_rows(i, j, k, grid, columns, state, Val(1), at_top)), columns, states)
+@inline function next_row(i, j, k, grid, columns, states, at_top)
+    loaded = map(columns -> (Base.@_inline_meta; load_rows(i, j, k, grid, columns, Val(1))), columns)
+    return map((loaded, state) -> (Base.@_inline_meta; compute_rows(i, j, k, loaded..., state, Val(1), at_top)), loaded, states)
+end
 
 @inline divide_level(::Tuple{}, x) = ()
 @inline divide_level(divisors::Tuple, x) = map((x, b) -> (Base.@_inline_meta; Utils.exact_quotient(x, b, Utils.reciprocal(b))), x, divisors)

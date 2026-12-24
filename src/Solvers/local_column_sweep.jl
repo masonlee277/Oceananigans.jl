@@ -241,7 +241,7 @@ end
     TridiagonalColumns(a, b, c, f, p, args)
 
 The vertical systems of a `BatchedTridiagonalSolver` with right-hand sides `f`, an array or a tuple of them. Other types of systems
-can be solved with [`solve_columns_locally!`](@ref) if they extend [`first_row`](@ref), [`next_rows`](@ref) and
+can be solved with [`solve_columns_locally!`](@ref) if they extend [`first_row`](@ref), [`load_rows`](@ref), [`compute_rows`](@ref) and
 [`computes_rows_ahead`](@ref).
 """
 struct TridiagonalColumns{A, B, C, F, P, D}
@@ -285,11 +285,31 @@ end
 Return `(cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ)` for each of the rows `k` to `k + N - 1`, and what the next ones need from them. `at_top` is `Val(true)`
 if the last one is the top row.
 """
-@inline function next_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
+@inline function next_rows(i, j, k, grid, columns, state, ::Val{N}, at_top) where N
+    loaded_grid, loaded = load_rows(i, j, k, grid, columns, Val(N))
+    return compute_rows(i, j, k, loaded_grid, loaded, state, Val(N), at_top)
+end
+
+"""
+    load_rows(i, j, k, grid, columns, Val(N))
+
+Return `grid` and `columns` with everything loaded that [`compute_rows`](@ref) reads for the rows `k` to `k + N - 1`. Who solves several
+systems together loads the rows of all of them before computing any: a division can branch, and no compiler moves a load across a branch.
+"""
+@inline function load_rows(i, j, k, grid, columns::TridiagonalColumns, ::Val{N}) where N
     a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
     b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
-    p, args = columns.p, load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
-    grid = load_spacings(i, j, k - 1, grid, Val(N + 2))
+    args = load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
+    return load_spacings(i, j, k - 1, grid, Val(N + 2)), TridiagonalColumns(a, b, c, f, columns.p, args)
+end
+
+"""
+    compute_rows(i, j, k, grid, columns, state, Val(N), at_top)
+
+The same as [`next_rows`](@ref), from what [`load_rows`](@ref) has returned.
+"""
+@inline function compute_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
+    (; a, b, c, f, p, args) = columns
     rows = ntuple(Val(N)) do n
         @inline
         kⁿ = k + n - 1
