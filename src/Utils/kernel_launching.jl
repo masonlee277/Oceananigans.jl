@@ -321,13 +321,31 @@ macro accuracy(name, calculation)
     begins, ends = :($begin_accuracy($(Accuracy{name}()))), :($end_accuracy())
     if Meta.isexpr(calculation, :block)
         result = gensym(:result)
-        return esc(Expr(:block, begins, :($result = $calculation), ends, result))
+        return esc(Expr(:block, begins, :($result = $(end_before_leaving(calculation, ends, true))), ends, result))
     end
     definition = Meta.isexpr(calculation, :macrocall) ? last(calculation.args) : nothing
     Meta.isexpr(definition, :function) || throw(ArgumentError("`@accuracy` takes a block or a `@kernel function`. Call other functions through `with_accuracy`"))
     body = definition.args[2]
-    definition.args[2] = Expr(:block, begins, body.args..., ends)
+    definition.args[2] = Expr(:block, begins, end_before_leaving(body, ends, false).args..., ends)
     return esc(calculation)
+end
+
+# A calculation also ends where the code leaves it. Otherwise what comes behind it in the same kernel would have its accuracy, like the next one
+# of kernels that are launched together. (`loop_is_outside`: whether `break` and `continue` leave the calculation, too)
+function end_before_leaving(ex, ends, loop_is_outside)
+    ex isa Expr || return ex
+    if ex.head === :return
+        result = gensym(:result)
+        return Expr(:block, :($result = $(isempty(ex.args) ? nothing : first(ex.args))), ends, :(return $result))
+    elseif ex.head in (:break, :continue)
+        return loop_is_outside ? Expr(:block, ends, ex) : ex
+    elseif ex.head in (:function, :->, :quote, :inert) || ex.head === :(=) && Meta.isexpr(first(ex.args), (:call, :where))
+        return ex       # what returns there doesn't leave the calculation
+    end
+    (ex.head in (:symbolicgoto, :symboliclabel) || ex.head === :macrocall && first(ex.args) === Symbol("@goto")) &&
+        throw(ArgumentError("`@accuracy` can't tell whether `@goto` leaves the calculation"))
+    loop_is_outside &= !(ex.head in (:for, :while))
+    return Expr(ex.head, map(arg -> end_before_leaving(arg, ends, loop_is_outside), ex.args)...)
 end
 
 """
@@ -344,6 +362,7 @@ $(SIGNATURES)
 
 `f(args...)` inside of a kernel, with divisions, roots and functions of another accuracy than the rest of the kernel. The `accuracy` is
 an [`Accuracy`](@ref), or one that [`join_backends`](@ref) has made, and then types can't be among `args`.
+What is computed for the `args` happens outside: in `with_accuracy(f, accuracy, a / b)`, `a / b` is as accurate as the rest of the kernel.
 """
 @inline with_accuracy(f, accuracy, args...) = f(args...)
 

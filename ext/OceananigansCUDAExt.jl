@@ -256,7 +256,9 @@ const CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA
 const GPUCompiler = CUDACore.GPUCompiler
 const compiler_passes = isdefined(GPUCompiler, :registered_passes) ? GPUCompiler.registered_passes : Ref(())
 UT.joins_launches(::CUDAGPU) = any(((; pass),) -> pass.name == "F120" && GPUCompiler.is_enabled(pass), compiler_passes[])
-UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError}
+# (also a kernel that says how accurate it is, beside one for which its launch says it)
+UT.refused_to_join(::CUDAGPU, err) = err isa Union{GPUCompiler.KernelError, GPUCompiler.InvalidIRError} ||
+                                     isdefined(GPUCompiler, :AccuraciesNeeded) && err isa GPUCompiler.AccuraciesNeeded
 
 @static isdefined(CUDACore, :device_type) && (UT.device_type(::CUDAGPU, T) = CUDACore.device_type(T))
 
