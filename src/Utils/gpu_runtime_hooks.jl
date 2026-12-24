@@ -274,6 +274,22 @@ end
 
 cow_copy_parent!(dst, src) = copyto!(dst, active_data(src))
 
+"""
+    exchange_memory!(a, b)
+
+Let the two arrays of a [`cow_pair`](@ref) take each other's memory, so that each has the values of the other one. Nothing is
+moved. For somebody who has computed the next values of `a` in the memory of `b`, because `a` was still needed.
+"""
+function exchange_memory!(a::CoWPointerSwapArray, b::CoWPointerSwapArray)
+    can_exchange_memory(a, b) || throw(ArgumentError("only the two arrays of a pair can exchange their memory"))
+    a.active, b.active = b.active, a.active
+    a.halo_dirty, b.halo_dirty = b.halo_dirty, a.halo_dirty
+    return a
+end
+
+can_exchange_memory(a, b) = false
+can_exchange_memory(a::CoWPointerSwapArray, b::CoWPointerSwapArray) = a.pool === b.pool
+
 function copyto_cow_fallback!(dst::CoWPointerSwapArray, src::AbstractArray)
     prepare_write!(dst; overwrite_mode = :full_interior)
     copyto!(dst.active.data, src)
