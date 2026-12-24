@@ -252,16 +252,31 @@ Return the diagonal and the right-hand side of row 1, and what the next rows nee
 end
 
 """
+    load_rows(i, j, k, grid, columns, Val(N))
+
+Return `grid` and `columns` with all levels loaded that [`next_rows`](@ref) reads for the rows `k` to `k + N - 1`. A sweep over several
+systems calls it for all of them first, so it waits for memory once and not once for each system.
+"""
+@inline load_rows(i, j, k, grid, columns, N) = grid, columns
+
+@inline function load_rows(i, j, k, grid, columns::TridiagonalColumns, ::Val{N}) where N
+    a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
+    b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
+    args = load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
+    return load_spacings(i, j, k - 1, grid, Val(N + 2)), TridiagonalColumns(a, b, c, f, columns.p, args)
+end
+
+"""
     next_rows(i, j, k, grid, columns, state, Val(N), at_top)
 
 Return `(cᵏ⁻¹, bᵏ, aᵏ⁻¹, fᵏ)` for each of the rows `k` to `k + N - 1`, and what the next ones need from them. `at_top` is `Val(true)`
 if the last one is the top row.
 """
-@inline function next_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
-    a, c = map(x -> adapt(LoadLevels{N}(i, j, k - 1), x), (columns.a, columns.c))
-    b, f = map(x -> adapt(LoadLevels{N}(i, j, k), x), (columns.b, columns.f))
-    p, args = columns.p, load_arguments(i, j, k - 1, columns.a, columns.args, Val(N + 2))
-    grid = load_spacings(i, j, k - 1, grid, Val(N + 2))
+@inline next_rows(i, j, k, grid, columns::TridiagonalColumns, state, N, at_top) =
+    compute_rows(i, j, k, load_rows(i, j, k, grid, columns, N)..., state, N, at_top)
+
+@inline function compute_rows(i, j, k, grid, columns::TridiagonalColumns, state, ::Val{N}, at_top) where N
+    (; a, b, c, f, p, args) = columns
     rows = ntuple(Val(N)) do n
         @inline
         kⁿ = k + n - 1
@@ -368,6 +383,71 @@ end
     return nothing
 end
 
+#####
+##### Several systems in one work item
+#####
+##### If every workgroup solves one system, the launch comes back to a column for the next system when the cache has long lost what the
+##### first one loaded there. So systems that have a density or a diffusivity in common load it from global memory once each. Here a
+##### work item solves all systems of its column, each with its own matrix, and loads what they share once.
+#####
+
+# The first `K` levels of the partial solutions, and the ratios, of system `n`
+@inline column_of_system(n, memory, lane, ϕ, ::Val{Nz}, ::Val{K}) where {Nz, K} =
+    (t = LowerLevels(memory, lane, (n - 1) * (Nz + K)), lower = LowerLevels(memory, lane, (n - 1) * (Nz + K) + Nz), ϕ = ϕ)
+
+@inline partial_solution(column, ::Val{K}) where K = SplitColumn{K}(column.lower, column.ϕ)
+
+@inline function first_levels!(i, j, grid, columns, system, K)
+    (β, f¹), state = first_row(i, j, grid, system)
+    return (; β, ϕ⁻ = store_level!(i, j, 1, partial_solution(columns, K), divide(f¹, β)), state)
+end
+
+# Rows `k` to `k + N - 1` of all systems: first all loads, then all rows, and then all stores
+@inline function eliminate_systems!(i, j, k, grid, columns::Tuple, systems::Tuple, sweeps::Tuple, K, N, at_top)
+    loaded = map(system -> (Base.@_inline_meta; load_rows(i, j, k, grid, system, N)), systems)
+    rows = map((loaded, sweep) -> (Base.@_inline_meta; compute_rows(i, j, k, loaded..., sweep.state, N, at_top)), loaded, sweeps)
+    return map(columns, rows, sweeps) do column, (rows, state), sweep
+        Base.@_inline_meta
+        β, ϕ⁻ = eliminate_levels!(i, j, k, column.t, partial_solution(column, K), rows, sweep.β, sweep.ϕ⁻)
+        (; β, ϕ⁻, state)
+    end
+end
+
+@inline function solve_systems_together!(i, j, grid, ϕ::Tuple, systems::Tuple, memory, lane, Nz_value::Val{Nz}, K_value::Val{K}, ::Val{D}, ::Val{B}) where {Nz, K, D, B}
+    columns = ntuple(n -> (Base.@_inline_meta; column_of_system(n, memory, lane, ϕ[n], Nz_value, K_value)), Val(length(ϕ)))
+    sweeps = map((column, system) -> (Base.@_inline_meta; first_levels!(i, j, grid, column, system, K_value)), columns, systems)
+
+    # (`N` isn't a constant for the reason given in `solve_column_locally!`)
+    N = size(grid, 3)
+    top_levels = mod1(Nz - 1, B)
+    for k = 2:B:(N - top_levels)
+        sweeps = eliminate_systems!(i, j, k, grid, columns, systems, sweeps, K_value, Val(B), Val(false))
+    end
+    sweeps = eliminate_systems!(i, j, N - top_levels + 1, grid, columns, systems, sweeps, K_value, Val(top_levels), Val(true))
+    ϕ⁺ = map((column, sweep) -> (Base.@_inline_meta; store_level!(i, j, N, column.ϕ, sweep.ϕ⁻)), columns, sweeps)
+
+    k = N - 1
+    next_levels = map(column -> (Base.@_inline_meta; load_downwards(i, j, k, column.ϕ, Val(D))), columns)
+    for _ in 1:((Nz - 1 - K) ÷ D)
+        levels = next_levels
+        next_k = max(k - D, K + D) # in the last round nobody needs them: the same ones once more
+        next_levels = map(column -> (Base.@_inline_meta; load_downwards(i, j, next_k, column.ϕ, Val(D))), columns)
+        ϕ⁺ = map((column, levels, ϕ⁺) -> (Base.@_inline_meta; substitute_levels!(i, j, k, column.ϕ, column.t, levels, ϕ⁺)), columns, levels, ϕ⁺)
+        k -= D
+    end
+    for k = K:-1:1
+        ϕ⁺ = map((column, ϕ⁺) -> (Base.@_inline_meta; store_level!(i, j, k, column.ϕ, substitute(read_level(i, j, k, column.lower), read_level(i, j, k + 1, column.t), ϕ⁺))), columns, ϕ⁺)
+    end
+    return nothing
+end
+
+@kernel function solve_systems_together_locally!(ϕ, systems, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) (W, length(ϕ) * (Nz + S[2]))
+    solve_systems_together!(i, j, grid, ϕ, tuple_of_systems(systems), memory, lane, Val(Nz), Val(S[2]), Val(S[3]), Val(B))
+end
+
 """
     tuple_of_systems(systems)
 
@@ -432,8 +512,51 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
     isnothing(width) && return false
 
     scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints)
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints)
+    if fits_in_one_group(ϕ, systems, grid, width, scratch; hints)
+        launch_systems_together!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block_together(arch)); hints)
+    else
+        launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints)
+    end
     return true
+end
+
+"""
+    solves_systems_together(arch)
+
+Whether a work item on `arch` may solve several systems of its column, see [`fits_in_one_group`](@ref). Only where that has been timed.
+"""
+solves_systems_together(arch) = false
+
+# How many levels a sweep over several systems loads at a time. Its loop has the code of all systems, and has to fit into the instruction cache.
+levels_per_block_together(arch) = 3
+
+"""
+    fits_in_one_group(ϕ, systems, grid, width, scratch; hints = (;))
+
+Whether as many systems as before run beside each other on a processor if every workgroup solves all of them, with the registers that the
+finished kernel needs. Then a work item loads the arrays that the systems have in common once, and nothing is lost.
+"""
+fits_in_one_group(ϕ, systems, grid, width, scratch; hints = (;)) = false      # all partial solutions in local memory: only a few groups fit
+
+function fits_in_one_group(ϕ::Tuple{AbstractArray, AbstractArray, Vararg{AbstractArray}}, systems, grid, width, (_, K, _)::Tuple; hints = (;))
+    arch = child_architecture(architecture(grid))
+    solves_systems_together(arch) || return false
+    bytes = width * (size(grid, 3) + K) * sizeof(eltype(grid))      # of one system
+    length(ϕ) * bytes ≤ local_scratch_size(arch) || return false
+    registers = launch_systems_together!(ϕ, systems, grid, Val(width), Val((1, K, levels_per_block_down(arch))), Val(levels_per_block_together(arch));
+                                         hints, launching = Utils.registers_of_launch)
+    return !isnothing(registers) && as_many_systems_together(arch, width, bytes, length(ϕ), registers)
+end
+
+# `bytes`: local memory of a group that solves one system. `registers`: those of a work item that solves all of them
+function as_many_systems_together(arch, width, bytes, systems, registers)
+    apart, together = groups_beside_each_other(arch, width, bytes), groups_beside_each_other(arch, width, systems * bytes, registers)
+    return !isnothing(apart) && systems * together ≥ apart
+end
+
+function launch_systems_together!(ϕ::Tuple, systems, grid, ::Val{W}, scratch::Val, B::Val; hints = (;), launching = launch!) where W
+    return launching(architecture(grid), grid, :xy, HintedKernel(solve_systems_together_locally!, hints),
+                     ϕ, systems, grid, Val(W), Val(size(grid, 3)), scratch, B; workgroup = Val((W, 1)))
 end
 
 """

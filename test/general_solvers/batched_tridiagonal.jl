@@ -382,6 +382,29 @@ function columns_that_differ_with_split_scratch(arch, FT, Nz, num_rhs, K; in_pla
     return count(ij -> !isequal(whole[ij, :, :], split[ij, :, :]), CartesianIndices((Nx, Ny)))
 end
 
+# How many columns differ between a sweep in which every group solves one of several systems, and one in which a work item solves all of
+# them. Each system has its own matrix, but they share the entries below the diagonal. `swapped = true` is a fault that has to be found.
+function columns_that_differ_together(arch, FT, Nz, num_systems, K; in_place, diagonal, levels = 3, D = 8, swapped = false)
+    Nx, Ny = 5, 3
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    numbers() = on_architecture(arch, hostile_numbers(FT, Nx, Ny, Nz))
+    a = numbers()
+    matrices = ntuple(_ -> (a, numbers() .+ FT(diagonal), numbers()), num_systems)
+    right_hand_sides = ntuple(_ -> numbers(), num_systems)
+
+    function solutions(launch_systems!, scratch, levels, matrices)
+        f = map(copy, right_hand_sides)
+        ϕ = in_place ? f : map(f -> fill!(similar(f), NaN), f)
+        systems = map((matrix, f) -> Solvers.TridiagonalColumns(matrix..., f, nothing, ()), matrices, f)
+        launch_systems!(ϕ, systems, grid, Val(4), Val(scratch), Val(levels))
+        return cat(map(Array, ϕ)...; dims = 4)
+    end
+
+    apart = solutions(Solvers.launch_columns_locally!, 2, 4, matrices)
+    together = solutions(Solvers.launch_systems_together!, (1, K, D), levels, swapped ? reverse(matrices) : matrices)
+    return count(ij -> !isequal(apart[ij, :, :], together[ij, :, :]), CartesianIndices((Nx, Ny)))
+end
+
 # A chip with the memory and registers of an H100
 struct TestChip end
 Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
@@ -440,6 +463,13 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         end
         @test columns_that_differ_with_split_scratch(arch, Float32, 24, 2, 11; in_place = true, diagonal = 4, D = 4) == 0
 
+        for FT in float_types, Nz in (10, 40, 99, 100, 101), num_systems in (2, 3), in_place in (false, true), diagonal in (0, 4), levels in (2, 3, 4)
+            for K in unique((Nz - 9, mod1(Nz - 1, 8)))
+                @test columns_that_differ_together(arch, FT, Nz, num_systems, K; in_place, diagonal, levels) == 0
+            end
+        end
+        @test columns_that_differ_together(arch, Float32, 40, 3, 7; in_place = true, diagonal = 4, swapped = true) == 15
+
         let grid = RectilinearGrid(arch, size=(2, 2, 3), extent=(1, 1, 1)),
             FT = eltype(grid),
             solver = BatchedTridiagonalSolver(grid;
@@ -452,6 +482,16 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
             @test_throws ArgumentError solve!((a,), solver, a)
             @test_throws ArgumentError solve!(a, solver, (a,))
         end
+    end
+
+    @testset "As many systems in one group as in groups of their own" begin
+        together(numbers, systems, registers) = Solvers.as_many_systems_together(TestChip(), 32, 32 * 4 * numbers, systems, registers)
+        @test together(143, 3, 214)      # 4 groups of three systems in place of 12 groups
+        @test together(143, 3, 255)
+        @test !together(200, 3, 100)     # 2 groups of three in place of 8
+        @test together(100, 2, 255)      # 8 groups of two in place of 16
+        @test !together(60, 2, 255)      # shared memory for 14 groups of two, but registers only for 8, in place of 26
+        @test !Solvers.as_many_systems_together(CPU(), 32, 1000, 3, 0)
     end
 
     @testset "Levels of a partial solution in local memory" begin
