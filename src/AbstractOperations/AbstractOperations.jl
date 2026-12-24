@@ -17,7 +17,7 @@ using Oceananigans.BoundaryConditions: BoundaryConditions, fill_halo_regions!
 using Oceananigans.Fields: Fields, AbstractField, compute_at!, fieldify_function, indices, instantiated_location
 using Oceananigans.Grids: Grids, Center, Face, unwrapped_eltype
 using Oceananigans.Operators: interpolation_operator
-using Oceananigans.Utils: SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, SIGNATURES, TYPEDSIGNATURES
 
 #####
 ##### Basic functionality
@@ -27,6 +27,9 @@ abstract type AbstractOperation{LX, LY, LZ, G, T} <: AbstractField{LX, LY, LZ, G
 
 # An operation computes its values rather than wrapping a buffer, so it is its own ancestor
 Adapt.parent_type(T::Type{<:AbstractOperation}) = T
+
+# Launches that are joined load what an operation reads once, together with the other kernels (`launch_together!`)
+Utils.is_memory(::Type{<:AbstractOperation}) = false
 
 const AF = AbstractField # used in unary_operations.jl, binary_operations.jl, etc
 

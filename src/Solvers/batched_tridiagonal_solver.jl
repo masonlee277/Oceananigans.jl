@@ -27,7 +27,8 @@ factors `A = L U` of each system, where `L` has diagonal `β` and sub-diagonal `
 upper triangular with super-diagonal `t`.
 
 `identity[m₁, m₂]` is `true` for a system whose matrix is the identity and whose other factors are not
-stored, see [`is_identity`](@ref). It is `nothing` if the solver doesn't look for such systems.
+stored, see [`is_identity`](@ref). It is `nothing` if the solver doesn't look for such systems, and then
+the factors of all systems are stored.
 """
 struct TridiagonalFactors{B, A, I}
     β :: B
@@ -56,8 +57,8 @@ Listing `F36` in the environment variable `AEOLUS_INFRA_DISABLE` factors and sol
 can_be_identity(diagonal) = false
 
 # One number for each system, in the two dimensions in which the solver is batched
-function identity_flags(grid, diagonal, tridiagonal_direction)
-    can_be_identity(diagonal) && !switched_off("F36") || return nothing
+function identity_flags(grid, diagonal, tridiagonal_direction, leave_out_identity)
+    leave_out_identity && can_be_identity(diagonal) && !switched_off("F36") || return nothing
     batch = [worksize(grid)...]
     deleteat!(batch, dimension(tridiagonal_direction))
     return zeros(architecture(grid), Bool, batch...)
@@ -136,8 +137,12 @@ The caller calls `compute_factorization!` before the first `solve!` and again wh
 coefficients change, including through `args`. A factorized `solve!` does not detect changed
 coefficients and solves the system that was last factored. The factorization uses the same
 floating-point operations as the unfactored sweep, so the solution is bitwise identical to that of
-the default, `factorized = false`. Only a negative zero in the right-hand side can have another sign in the
-solution of a system that is left out because its matrix is the identity ([`can_be_identity`](@ref)).
+the default, `factorized = false`.
+
+With `leave_out_identity = true`, systems whose matrix is the identity are neither factored nor solved, if many of
+them are expected ([`can_be_identity`](@ref)). Their factors are undefined. `solve!` knows that, and a kernel that reads
+`solver.factors` or `solver.t` itself has to ask [`is_identity`](@ref) first. Only a negative zero in the right-hand
+side can have another sign in the solution of such a system.
 
 """
 function BatchedTridiagonalSolver(grid;
@@ -147,10 +152,11 @@ function BatchedTridiagonalSolver(grid;
                                   scratch = zeros(architecture(grid), eltype(grid), worksize(grid)...),
                                   parameters = nothing,
                                   tridiagonal_direction = ZDirection(),
-                                  factorized = false)
+                                  factorized = false,
+                                  leave_out_identity = false)
 
     factors = if factorized
-        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction))
+        TridiagonalFactors(similar(scratch), similar(scratch), identity_flags(grid, diagonal, tridiagonal_direction, leave_out_identity))
     else
         nothing
     end
@@ -243,6 +249,7 @@ end
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 1}, p, ::YDirection,          args...) = @inbounds a[j]
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 1}, p, ::ZDirection,          args...) = @inbounds a[k]
 @inline get_coefficient(i, j, k, grid, a::AbstractArray{<:Any, 3}, p, tridiagonal_direction, args...) = @inbounds a[i, j, k]
+@inline get_coefficient(i, j, k, grid, a::ThisLevel, p, tridiagonal_direction, args...) = a.value
 
 # `a * b` if `a != 0`, 0 otherwise (masks away NaNs in `b`)
 @inline masked_multiply(x, y) = x * y * (x != 0)
@@ -281,6 +288,43 @@ end
     off_diagonal_multiply(tridiagonal_direction, aᵏ⁻¹, tᵏ)
 
 @inline pivot(i, j, k, grid, factors::TridiagonalFactors, args...) = @inbounds factors.β[i, j, k]
+
+"""
+$(SIGNATURES)
+
+`aⁿ⁻¹` and `βⁿ` for a kernel that eliminates system `(m₁, m₂)` itself, level by level from `n = 2` on: loaded from `factors`, or with
+`makes = Val(true)` computed from the coefficients `(a, b, c)` and stored there and in `t`, as [`compute_factorization!`](@ref) does it.
+So the first of several solves with one matrix can make its factors. `β⁻` is the pivot of the level before, see [`first_pivot!`](@ref).
+"""
+@inline factors_of_level!(m₁, m₂, n, factors, t, grid, coefficients, p, tridiagonal_direction, args, β⁻, ::Val{false}) =
+    @inbounds factors.a[column_index(n-1, m₁, m₂, tridiagonal_direction)...], factors.β[column_index(n, m₁, m₂, tridiagonal_direction)...]
+
+@inline function factors_of_level!(m₁, m₂, n, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, β⁻, ::Val{true})
+    i⁻, j⁻, k⁻ = column_index(n-1, m₁, m₂, tridiagonal_direction)
+    i,  j,  k  = column_index(n,   m₁, m₂, tridiagonal_direction)
+    aⁿ⁻¹ = lower_diagonal(i⁻, j⁻, k⁻, grid, nothing, a, p, tridiagonal_direction, args)
+    tⁿ = elimination_ratio!(t, i, j, k, nothing, i⁻, j⁻, k⁻, grid, c, p, tridiagonal_direction, args, β⁻)
+    β = pivot(i, j, k, grid, nothing, b, p, tridiagonal_direction, args, aⁿ⁻¹, tⁿ)
+    @inbounds factors.a[i⁻, j⁻, k⁻] = aⁿ⁻¹
+    @inbounds factors.β[i, j, k] = β
+    return aⁿ⁻¹, β
+end
+
+"The pivot of the first level, for [`factors_of_level!`](@ref). Zero where the factors are loaded, because nobody needs it there."
+@inline first_pivot!(m₁, m₂, factors, t, grid, coefficients, p, tridiagonal_direction, args, ::Val{false}) = zero(eltype(t))
+
+@inline function first_pivot!(m₁, m₂, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, ::Val{true})
+    i, j, k = column_index(1, m₁, m₂, tridiagonal_direction)
+    β = pivot(i, j, k, grid, nothing, b, p, tridiagonal_direction, args, zero(eltype(t)), zero(eltype(t)))
+    @inbounds factors.β[i, j, k] = β
+    return β
+end
+
+"The factors of all levels at once, for a kernel that needs them complete before it eliminates. With `Val(false)` they are there already, see [`factors_of_level!`](@ref)."
+@inline factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, p, tridiagonal_direction, args, ::Val{false}) = nothing
+
+@inline factors_of_system!(m₁, m₂, N, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, ::Val{true}) =
+    compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
 
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)

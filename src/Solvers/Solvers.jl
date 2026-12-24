@@ -9,7 +9,7 @@ export
 
 using Adapt: Adapt, adapt
 using FFTW: FFTW
-using KernelAbstractions: @kernel, @index, @localmem
+using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using KernelInterface: KernelInterface
 
 using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, device, on_architecture
@@ -18,7 +18,7 @@ using Oceananigans.Fields: AbstractField, CenterField, field, topology
 using Oceananigans.Grids: AbstractGrid, AbstractStaticGrid, BoundaryTopology, Bounded, Face, Flat, Periodic,
                           XYRegularRG, XZRegularRG, YZRegularRG, XYZRegularRG,
                           RectilinearGrid, RegularVerticalCoordinate, StaticVerticalDiscretization, inactive_cell
-using Oceananigans.Utils: Utils, SumOfArrays, launch!, switched_off, warp_ballot, worksize, SIGNATURES, TYPEDSIGNATURES
+using Oceananigans.Utils: Utils, SumOfArrays, ThisLevel, launch!, switched_off, warp_ballot, worksize, SIGNATURES, TYPEDSIGNATURES
 
 """
 $(TYPEDSIGNATURES)

@@ -114,8 +114,11 @@ columns run beside each other than with all of them there. `nothing` if there wo
 About two thirds of a column's numbers stay, at least 55 % where only whole blocks can go, and there have to be a quarter more groups. In
 times of an H100 with 100 levels, sending a third away paid, with 12 in place of 8 groups for one array and 5 in place of 3 for four, and
 sending 45 % away lost some of it again: each of these numbers is stored to and loaded from global memory once more.
+
+With `one_more`, there is one group more than that, if this is a quarter more again and 55 % of the numbers still stay. With 100 levels on an
+H100 that changes five and six arrays only: 5 groups in place of 4, and 4 in place of 3.
 """
-function levels_in_local_memory(arch, grid, width, fields, registers = 0)
+function levels_in_local_memory(arch, grid, width, fields, registers = 0; one_more = tries_one_more_group(arch))
     FT, Nz, D = eltype(grid), size(grid, 3), levels_per_block_down(arch)
     groups(numbers) = groups_beside_each_other(arch, width, width * numbers * sizeof(FT), registers)
     all_numbers = Nz * (1 + fields)
@@ -124,13 +127,20 @@ function levels_in_local_memory(arch, grid, width, fields, registers = 0)
     most = groups(cld(2all_numbers, 3))
     4most ≥ 5groups_with_all || return nothing
     # whole blocks go away, so the sweep needs no other loop for what is left of one
-    for K = (Nz - 1 - D):-D:1
-        numbers = Nz + fields * K
-        20numbers < 11all_numbers && break
-        groups(numbers) ≥ most && return K
+    function most_levels(wanted)
+        for K = (Nz - 1 - D):-D:1
+            numbers = Nz + fields * K
+            20numbers < 11all_numbers && break
+            groups(numbers) ≥ wanted && return K
+        end
+        return nothing
     end
-    return nothing
+    K = one_more && 4(most + 1) ≥ 5most ? most_levels(most + 1) : nothing
+    return isnothing(K) ? most_levels(most) : K
 end
+
+# FOR TIMING: whether `levels_in_local_memory` tries that (`F140f` switches it on)
+tries_one_more_group(arch) = false
 
 #####
 ##### Levels that are loaded before a sweep computes with any of them
@@ -312,9 +322,20 @@ end
     return eliminate_levels!(i, j, k + 1, t, ϕ★, Base.tail(rows), β, ϕ⁻)
 end
 
-# Solve the systems `columns` of column `(i, j)` for `ϕ`, an array or a tuple of arrays, with the rows of `B` levels at a time
-@inline function solve_column_locally!(i, j, grid, ϕ, columns, scratch, lane, ::Val{Nz}, ::Val{B}) where {Nz, B}
+# Is an entry beside the diagonal zero? Only asked for if somebody wants to know
+@inline has_zero_entry(::Nothing, rows) = false
+@inline has_zero_entry(::Val{:zero_entries}, ::Tuple{}) = false
+
+@inline function has_zero_entry(looks_for::Val{:zero_entries}, rows::Tuple)
+    cᵏ⁻¹, _, aᵏ⁻¹, _ = first(rows)
+    return iszero(cᵏ⁻¹) | iszero(aᵏ⁻¹) | has_zero_entry(looks_for, Base.tail(rows))
+end
+
+# Solve the systems `columns` of column `(i, j)` for `ϕ`, an array or a tuple of arrays, with the rows of `B` levels at a time.
+# Return whether one of them has what is looked for
+@inline function solve_column_locally!(i, j, grid, ϕ, columns, scratch, lane, ::Val{Nz}, ::Val{B}, looks_for = nothing) where {Nz, B}
     t, ϕ★ = scratch_columns(scratch, lane, ϕ, Nz)
+    found = false
 
     (β, f¹), state = first_row(i, j, grid, columns)
     ϕ⁻ = store_level!(i, j, 1, ϕ★, divide(f¹, β))
@@ -326,13 +347,15 @@ end
     for k = 2:B:(N - top_levels)
         rows, state = next_rows(i, j, k, grid, columns, state, Val(B), Val(false))
         β, ϕ⁻ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
+        found |= has_zero_entry(looks_for, rows)
     end
     k = N - top_levels + 1
     rows, _ = next_rows(i, j, k, grid, columns, state, Val(top_levels), Val(true))
     _, ϕ⁺ = eliminate_levels!(i, j, k, t, ϕ★, rows, β, ϕ⁻)
+    found |= has_zero_entry(looks_for, rows)
     store_level!(i, j, N, ϕ, ϕ⁺)
     sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Val(Nz))
-    return nothing
+    return found
 end
 
 @inline function sweep_down!(i, j, N, ϕ, t, ϕ★, ϕ⁺, scratch, lane, Nz)
@@ -407,6 +430,66 @@ end
     solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
 end
 
+# The same for the groups of columns that have a mark, see `mark_columns!`. The others end at once
+@kernel function solve_marked_columns_locally!(ϕ, systems, marks, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j, n = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    if @inbounds !iszero(marks[(i - 1) ÷ W + 1, j, n])
+        solve_nth_column!(n, i, j, grid, ϕ, tuple_of_systems(systems), as_scratch(memory, Val(S)), lane, Val(Nz), Val(B))
+    end
+end
+
+# Solve one system for several arrays, and mark the columns whose matrix has a zero beside the diagonal, for each of the arrays
+@kernel function solve_columns_and_mark_zeros_locally!(ϕ, columns, marks, grid, ::Val{W}, ::Val{Nz}, ::Val{S}, ::Val{B}) where {W, Nz, S, B}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    memory = @localmem eltype(grid) scratch_size(W, Nz, S)
+    if solve_column_locally!(i, j, grid, ϕ, columns, as_scratch(memory, Val(S)), lane, Val(Nz), Val(B), Val(:zero_entries))
+        for n = 1:length(ϕ)
+            @inbounds marks[(i - 1) ÷ W + 1, j, n] = 1
+        end
+    end
+end
+
+@kernel function _mark_columns!(marks, grid, question, args, ::Val{W}, ::Val{N}) where {W, N}
+    i, j = @index(Global, NTuple)
+    lane = @index(Local, Linear)
+    answers = @localmem Bool (W, N)
+
+    answer = ntuple(Returns(false), Val(N))
+    for k = 1:(size(grid, 3) + 1)
+        answer = map(|, answer, question(i, j, k, grid, args...))
+    end
+    for n = 1:N
+        @inbounds answers[lane, n] = answer[n]
+    end
+
+    @synchronize
+
+    if lane == 1
+        columns = min(W, size(grid, 1) - i + 1)
+        for n = 1:N
+            marked = false
+            for column = 1:columns
+                marked |= @inbounds answers[column, n]
+            end
+            @inbounds marks[(i - 1) ÷ W + 1, j, n] = marked
+        end
+    end
+end
+
+"""
+    mark_columns!(marks, grid, ::Val{N}, question, args...; width)
+
+Set `marks[g, j, n]` for each of `N` systems to one if `question(i, j, k, grid, args...)[n]` is true at any face `k` of any column that
+the workgroup `g` of [`solve_columns_locally!`](@ref) solves in row `j`, and to zero otherwise.
+"""
+function mark_columns!(marks, grid, ::Val{N}, question, args...; width = column_scratch_width(architecture(grid), grid, 2)) where N
+    launch!(architecture(grid), grid, :xy, _mark_columns!, marks, grid, question, args, Val(width), Val(N); workgroup = Val((width, 1)))
+    return nothing
+end
+
 # A kernel with compile hints from the caller of `solve_columns_locally!`
 struct HintedKernel{K, H}
     kernel! :: K
@@ -417,22 +500,24 @@ end
 @inline Utils.kernel_backend(arch, grid, hinted::HintedKernel) = Utils.with_kernel_hints(device(arch); hinted.hints...)
 
 """
-    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
+    solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing)
 
 Solve the vertical `systems` for `ϕ` with their scratch in local memory, all with one launch, and return whether this was possible.
 `ϕ[n]` is an array, or a tuple of arrays that have the matrix of system `n` in common. The systems are solved at the same time and
 in any order, so none may read what another one solves for, also not in the coefficients of its boundary conditions. `hints` are keywords of `Utils.with_kernel_hints`.
-To have the bits of a sweep in global memory, divide like its kernel.
+To have the bits of a sweep in global memory, divide like its kernel. With `marks` from [`mark_columns!`](@ref), columns without a mark
+keep what they have. With `marks_of_zeros`, one system for a tuple of arrays marks the columns whose matrix has a zero beside the
+diagonal, for each of these arrays: the sign of that zero can decide the sign of a zero in the solution.
 """
-function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;))
+function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = nothing, marks_of_zeros = nothing)
     all(ϕ -> has_eltype(ϕ, eltype(grid)), ϕ) && size(grid, 3) > 1 && all(computes_rows_ahead, tuple_of_systems(systems)) || return false
     arch = architecture(grid)
     slots = 1 + maximum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)
     width = column_scratch_width(arch, grid, slots)
     isnothing(width) && return false
 
-    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints)
-    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints)
+    scratch = fastest_scratch(ϕ, systems, grid, width, slots; hints, marks, marks_of_zeros)
+    launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks, marks_of_zeros)
     return true
 end
 
@@ -446,7 +531,7 @@ splits_scratch(arch) = false
 
 # `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
 # them. With more of them, fewer groups fit, and more levels can stay.
-function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
+function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = nothing, marks_of_zeros = nothing)
     arch = child_architecture(architecture(grid))
     splits_scratch(arch) || return slots
     registers = 0
@@ -454,7 +539,7 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
         K = levels_in_local_memory(arch, grid, width, slots - 1, registers)
         isnothing(K) && return slots
         scratch = (slots - 1, K, levels_per_block_down(arch))
-        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, launching = Utils.registers_of_launch)
+        needed = launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), Val(levels_per_block(arch)); hints, marks, marks_of_zeros, launching = Utils.registers_of_launch)
         isnothing(needed) && return slots
         K == levels_in_local_memory(arch, grid, width, slots - 1, max(needed, registers)) && return scratch
         registers = max(needed, registers)
@@ -462,11 +547,17 @@ function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;))
 end
 
 # In groups of `W` columns with the scratch `S`, see `scratch_size`, which solve the rows of `B` levels at a time
-function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), launching = launch!) where {W, S, B}
+function launch_columns_locally!(ϕ::Tuple, systems, grid, ::Val{W}, ::Val{S}, ::Val{B}; hints = (;), marks = nothing, marks_of_zeros = nothing, launching = launch!) where {W, S, B}
     arch = architecture(grid)
     Nx, Ny, Nz = size(grid)
     sizes = (Val(W), Val(Nz), Val(S), Val(B))
-    return if length(ϕ) == 1
+    return if !isnothing(marks)
+        launching(arch, grid, (Nx, Ny, length(ϕ)), HintedKernel(solve_marked_columns_locally!, hints),
+                  ϕ, systems, marks, grid, sizes...; workgroup = Val((W, 1, 1)))
+    elseif !isnothing(marks_of_zeros)
+        launching(arch, grid, :xy, HintedKernel(solve_columns_and_mark_zeros_locally!, hints),
+                  only(ϕ), only(tuple_of_systems(systems)), marks_of_zeros, grid, sizes...; workgroup = Val((W, 1)))
+    elseif length(ϕ) == 1
         launching(arch, grid, :xy, HintedKernel(solve_tridiagonal_columns_locally!, hints),
                   first(ϕ), first(tuple_of_systems(systems)), grid, sizes...; workgroup = Val((W, 1)))
     else
