@@ -181,8 +181,10 @@ function run!(sim; pickup=false, checkpoint_at_end=false)
         end
     end
 
-    for callback in values(sim.callbacks)
-        finalize!(callback, sim)
+    try
+        foreach(callback -> finalize!(callback, sim), values(sim.callbacks))
+    finally
+        fields_were_written!(sim.model)      # perhaps, and the next step may come without a `run!`
     end
 
     return nothing
@@ -270,8 +272,11 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
 
     for (name, callback) in pairs(sim.callbacks)
         if callback.callsite isa TimeStepCallsite && callback.schedule(sim.model)
-            callback(sim)
-            may_write_fields(callback) && forget_after_callback!(sim.model, name, callback)
+            try
+                callback(sim)
+            finally      # a callback that ends with an error may have written, too
+                may_write_fields(callback) && forget_after_callback!(sim.model, name, callback)
+            end
         end
     end
 

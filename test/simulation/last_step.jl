@@ -66,6 +66,16 @@ right(model) = interior(model.q) == interior(model.c)
 write_into_an_empty_cell!(model::RememberingModel) = (model.q[1, 1, 1] = 7)
 write_into_an_empty_cell!(sim) = write_into_an_empty_cell!(sim.model)
 
+# Writes when a run ends, and never before
+struct WritesAtTheEnd end
+(::WritesAtTheEnd)(sim) = nothing
+Oceananigans.Simulations.finalize!(::WritesAtTheEnd, sim) = write_into_an_empty_cell!(sim)
+
+function writes_and_fails(sim)
+    write_into_an_empty_cell!(sim)
+    error("a callback that fails after it has written")
+end
+
 message(sim) = nothing
 silent_message(sim) = nothing
 Oceananigans.TimeSteppers.may_write_fields(::typeof(silent_message)) = false
@@ -133,7 +143,7 @@ end
         model = RememberingModel()
         run!(Simulation(model, Δt = 1, stop_iteration = 6, verbose = false))
         @test model.clock.iteration == 6
-        @test model.forgotten == 2      # when the run begins, and before the first step
+        @test model.forgotten == 3      # when the run begins, before the first step, and when the run ends
         @test right(model)
     end
 
@@ -145,7 +155,28 @@ end
         @test model.q[1, 1, 1] == 7     # written after step 6
         time_step!(model, 1)
         @test right(model)
-        @test model.forgotten == 4      # when the run begins, before the first step, and after steps 3 and 6
+        @test model.forgotten == 5      # when the run begins, before the first step, after steps 3 and 6, and when the run ends
+    end
+
+    @testset "It forgets after a callback that writes when the run ends" begin
+        model = RememberingModel()
+        simulation = Simulation(model, Δt = 1, stop_iteration = 3, verbose = false)
+        add_callback!(simulation, WritesAtTheEnd(), IterationInterval(100))      # (so nothing is forgotten after a step)
+        run!(simulation)
+        @test model.q[1, 1, 1] == 7
+        time_step!(model, 1)
+        @test right(model)
+    end
+
+    @testset "It forgets after a callback that writes and fails" begin
+        model = RememberingModel()
+        simulation = Simulation(model, Δt = 1, stop_iteration = 10, verbose = false)
+        add_callback!(simulation, writes_and_fails, SpecifiedTimes(3); name = :fails)
+        foreach(_ -> time_step!(simulation), 1:2)
+        @test_throws ErrorException time_step!(simulation)
+        @test model.q[1, 1, 1] == 7
+        time_step!(simulation)
+        @test right(model)
     end
 
     @testset "A callback that runs after every step and may write is reported" begin
@@ -179,8 +210,9 @@ end
         reference, result = results
         @test result.time == 5 && result.iteration == 10
         @test (result.q, result.seen) == (reference.q, reference.seen)
-        # When the run begins, before the first step, after steps 3, 6 and 9, and after 5 and 10, because nobody said that `reads` only reads
-        @test result.forgotten == 7
+        # When the run begins, before the first step, after steps 3, 6 and 9, after 5 and 10, because nobody said that `reads` only reads,
+        # and when the run ends
+        @test result.forgotten == 8
         @test reference.forgotten > result.forgotten
     end
 
