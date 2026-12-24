@@ -52,6 +52,9 @@ const _ε₂ = 1e-20
 const BoundsPreservingWENO  = WENO{<:Any, <:Any, <:Any, <:Any, <:BoundsPreservation}
 const BoundsPreservingWENO5 = WENO{3, <:Any, <:Any, <:Any, <:BoundsPreservation}
 
+# The factor is one wherever nothing had to be limited
+Utils.smooth_storage(scheme::BoundsPreservingWENO) = (scheme.bounds.limiter,)
+
 # The limiter is also computed in the first horizontal halo layer, whose reconstructions reach one cell further
 @inline Grids.required_halo_size_x(::WENO{N, <:Any, <:Any, <:Any, <:BoundsPreservation}) where N = N + 1
 @inline Grids.required_halo_size_y(::WENO{N, <:Any, <:Any, <:Any, <:BoundsPreservation}) where N = N + 1
