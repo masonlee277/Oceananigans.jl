@@ -223,9 +223,26 @@ const MOST_LINES = 75        # percent
 #####
 ##### Visit the levels of a line whose bit is set
 #####
-##### A word of bits is loaded once and says everything about its levels: the ones that are left out get their zeros first, and
-##### then the others are visited. Levels are counted in 32 bits.
+##### There are two kernels, with the same bits. `_visit_flux_divergence!` asks for the bit of each level. `_visit_words_of_lines!` loads a
+##### word once, and it says everything about its levels: the ones that are left out get their zeros first, and then the others are visited.
+##### There levels are counted in 32 bits.
 #####
+
+# (other packages ask it, too: does the advection of any water reach this cell's line?)
+@inline is_set(bits, k, line, row) =
+    (@inbounds(bits[(k - 1) ÷ LEVELS_PER_WORD + 1, line, row]) >> ((k - 1) % LEVELS_PER_WORD)) & 1 != 0
+
+# `f(k, state)` for each level `k` of the line with a set bit, from the bottom to the top
+@inline function visit_levels(f::F, state, bits, line, row) where F
+    for word in axes(bits, 1)
+        left = @inbounds bits[word, line, row]
+        while left != 0
+            state = f(LEVELS_PER_WORD * (word - 1) + trailing_zeros(left) + 1, state)
+            left &= left - 1
+        end
+    end
+    return state
+end
 
 # All values of a level are loaded before anything is computed, so that a warp waits for them once. From here on, `c` is
 # only asked for what an extrapolation at a wall needs.
@@ -235,9 +252,9 @@ const MOST_LINES = 75        # percent
 
 @inline limiters_along(θ, i, j, k, dir, θ₀) = @inbounds (θ[shifted_indices(i, j, k, dir, -1)...], θ₀, θ[shifted_indices(i, j, k, dir, 1)...])
 
-# The value at the lower face of (i, j, k) along `dir`, from the three cells on each side
-@inline function limited_face_value(i, j, k, grid, scheme, dir, velocity, ψ::NTuple{6, Any}, θ⁻, θ⁺, c)
-    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, scheme, dir, (Center(), Center(), Center()), c)
+# The value at the lower face of (i, j, k) along `dir`, from the three cells on each side. (`at_walls` says how the stencil is extrapolated there)
+@inline function limited_face_value(i, j, k, grid, scheme, dir, velocity, ψ::NTuple{6, Any}, θ⁻, θ⁺, c, at_walls = scheme)
+    ψₛ = extrapolate_stencil(ψ, i, j, k, grid, at_walls, dir, (Center(), Center(), Center()), c)
     ĉ = weno_reconstruct_stencil(ψₛ, grid, scheme, bias(velocity))
     return @inbounds rescaled_upwind_reconstruction(ĉ, velocity, θ⁻, θ⁺, ψ[3], ψ[4])
 end
@@ -251,11 +268,15 @@ end
     return M⁺ * c⁺ - M⁻ * c⁻
 end
 
-@inline function vertical_tracer_flux(i, j, k, grid, scheme, ρAz, wᵀ, ψ, θ⁻, θ⁺, c)
+@inline function vertical_tracer_flux(i, j, k, grid, scheme, ρAz, wᵀ, ψ, θ⁻, θ⁺, c, at_walls)
     w̃ = explicit_velocity_scale_scalar(wᵀ, Δz⁻¹ᶜᶜᶠ(i, j, k, grid), time_discretization(scheme)) * wᵀ
     M = ρAz * w̃
-    return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c))
+    return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c, at_walls))
 end
+
+@inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{true}) = nothing
+@inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{false}) =
+    store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
 
 # The bits of the first `n` levels of a word, with `n` ≥ 1. (The compiler doesn't see by itself that the shift is smaller than a word)
 @inline first_bits(n::Int32) = ~zero(LevelBits) >> ((Int32(LEVELS_PER_WORD) - min(n, Int32(LEVELS_PER_WORD))) & Int32(LEVELS_PER_WORD - 1))
@@ -278,7 +299,7 @@ end
 
 # The flux divergence of one level. `F⁻` is the flux through its lower face if the level below was visited, and is
 # computed here if this level is a `fresh` start. Returns the flux through the upper face
-@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh)
+@inline function visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F⁻, fresh, at_walls = scheme)
     θ = scheme.bounds.limiter
     x, y, z = Val(1), Val(2), Val(3)
     c₀, θ₀ = @inbounds c[i, j, k], θ[i, j, k]
@@ -299,13 +320,28 @@ end
     N⁻ = ℑyᵃᶠᵃ(i, j,   k, grid, ρ) * Ayᶜᶠᶜ(i, j,   k, grid) * v⁻
 
     if fresh
-        F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c)
+        F⁻ = @inbounds vertical_tracer_flux(i, j, k, grid, scheme, ρAz⁻, w⁻, lower_face(ψz), θz[1], θz[2], c, at_walls)
     end
     dx = flux_difference(i, j, k, grid, scheme, x, M⁻, M⁺, u⁻, u⁺, ψx, θx, c)
     dy = flux_difference(i, j, k, grid, scheme, y, N⁻, N⁺, v⁻, v⁺, ψy, θy, c)
-    F⁺ = @inbounds vertical_tracer_flux(i, j, k + 1, grid, scheme, ρAz⁺, w⁺, upper_face(ψz), θz[2], θz[3], c)
+    F⁺ = @inbounds vertical_tracer_flux(i, j, k + 1, grid, scheme, ρAz⁺, w⁺, upper_face(ψz), θz[2], θz[3], c, at_walls)
     store_flux_divergence!(G, i, j, k, V⁻¹ᶜᶜᶜ(i, j, k, grid) * ((dx + dy) + (F⁺ - F⁻)), sign, accumulate)
     return F⁺
+end
+
+@kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
+    i, j = @index(Global, NTuple)
+    if visit_lines(counts, grid)
+        line = line_index(i)
+        for k in 1:size(grid, 3)
+            is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
+        end
+        # The flux through the top of a level is the one through the bottom of the next, if that is visited, too
+        visit_levels((-1, zero(grid)), reached, line, j) do k, (below, F)
+            @inline
+            (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1))
+        end
+    end
 end
 
 # The levels above `k₀` whose bit is set, from the bottom to the top. `below` is the last level that was visited, and `F` the flux through
@@ -313,14 +349,14 @@ end
 @inline function visit_word!(below, F, bits, k₀, i, j, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate)
     while bits != 0
         k = k₀ + trailing_zeros(bits) % Int32 + Int32(1)
-        F = visit_flux_divergence!(i, j, Int(k), G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - Int32(1))
+        F = visit_flux_divergence!(i, j, Int(k), G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - Int32(1), ExtrapolationBetweenWalls(scheme))
         below = k
         bits &= bits - one(LevelBits)
     end
     return below, F
 end
 
-@kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
+@kernel function _visit_words_of_lines!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
     if visit_lines(counts, grid)
         line, last = line_index(i), size(grid, 3) % Int32
@@ -452,7 +488,10 @@ is_periodic_horizontally(::AbstractUnderlyingGrid{FT, Periodic, Periodic}) where
 ##### Launches
 #####
 
-@inline Utils.kernel_backend(arch, grid, ::typeof(_visit_flux_divergence!)) =
+# Listing `F224` in the environment variable `AEOLUS_INFRA_ENABLE` turns the second kernel on
+visits_words() = Utils.switched_on("F224")
+
+@inline Utils.kernel_backend(arch, grid, ::Union{typeof(_visit_flux_divergence!), typeof(_visit_words_of_lines!)}) =
     Utils.with_kernel_hints(device(arch); Utils.division_hints()..., dual_scalar_slp = true, maxregs = 64)
 
 @inline Utils.kernel_backend(arch, grid, ::Union{typeof(_limit_and_mark!), typeof(_limit_halo_cells!)}) =
@@ -513,10 +552,10 @@ function launch_visits_or_batch!(arch, grid, Gs::NTuple{K, Any}, schemes, U, fie
                                  x_faces = nothing, maxregs = zstream_registers(Val(K))) where K
     workgroup = advection_workgroup(arch)
     counts = line_counts(lines)
-    ntuple(Val(K)) do n
-        launch!(arch, grid, :xy, _visit_flux_divergence!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
-                offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
-    end
+    visit!(kernel!, n) = launch!(arch, grid, :xy, kernel!, Gs[n], grid, schemes[n], density, U.u, U.v, U.w,
+                                 offset_of(n, offsets), fields[n], lines[n].reached, counts, sign, accumulate; workgroup)
+    words = visits_words()
+    ntuple(@inline(n -> words ? visit!(_visit_words_of_lines!, n) : visit!(_visit_flux_divergence!, n)), Val(K))
     K > 1 && launch!(arch, grid, :xy, _zstream_unless_lines_are_visited!, Gs, grid, schemes, density, U.u, U.v, U.w,
                      offsets, fields, counts, sign, accumulate, x_faces; workgroup, maxregs)
     foreach(forget_lines!, lines)

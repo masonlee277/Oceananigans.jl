@@ -91,6 +91,12 @@ function lines_by_definition(grid, c)
     return occupied, reached
 end
 
+# A scheme that two kernels calculate with to the last digit. On a processor the default division of the weights is a fast one, which a compiler puts
+# together in another way in each kernel: there the weights get ordinary divisions
+same_in_each_kernel(::GPU, scheme) = scheme
+same_in_each_kernel(::CPU, scheme::WENO{N, FT}) where {N, FT} =
+    WENO{N, FT, Oceananigans.Utils.NormalDivision}(scheme.bounds, scheme.boundary_extrapolation, scheme.advecting_velocity_scheme, scheme.time_discretization)
+
 # The visits level by level, each asking for its own bit: what the words of bits have to give
 KernelAbstractions.@kernel function visit_level_by_level!(G, grid, scheme, ρ, u, v, w, offset, c, reached, sign, accumulate)
     i, j = KernelAbstractions.@index(Global, NTuple)
@@ -409,7 +415,7 @@ for arch in archs, FT in (Float32,)
         V, density, fall = winds(g), CenterField(g), ZFaceField(g)
         set!(density, (x, y, z) -> exp(-z) * (1 + x / 10)); set!(fall, (x, y, z) -> -1 - x); foreach(fill_halo_regions!, (density, fall))
         c = tracer(g, Tuple((i, j, k) => 1 + rand() for i in 1:Nx, j in 1:Ny, k in 1:height))
-        s = scheme_with_lines(test_grid(arch, T; Nz = height))      # (only a grid with walls has lines of its own)
+        s = same_in_each_kernel(arch, scheme_with_lines(test_grid(arch, T; Nz = height)))      # (only a grid with walls has lines of its own)
         parent(s.bounds.limiter) .= on_architecture(arch, rand(T, size(parent(s.bounds.limiter))))
         reached, counts, workgroup = s.bounds.lines.reached, (s.bounds.lines.counts,), Advection.advection_workgroup(arch)
         below_the_top(word) = ~UInt32(0) >> (32 - min(32, height - 32(word - 1)))
@@ -419,12 +425,14 @@ for arch in archs, FT in (Float32,)
         end
         for bits in maps, accumulate in (false, true)
             copyto!(reached, [bits(word, line, j) & below_the_top(word) for word in axes(reached, 1), line in axes(reached, 2), j in axes(reached, 3)])
-            G, G₀ = CenterField(g), CenterField(g)
-            foreach(G -> fill!(parent(G), accumulate ? 3 : NaN), (G, G₀))
-            launch!(arch, g, :xy, Advection._visit_flux_divergence!, G, g, s, density, V.u, V.v, V.w, fall, c, reached, counts, Val(-1), Val(accumulate); workgroup)
-            launch!(arch, g, :xy, visit_level_by_level!, G₀, g, s, density, V.u, V.v, V.w, fall, c, reached, Val(-1), Val(accumulate); workgroup)
-            a, b = Array(parent(G)), Array(parent(G₀))
-            @test isequal(a, b)      # (also in the halos, where nothing is written)
+            results = map((visit_level_by_level!, Advection._visit_flux_divergence!, Advection._visit_words_of_lines!)) do kernel!
+                G = CenterField(g); fill!(parent(G), accumulate ? 3 : NaN)
+                asks_counts = kernel! === visit_level_by_level! ? () : (counts,)
+                launch!(arch, g, :xy, kernel!, G, g, s, density, V.u, V.v, V.w, fall, c, reached, asks_counts..., Val(-1), Val(accumulate); workgroup)
+                Array(parent(G))
+            end
+            @test isequal(results[1], results[2])      # (also in the halos, where nothing is written)
+            @test isequal(results[1], results[3])
         end
     end
 
