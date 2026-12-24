@@ -258,8 +258,14 @@ for arch in archs, FT in (Float32,)
                 else
                     @test all(unpacked(lines.reached) .>= reached)
                 end
+                @test Array(lines.counts) == [count(unpacked(lines.reached))]
                 @test same(Array(interior(θ)), Array(interior(plain.bounds.limiter)))
             end
+            # A thread for each row of lines counts the same
+            counts = map(lines -> Array(lines.counts), all_lines)
+            foreach(lines -> lines.owner.state = Advection.MARKED, all_lines)
+            withenv(() -> find_reached_lines!(all_lines, grid), "AEOLUS_INFRA_DISABLE" => get(ENV, "AEOLUS_INFRA_DISABLE", "") * ",F159")
+            @test map(lines -> Array(lines.counts), all_lines) == counts
         end
     end
 

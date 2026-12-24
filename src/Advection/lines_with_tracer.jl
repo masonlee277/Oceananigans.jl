@@ -176,19 +176,24 @@ end
 counted_rows(grid) = size(grid, 2) < 256 ? 1 : 8
 counted_lines(grid) = cld(size(grid, 2), counted_rows(grid)) * (size(grid, 1) ÷ LINE_LENGTH) * size(grid, 3)
 
-@inline function count_lines!(row, lines)
+@inline function count_lines!(some_lines, row, lines)
     reached = zero(LevelBits)
-    for line in axes(lines.reached, 2), word in axes(lines.reached, 1)
+    for line in some_lines, word in axes(lines.reached, 1)
         reached += count_ones(@inbounds lines.reached[word, line, row]) % LevelBits
     end
     @inbounds @atomic lines.counts[1] += reached
     return nothing
 end
 
-@kernel function _count_lines!(lines, stride)
-    n = @index(Global)
-    for_each_tracer(count_lines!, lines, stride * (n - 1) + 1)
+# Each thread counts in `width` lines of a row
+@kernel function _count_lines!(lines, width, stride)
+    m, n = @index(Global, NTuple)
+    for_each_tracer(count_lines!, lines, width * (m - 1) + 1:width * m, stride * (n - 1) + 1)
 end
+
+# A thread for each line, because one for a whole row waits for memory once a word, and nothing else runs meanwhile. Listing `F159`
+# in the environment variable `AEOLUS_INFRA_DISABLE` brings the whole rows back
+lines_per_counting_thread(lines) = switched_off("F159") ? size(lines.reached, 2) : 1
 
 """
 $(TYPEDSIGNATURES)
@@ -201,7 +206,9 @@ function find_reached_lines!(lines::Tuple, grid)
     arch = architecture(grid)
     launch!(arch, grid, KernelParameters(size(first(lines).occupied), (0, 0, 0)), _find_reached_lines!, lines, grid)
     stride = counted_rows(grid)
-    launch!(arch, grid, KernelParameters((cld(size(grid, 2), stride),), (0,)), _count_lines!, lines, stride)
+    width = lines_per_counting_thread(first(lines))
+    range = (size(first(lines).reached, 2) ÷ width, cld(size(grid, 2), stride))
+    launch!(arch, grid, KernelParameters(range, (0, 0)), _count_lines!, lines, width, stride)
     foreach(l -> l.owner.state = CURRENT, lines)
     return nothing
 end
