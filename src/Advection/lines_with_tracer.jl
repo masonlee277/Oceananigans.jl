@@ -23,7 +23,9 @@ using KernelAbstractions: @atomic
 const LINE_LENGTH = 32
 const LevelBits = UInt32
 const LEVELS_PER_WORD = 8sizeof(LevelBits)
-const LOADED_AHEAD = 8      # levels, a divisor of `LEVELS_PER_WORD`
+const LOADED_AHEAD = 8      # levels
+# With another number a dry block would store zeros beyond a word of bits, and hand the wrong levels on to the next block
+LEVELS_PER_WORD % LOADED_AHEAD == 0 || error("LOADED_AHEAD is $LOADED_AHEAD, which doesn't divide $LEVELS_PER_WORD")
 
 @inline line_index(i) = (i - 1) >> 5 + 1
 @inline holds_something(c) = reinterpret(Base.uinttype(typeof(c)), c) != 0
