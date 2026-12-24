@@ -3,7 +3,9 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 using KernelAbstractions: KernelAbstractions, @index, @kernel
 using Oceananigans.Architectures: device
 using Oceananigans.TimeSteppers: fields_were_written!, remembers_fields
-using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, line_word, store_line_word!, supports_warp_maximum, warp_maximum
+using Oceananigans.Utils: LineWords, bound_code, bounds_of_line, launch!, line_bound, line_word, store_line_word!, supports_warp_maximum, warp_maximum,
+                           highest_level, levels_with_any, lowest_level_has, nonzero_bounds_of_levels, nonzero_codes, one_level_up
+using Oceananigans.Advection: visit_set_levels
 using Random: MersenneTwister
 
 # A kernel that computes three fields, and leaves the largest numbers of each line for another one
@@ -62,6 +64,8 @@ end
     foreach(line -> store_line_word!(words, Val(1), 32line - 31, 1, 1, UInt32(line)), 1:2)
     @test [line_word(words, Val(1), i, 1, 1) for i in (1, 32, 33, 64)] == [1, 1, 2, 2]
     @test line_word(words, Val(1), 1, 1, 5) == typemax(UInt32)      # the level above the uppermost one
+    six_levels = LineWords{1}(CPU(), grid; levels_above = 6)
+    @test all(line_word(six_levels, Val(1), 64, 2, k) == typemax(UInt32) for k in 5:10)
     for (i, j, k) in ((0, 1, 1), (-3, 1, 1), (65, 1, 1), (1, 0, 1), (1, 3, 1), (1, 1, 0), (1, 1, 6))
         @test_throws BoundsError line_word(words, Val(1), i, j, k)
     end
@@ -75,4 +79,26 @@ end
     _store_largest!(device(arch), 32)(largest, x; ndrange = 32)
     KernelAbstractions.synchronize(device(arch))
     @test Array(largest) == (supports_warp_maximum(arch) ? fill(32f0, 32) : Array(x))
+end
+
+@testset "Which of six levels have a bound that isn't zero, of the first $M" for M in 1:5
+    random = MersenneTwister(232)
+    some_word() = rand(random, (0x00000000, 0x00000000, typemax(UInt32), rand(random, UInt32), one(UInt32) << rand(random, 0:31)))
+    has(word, n) = (word >> 6(n - 1)) & 0x3f != 0
+    for _ in 1:2000
+        words = ntuple(_ -> some_word(), 6)
+        levels = nonzero_bounds_of_levels(words, Val(M))
+        above = one_level_up(levels, Val(M))
+        next = highest_level(levels, Val(M))
+        same = true
+        for n in 1:5, l in 1:6
+            same &= lowest_level_has(levels >> (l - 1), Val(n)) == (n <= M && has(words[l], n))
+            same &= lowest_level_has(above >> (l - 1), Val(n)) == (n <= M && l > 1 && has(words[max(l - 1, 1)], n))
+        end
+        same &= all(n -> lowest_level_has(next, Val(n)) == (n <= M && has(words[6], n)), 1:5)
+        same &= highest_level(nonzero_codes(words[6], Val(M)), Val(M)) == next
+        visited = levels_with_any(levels, Val(M))
+        same &= visit_set_levels((k, found) -> (found..., k), (), visited, 12) == Tuple(12 + l for l in 1:6 if any(n -> has(words[l], n), 1:M))
+        @test same
+    end
 end
