@@ -48,6 +48,10 @@ function record_graph(f, capture, is_capture_error)
     throw(failure[])
 end
 
+# For each graph in which launches wait only for those that they need: how many operations and edges it has, and the
+# operations whose memory isn't known, which wait for all others
+const GRAPH_REPORTS = Any[]
+
 const GRAPH_CACHE_EPOCH = Threads.Atomic{Int}(0)
 const GRAPH_CAPTURE_SUSPENSION_DEPTH = Threads.Atomic{Int}(0)
 
