@@ -495,6 +495,7 @@ $(TYPEDSIGNATURES)
 
 Return the kernel argument `arg` in the form for a launch over `worksize` in groups of the static size `workgroup`.
 Defaults to `arg`, for arguments whose device code does not depend on the shape of the launch.
+It may depend on the width of the groups, but not on their rows: joined launches can get other ones afterwards (`choose_group_rows`).
 """
 @inline specialize_for_launch(arg, workgroup, worksize) = arg
 
@@ -557,10 +558,12 @@ end
         else
             GC.@preserve kernel_args begin
                 device_args = Architectures.convert_to_device(arch, kernel_args)
-                # a kernel that asks for no shape of its groups may get another one
-                loop! = isnothing(workgroup) ? choose_group_rows(loop!, worksize, device_args, launch_ndrange) : loop!
-                launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(loop!), worksize), Val(N))
-                loop!(launch_args...; ndrange = launch_ndrange(loop!, worksize))
+                # a kernel that asks for no shape of its groups may get another one, but not in clusters, which take a fixed number of groups
+                # (a name of its own: a variable that is assigned twice and captured below would have no type)
+                keeps_its_groups = !isnothing(workgroup) || !isnothing(clustersize)
+                shaped_loop! = keeps_its_groups ? loop! : choose_group_rows(loop!, worksize, device_args, launch_ndrange)
+                launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(shaped_loop!), worksize), Val(N))
+                shaped_loop!(launch_args...; ndrange = launch_ndrange(shaped_loop!, worksize))
             end
         end
     end

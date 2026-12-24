@@ -48,7 +48,7 @@ const GPUVar = Union{CuArray, CuContext, CuPtr, Ptr}
 function __init__()
     precompiling = ccall(:jl_generating_output, Cint, ()) == 1
     !precompiling && UT.switched_off("F116") && @eval warps_cover_rows() = false
-    !precompiling && UT.switched_on("F148") && @eval fills_places() = true
+    FILLS_PLACES[] = UT.switched_on("F148")
     !precompiling && (UT.switched_off("F99") || UT.switched_off("F116") || GD.gpu_layout_mode() !== :aligned_pitched) &&
         @eval @inline UT.line_start(::CUDABackend) = nothing
     if CUDA.functional()
@@ -293,11 +293,12 @@ row_workgroup(widths, Wx) = UT.heuristic_workgroup(Wx)
 # The place of a warp is free again only when all warps of its group have ended, so in groups of 8 warps some places are always empty.
 # Groups of two rows fill them. Listing `F148` in the environment variable `AEOLUS_INFRA_ENABLE` when Julia starts turns that on.
 # A kernel whose groups go up the columns keeps its 8 rows: it runs for long, and its rows share what they load on each level.
-fills_places() = false
+# (a reference and not a method, which would make all compiled host code of launches invalid when it is defined anew.)
+const FILLS_PLACES = Ref(false)
 const CellGroups = Union{StaticSize{(32, 8)}, StaticSize{(16, 16)}}
 
 @inline UT.choose_group_rows(loop!::Kernel{<:CUDABackend, <:CellGroups}, worksize::StaticSize, device_args, ndrange_of) =
-    fills_places() && length(NDIteration.get(worksize)) == 3 ? with_small_groups(loop!, worksize, device_args, ndrange_of) : loop!
+    FILLS_PLACES[] && length(NDIteration.get(worksize)) == 3 ? with_small_groups(loop!, worksize, device_args, ndrange_of) : loop!
 
 function with_small_groups(loop!::Kernel{B, StaticSize{S}, N, F}, worksize, device_args, ndrange_of) where {B, S, N, F}
     small_loop! = Kernel{B, StaticSize{(S[1], 64 ÷ S[1])}, N, F}(backend(loop!), loop!.f)
