@@ -235,14 +235,19 @@ Solvers.can_be_identity(::OftenOnes) = true
     @inbounds sum[m₁, m₂] = s
 end
 
+@kernel function _make_factors_of_system!(factors, t, grid, coefficients, tridiagonal_direction, N, makes)
+    m₁, m₂ = @index(Global, NTuple)
+    Solvers.factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), makes)
+end
+
 function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection())
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     ArrayType = array_type(arch)
     a, c = ArrayType(rand(FT, Nx, Ny, Nz)), ArrayType(rand(FT, Nx, Ny, Nz))
     b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
     solver() = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
-    expected, made = solver(), solver()
-    for s in (expected, made), array in (s.factors.a, s.factors.β, s.t)
+    expected, made, at_once, untouched = solver(), solver(), solver(), solver()
+    for s in (expected, made, at_once, untouched), array in (s.factors.a, s.factors.β, s.t)
         fill!(array, -1)
     end
     compute_factorization!(expected)
@@ -258,6 +263,14 @@ function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_directio
     @test Array(made.factors.a) == Array(expected.factors.a)
     @test Array(made.factors.β) == Array(expected.factors.β)
     @test Array(made.t) == Array(expected.t)
+
+    # All levels at once, or nothing
+    for (s, makes) in ((at_once, Val(true)), (untouched, Val(false)))
+        launch!(arch, grid, KernelParameters(batch, (0, 0)), _make_factors_of_system!, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
+    end
+    arrays(s) = map(Array, (s.factors.a, s.factors.β, s.t))
+    @test arrays(at_once) == arrays(expected)
+    @test all(array -> all(==(-1), array), arrays(untouched))
 end
 
 function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "", leave_out_identity = true)

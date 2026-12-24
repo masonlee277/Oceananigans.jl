@@ -320,6 +320,12 @@ end
     return β
 end
 
+"The factors of all levels at once, for a kernel that needs them complete before it eliminates. With `Val(false)` they are there already, see [`factors_of_level!`](@ref)."
+@inline factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, p, tridiagonal_direction, args, ::Val{false}) = nothing
+
+@inline factors_of_system!(m₁, m₂, N, factors, t, grid, (a, b, c), p, tridiagonal_direction, args, ::Val{true}) =
+    compute_batched_tridiagonal_factorization!(m₁, m₂, N, factors, a, b, c, t, grid, p, args, tridiagonal_direction)
+
 @kernel function compute_batched_tridiagonal_factorization_kernel!(factors, a, b, c, t, grid, p, args, tridiagonal_direction)
     m₁, m₂ = @index(Global, NTuple)
     N = size(grid, dimension(tridiagonal_direction))
