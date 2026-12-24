@@ -388,6 +388,25 @@ function marked_columns_are_solved(arch, FT, Nx, Ny, Nz, faces)
     end
 end
 
+# A sweep for several arrays that marks columns with a zero beside the diagonal: the same solutions, and marks only for these columns
+function zero_entries_are_marked(arch, FT, Nx, Ny, Nz, N, zeros_of_a, zeros_of_c)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a, c = rand(FT, Nx, Ny, Nz-1) .+ 1, rand(FT, Nx, Ny, Nz-1) .+ 1
+    foreach(I -> a[I...] = 0, zeros_of_a)
+    foreach(I -> c[I...] = -zero(FT), zeros_of_c)
+    f = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz)), N)
+    systems = (Solvers.TridiagonalColumns(array_type(arch)(a), array_type(arch)(3 .+ rand(FT, Nx, Ny, Nz)), array_type(arch)(c), f, nothing, ()),)
+    plain, marking = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N), ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N)
+    marks = zeros(arch, FT, Nx, Ny, max(Nz, N)) .+ 7
+    width = 4
+    sizes = (Val(width), Val(N + 1), Val(4))
+    Solvers.launch_columns_locally!((plain,), systems, grid, sizes...)
+    Solvers.launch_columns_locally!((marking,), systems, grid, sizes...; marks_of_zeros = marks)
+    right = fill(FT(7), Nx, Ny, max(Nz, N))
+    foreach(((i, j, k),) -> right[cld(i, width), j, 1:N] .= 1, (zeros_of_a..., zeros_of_c...))
+    return map(Array, plain) == map(Array, marking) && Array(marks) == right
+end
+
 # Zeros of both signs, numbers so small that products of them are subnormal or zero, large ones, and ordinary ones
 hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-34, 1e30, -1]) : randn(FT) for _ in CartesianIndices(n)]
 
@@ -471,6 +490,10 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
                 # the ground, the lid, the last column of a group, and the only one of the last group
                 @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (only_at((2, 1, 1)), only_at((5, 3, Nz + 1)), only_at((4, 2, 3), (9, 5, 4)), none()))
                 @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (.!none(), none()))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, (), ())
+                # the first and the last row, both beside the diagonal, and more arrays than levels
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, ((2, 1, 1), (9, 5, Nz-1)), ((5, 3, 4),))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 8, (), ((6, 2, Nz-1),))
             end
         end
 
