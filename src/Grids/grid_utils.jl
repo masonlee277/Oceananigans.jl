@@ -616,6 +616,14 @@ end
 """
 $(TYPEDSIGNATURES)
 
+Whether all halo cells of `grid` in x and y are copies of its own interior cells: both directions are `Periodic` or `Flat`. A direction
+that is shared with another rank or region has a connected topology.
+"""
+@inline wraps_around_itself(grid) = all(T -> T === Periodic || T === Flat, topology(grid)[1:2])
+
+"""
+$(TYPEDSIGNATURES)
+
 Return kernel parameters for computing 3D variables in the interior plus one extra cell
 in the horizontal directions (indices `0:Nx+1` and `0:Ny+1`).
 

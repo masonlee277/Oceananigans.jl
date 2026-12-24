@@ -592,9 +592,10 @@ end
         fill_halo_regions!(c)
         @test Array(parent(c)) == parent(expected)
 
-        # whole sectors are filled where they lie in the padding of the same row, and nothing else is written to
+        # whole sectors are filled where they lie in the padding of the same row, or whole blocks if the halos have their own, and nothing else is written to
         width = periodic_fill_width(Oceananigans.GPU(), data, Nx, H)
-        @test width == (canonical_arrays_enabled() && fills_whole_sectors() && Nx % 8 == 0 ? 8 : H)
+        whole = canonical_arrays_enabled() && fills_whole_sectors()
+        @test width == (whole && layout === :column_blocked && Nx % 32 == 0 ? 32 : whole && Nx % 8 == 0 ? 8 : H)
         padding = Array(storage)[is_padding]
         @test count(!=(-1), padding) == 2 * (width - H) * prod(size_with_halos[2:3])
 
