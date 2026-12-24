@@ -223,6 +223,56 @@ Solvers.can_be_identity(::OftenOnes) = true
 @inline Solvers.get_coefficient(i, j, k, grid, diagonal::OftenOnes, p, tridiagonal_direction, args...) = @inbounds diagonal.b[i, j, k]
 
 # Every fourth system has the identity as its matrix, and the others differ from it in all rows, in the first or in the last two
+# A kernel that eliminates while the factors are made, level by level, stores what `compute_factorization!` stores and gets the same factors as one that loads them
+@kernel function _eliminate_with_factors!(sum, factors, t, grid, coefficients, tridiagonal_direction, N, makes)
+    m₁, m₂ = @index(Global, NTuple)
+    β = Solvers.first_pivot!(m₁, m₂, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), makes)
+    s = zero(eltype(sum))
+    for n in 2:N
+        a, β = Solvers.factors_of_level!(m₁, m₂, n, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), β, makes)
+        s = a - s / β
+    end
+    @inbounds sum[m₁, m₂] = s
+end
+
+@kernel function _make_factors_of_system!(factors, t, grid, coefficients, tridiagonal_direction, N, makes)
+    m₁, m₂ = @index(Global, NTuple)
+    Solvers.factors_of_system!(m₁, m₂, N, factors, t, grid, coefficients, nothing, tridiagonal_direction, (), makes)
+end
+
+function makes_factors_level_by_level(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection())
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    ArrayType = array_type(arch)
+    a, c = ArrayType(rand(FT, Nx, Ny, Nz)), ArrayType(rand(FT, Nx, Ny, Nz))
+    b = ArrayType(3 .+ rand(FT, Nx, Ny, Nz))
+    solver() = BatchedTridiagonalSolver(grid; lower_diagonal=a, diagonal=b, upper_diagonal=c, tridiagonal_direction, factorized=true)
+    expected, made, at_once, untouched = solver(), solver(), solver(), solver()
+    for s in (expected, made, at_once, untouched), array in (s.factors.a, s.factors.β, s.t)
+        fill!(array, -1)
+    end
+    compute_factorization!(expected)
+
+    N, batch = tridiagonal_direction isa ZDirection ? (Nz, (Nx, Ny)) : tridiagonal_direction isa YDirection ? (Ny, (Nx, Nz)) : (Nx, (Ny, Nz))
+    sums = map(((s, makes),) -> begin
+        sum = ArrayType(zeros(FT, batch...))
+        launch!(arch, grid, KernelParameters(batch, (0, 0)), _eliminate_with_factors!, sum, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
+        Array(sum)
+    end, ((made, Val(true)), (expected, Val(false))))
+
+    @test sums[1] == sums[2]
+    @test Array(made.factors.a) == Array(expected.factors.a)
+    @test Array(made.factors.β) == Array(expected.factors.β)
+    @test Array(made.t) == Array(expected.t)
+
+    # All levels at once, or nothing
+    for (s, makes) in ((at_once, Val(true)), (untouched, Val(false)))
+        launch!(arch, grid, KernelParameters(batch, (0, 0)), _make_factors_of_system!, s.factors, s.t, grid, (a, b, c), tridiagonal_direction, N, makes)
+    end
+    arrays(s) = map(Array, (s.factors.a, s.factors.β, s.t))
+    @test arrays(at_once) == arrays(expected)
+    @test all(array -> all(==(-1), array), arrays(untouched))
+end
+
 function leaves_out_identity_systems(arch, FT, Nx, Ny, Nz; tridiagonal_direction = ZDirection(), disabled = "", leave_out_identity = true)
     grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
     a, b, c = zeros(FT, Nx, Ny, Nz), ones(FT, Nx, Ny, Nz), zeros(FT, Nx, Ny, Nz)
@@ -359,6 +409,54 @@ function local_sweep_reproduces_solve(arch, FT, Nx, Ny, Nz, num_rhs; levels_per_
     return map(Array, alone) == solutions[1] && all(map((ϕ, solution) -> map(Array, ϕ) == solution, batch, solutions))
 end
 
+@inline asks_for(i, j, k, grid, faces) = map(face -> @inbounds(face[i, j, k]), faces)
+
+# Marks for groups of 4 columns, the last of which has only one, against marks that the host makes. Then a solve of the marked columns
+# only, on top of numbers that the others have to keep
+function marked_columns_are_solved(arch, FT, Nx, Ny, Nz, faces)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    N, width = length(faces), 4
+    groups = cld(Nx, width)
+    marks = zeros(arch, FT, Nx, Ny, Nz) .+ 7
+    Solvers.mark_columns!(marks, grid, Val(N), asks_for, map(array_type(arch), faces); width)
+    right = [any(faces[n][i, j, k] for i in (width * (g - 1) + 1):min(width * g, Nx), k in 1:(Nz + 1)) for g in 1:groups, j in 1:Ny, n in 1:N]
+    Array(marks)[1:groups, :, 1:N] == right || return false
+
+    systems = ntuple(N) do n
+        a, c = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz-1)), 2)
+        Solvers.TridiagonalColumns(a, array_type(arch)(3 .+ rand(FT, Nx, Ny, Nz)), c, array_type(arch)(rand(FT, Nx, Ny, Nz)), nothing, ())
+    end
+    sizes = (Val(width), Val(2), Val(4))
+    before = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz)), N)
+    all_columns, marked = map(copy, before), map(copy, before)
+    Solvers.launch_columns_locally!(all_columns, systems, grid, sizes...)
+    Solvers.launch_columns_locally!(marked, systems, grid, sizes...; marks)
+    return all(CartesianIndices((Nx, Ny, N))) do I
+        i, j, n = Tuple(I)
+        expected = right[cld(i, width), j, n] ? all_columns[n] : before[n]
+        Array(marked[n])[i, j, :] == Array(expected)[i, j, :]
+    end
+end
+
+# A sweep for several arrays that marks columns with a zero beside the diagonal: the same solutions, and marks only for these columns
+function zero_entries_are_marked(arch, FT, Nx, Ny, Nz, N, zeros_of_a, zeros_of_c)
+    grid = RectilinearGrid(arch, FT, size=(Nx, Ny, Nz), extent=(1, 1, 1))
+    a, c = rand(FT, Nx, Ny, Nz-1) .+ 1, rand(FT, Nx, Ny, Nz-1) .+ 1
+    foreach(I -> a[I...] = 0, zeros_of_a)
+    foreach(I -> c[I...] = -zero(FT), zeros_of_c)
+    f = ntuple(_ -> array_type(arch)(rand(FT, Nx, Ny, Nz)), N)
+    systems = (Solvers.TridiagonalColumns(array_type(arch)(a), array_type(arch)(3 .+ rand(FT, Nx, Ny, Nz)), array_type(arch)(c), f, nothing, ()),)
+    plain, marking = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N), ntuple(_ -> zeros(arch, FT, Nx, Ny, Nz), N)
+    marks = zeros(arch, FT, Nx, Ny, max(Nz, N)) .+ 7
+    width = 4
+    sizes = (Val(width), Val(N + 1), Val(4))
+    Solvers.launch_columns_locally!((plain,), systems, grid, sizes...)
+    Solvers.launch_columns_locally!((marking,), systems, grid, sizes...; marks_of_zeros = marks)
+    right = fill(FT(7), Nx, Ny, max(Nz, N))
+    foreach(((i, j, k),) -> right[cld(i, width), j, 1:N] .= 1, (zeros_of_a..., zeros_of_c...))
+    return map(Array, plain) == map(Array, marking) && Array(marks) == right
+end
+
 # Zeros of both signs, numbers so small that products of them are subnormal or zero, large ones, and ordinary ones
 hostile_numbers(FT, n...) = [rand() < 0.15 ? rand(FT[0, -0.0, 1e-38, -1e-40, 3e-34, 1e30, -1]) : randn(FT) for _ in CartesianIndices(n)]
 
@@ -412,6 +510,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
             @test factorized_solve_reproduces_solve(arch, FT, 5, 6, 7; tridiagonal_direction)
+            makes_factors_level_by_level(arch, FT, 5, 6, 7; tridiagonal_direction)
         end
 
         for FT in float_types, tridiagonal_direction in (XDirection(), YDirection(), ZDirection())
@@ -433,6 +532,23 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         end
         @test local_sweep_reproduces_solve(arch, Float64, 9, 5, 11, 1; levels_per_block = 2)
         @test local_sweep_reproduces_solve(arch, Float32, 9, 5, 11, 2; coefficient_type = Float64)
+
+        @testset "Solves of marked columns" begin
+            Nx, Ny, Nz = 9, 5, 7
+            none() = falses(Nx, Ny, Nz + 1)
+            only_at(faces...) = (x = none(); foreach(face -> x[face...] = true, faces); x)
+            sparse() = rand(Nx, Ny, Nz + 1) .< 0.02
+            for FT in float_types
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (sparse(), sparse(), sparse()))
+                # the ground, the lid, the last column of a group, and the only one of the last group
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (only_at((2, 1, 1)), only_at((5, 3, Nz + 1)), only_at((4, 2, 3), (9, 5, 4)), none()))
+                @test marked_columns_are_solved(arch, FT, Nx, Ny, Nz, (.!none(), none()))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, (), ())
+                # the first and the last row, both beside the diagonal, and more arrays than levels
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 3, ((2, 1, 1), (9, 5, Nz-1)), ((5, 3, 4),))
+                @test zero_entries_are_marked(arch, FT, Nx, Ny, Nz, 8, (), ((6, 2, Nz-1),))
+            end
+        end
 
         # `K` is such that whole blocks of `D` levels are left for the arrays of the solution
         for FT in float_types, Nz in (10, 17, 40, 64, 99, 100, 101, 128, 137), num_rhs in (1, 4), in_place in (false, true), diagonal in (0, 4)
@@ -458,7 +574,7 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
 
     @testset "Levels of a partial solution in local memory" begin
         column_of(FT, Nz) = RectilinearGrid(CPU(), FT; size=Nz, z=(0, 1), topology=(Flat, Flat, Bounded))
-        levels(FT, Nz, fields, registers = 0) = Solvers.levels_in_local_memory(TestChip(), column_of(FT, Nz), 32, fields, registers)
+        levels(FT, Nz, fields, registers = 0; options...) = Solvers.levels_in_local_memory(TestChip(), column_of(FT, Nz), 32, fields, registers; options...)
         @test isnothing(Solvers.levels_in_local_memory(CPU(), column_of(Float32, 100), 32, 1))
 
         # 12 groups in place of 8, and 5 in place of 3
@@ -472,13 +588,17 @@ Solvers.groups_beside_each_other(::TestChip, width, bytes, registers = 0) =
         # 32 groups in place of 31 aren't worth it
         @test isnothing(levels(Float32, 10, 4))
 
-        for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200)
-            K = levels(FT, Nz, fields, registers)
+        # one group more, where it is a quarter more: 5 in place of 4 for five arrays, and nothing else than before for up to four
+        @test levels(Float32, 100, 5) == 67 && levels(Float32, 100, 5; one_more = true) == 51
+        @test all(levels(Float32, 100, fields, registers; one_more = true) === levels(Float32, 100, fields, registers) for fields in 1:4, registers in (0, 100, 168, 200))
+
+        for FT in (Float32, Float64), Nz in 2:200, fields in 1:5, registers in (0, 100, 168, 200), one_more in (false, true)
+            K = levels(FT, Nz, fields, registers; one_more)
             isnothing(K) && continue
             groups(numbers) = Solvers.groups_beside_each_other(TestChip(), 32, 32 * numbers * sizeof(FT), registers)
             @test 1 ≤ K < Nz - 1 && (Nz - 1 - K) % Solvers.levels_per_block_down(TestChip()) == 0
             @test groups(Nz + fields * K) ≥ 1.25groups(Nz + fields * Nz)
-            @test Nz + fields * K ≥ 0.55Nz * (1 + fields)
+            @test 20(Nz + fields * K) ≥ 11Nz * (1 + fields)      # (55 %, in whole numbers)
         end
     end
 end
