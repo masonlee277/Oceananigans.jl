@@ -69,7 +69,24 @@ function leaves(x, how)
     return x
 end
 
+# What returns from a function that is defined inside doesn't leave the calculation, however it is written
+function counts_functions_inside(x)
+    @counted @accuracy approximate begin
+        short(x) = (x > 3 && return x; -x)
+        typed(x)::Float64 = (x > 3 && return x; -x)
+        (with_parameter(x::T)::T) where T = (x > 3 && return x; -x)
+        open = OPEN_CALCULATIONS[]
+        total = short(x) + typed(x) + with_parameter(x)
+        still_open = OPEN_CALCULATIONS[]
+    end
+    return open, still_open
+end
+
 @testset "Calculations that end where the code leaves them" begin
+    for x in (1, 6)
+        OPEN_CALCULATIONS[] = 0
+        @test counts_functions_inside(x) == (1, 1) && OPEN_CALCULATIONS[] == 0
+    end
     for how in 0:3, x in (1, 6)
         OPEN_CALCULATIONS[] = 0
         leaves(x, how)

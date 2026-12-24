@@ -330,6 +330,9 @@ macro accuracy(name, calculation)
     return esc(calculation)
 end
 
+# `f(x)`, also with a return type or with parameters: what stands to the left of a short definition of a function
+is_signature(ex) = Meta.isexpr(ex, :call) || Meta.isexpr(ex, (:where, :(::))) && is_signature(first(ex.args))
+
 # A calculation also ends where the code leaves it. Otherwise what comes behind it in the same kernel would have its accuracy, like the next one
 # of kernels that are launched together. (`loop_is_outside`: whether `break` and `continue` leave the calculation, too)
 function end_before_leaving(ex, ends, loop_is_outside)
@@ -339,7 +342,7 @@ function end_before_leaving(ex, ends, loop_is_outside)
         return Expr(:block, :($result = $(isempty(ex.args) ? nothing : first(ex.args))), ends, :(return $result))
     elseif ex.head in (:break, :continue)
         return loop_is_outside ? Expr(:block, ends, ex) : ex
-    elseif ex.head in (:function, :->, :quote, :inert) || ex.head === :(=) && Meta.isexpr(first(ex.args), (:call, :where))
+    elseif ex.head in (:function, :->, :quote, :inert) || ex.head === :(=) && is_signature(first(ex.args))
         return ex       # what returns there doesn't leave the calculation
     end
     (ex.head in (:symbolicgoto, :symboliclabel) || ex.head === :macrocall && first(ex.args) === Symbol("@goto")) &&
