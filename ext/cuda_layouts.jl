@@ -357,25 +357,39 @@ const smallest_compressed_array = 2^24    # bytes
 # Listing `F126` in the environment variable `AEOLUS_INFRA_DISABLE` when Julia starts turns it off.
 function UT.compress_memory!(::CUDAGPU, x)
     isdefined(CUDA.CUDACore, :compress!) && !UT.switched_off("F126") || return nothing
-    compress_arrays!(x)
+    arrays = unique!(pointer, collect_large_arrays!(CuArray[], x))
+    isempty(arrays) && return nothing
+    moved = map(CUDA.CUDACore.compress!, arrays)
     CUDA.reclaim()      # else CUDA's pool keeps the memory that the arrays have left
+    say_what_moved(arrays[moved], arrays[.!moved])
     return nothing
 end
 
-compress_arrays!(x) = nothing
-compress_arrays!(x::Union{Tuple, NamedTuple}) = foreach(compress_arrays!, x)
-compress_arrays!(x::FD.Field) = compress_arrays!(x.data)
-compress_arrays!(x::SO.BatchedTridiagonalSolver) = compress_arrays!((x.t, x.factors))
-compress_arrays!(x::SO.TridiagonalFactors) = compress_arrays!((x.β, x.a))
-compress_arrays!(x::UT.CoWPointerSwapArray) = foreach(slot -> compress_arrays!(slot.data), x.pool.slots)     # both arrays that change places
+gigabytes(arrays) = round(sum(sizeof, arrays; init = 0) / 1e9; digits = 1)
 
-function compress_arrays!(x::AbstractArray)
+# What stays in plain memory is slower and not wrong, so nobody would notice it without these lines
+function say_what_moved(moved, left)
+    plain = round(CUDA.CUDACore.used_memory() / 1e9; digits = 1)
+    @info "$(length(moved)) arrays, $(gigabytes(moved)) GB, are in memory that the GPU compresses. All others, $plain GB, are in plain memory (`smooth_storage` names those that should move)"
+    isempty(left) && return nothing
+    reason = CUDA.CUDACore.supports_generic_compression() ? "there is no room for a second copy, or another array shares their memory" :
+                                                           "this GPU or its driver doesn't have such memory"
+    @warn "$(length(left)) arrays, $(gigabytes(left)) GB, should be in memory that the GPU compresses, and aren't: $reason. The results are the same, but steps take longer"
+    return nothing
+end
+
+# The arrays of `x` that are large enough, in a list
+collect_large_arrays!(arrays, x) = arrays
+collect_large_arrays!(arrays, x::Union{Tuple, NamedTuple}) = foldl(collect_large_arrays!, x; init = arrays)
+collect_large_arrays!(arrays, x::FD.Field) = collect_large_arrays!(arrays, x.data)
+collect_large_arrays!(arrays, x::SO.BatchedTridiagonalSolver) = collect_large_arrays!(arrays, (x.t, x.factors))
+collect_large_arrays!(arrays, x::SO.TridiagonalFactors) = collect_large_arrays!(arrays, (x.β, x.a))
+collect_large_arrays!(arrays, x::UT.CoWPointerSwapArray) =
+    foldl((found, slot) -> collect_large_arrays!(found, slot.data), x.pool.slots; init = arrays)     # both arrays that change places
+
+function collect_large_arrays!(arrays, x::AbstractArray)
     storage = hasproperty(x, :storage) ? x.storage : parent(x)
-    storage === x || compress_arrays!(storage)
-    return nothing
+    return storage === x ? arrays : collect_large_arrays!(arrays, storage)
 end
 
-function compress_arrays!(x::CuArray)
-    sizeof(x) < smallest_compressed_array || CUDA.CUDACore.compress!(x)
-    return nothing
-end
+collect_large_arrays!(arrays, x::CuArray) = sizeof(x) < smallest_compressed_array ? arrays : push!(arrays, x)
