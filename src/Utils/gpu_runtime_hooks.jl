@@ -379,6 +379,10 @@ Adapt.adapt_structure(to, x::CoWPointerSwapArray) = Adapt.adapt(to, x.active.dat
 @inline cow_parity(xs::Tuple) = cow_parity(first(xs)) || cow_parity(Base.tail(xs))
 @inline cow_parity(xs::NamedTuple) = cow_parity(values(xs))
 
+"Which of the buffers that `x` takes turns with is in use, by its number. 1 for an array that has only one."
+buffer_number(x::CoWPointerSwapArray) = findfirst(slot -> slot === x.active, x.pool.slots)
+buffer_number(x) = 1
+
 struct CoWSlotSnapshot
     arrays :: Vector{Tuple{CoWPointerSwapArray, BufferSlot, Bool}}
     slots :: Vector{Tuple{BufferSlot, Int}}
