@@ -13,6 +13,8 @@ mutable struct TimeStepWizard{FT, C, D}
     cell_diffusion_timescale :: D
 end
 
+TimeSteppers.may_write_fields(::TimeStepWizard) = false
+
 infinite_diffusion_timescale(args...) = Inf # its not very limiting
 
 Oceananigans.prognostic_state(::TimeStepWizard) = nothing

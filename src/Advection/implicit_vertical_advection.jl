@@ -25,6 +25,16 @@ using Oceananigans.Operators: Az, V⁻¹, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃ�
     return w * (1 - ifelse(α > td.cfl, td.cfl / α, one(α)))
 end
 
+# Can the implicit velocity at a face differ from zero, if the velocity there is at most `w` in either direction? The products
+# are those of `implicit_vertical_velocityᶜᶜᶠ`, and rounding keeps the order of two numbers, so a "no" is right for every smaller
+# velocity. It asks for the limit and not whether that velocity is zero, because an approximate division doesn't have to keep the order.
+# (`!(α <= cfl)`, so that NaN says "yes")
+@inline function may_be_implicitᶜᶜᶠ(i, j, k, grid, scheme, td, w)
+    Δt = _unwrap_for_gpu(td.Δt)
+    Δz⁻¹ = previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
+    return !(abs(w) * Δt * Δz⁻¹ <= td.cfl)
+end
+
 # Required for tracer consistency (we first advect the grid then we do the implicit solve)
 @inline previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid) = Δz⁻¹ᶜᶜᶠ(i, j, k, grid)
 @inline previous_Δz⁻¹ᶜᶜᶠ(i, j, k, grid::MutableGridOfSomeKind) =
