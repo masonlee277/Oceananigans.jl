@@ -26,7 +26,8 @@ using Oceananigans.Fields: Fields
 using Oceananigans.Grids: Center
 using Oceananigans.Operators: σ⁻¹ⁿ
 using Oceananigans.Units: Units
-using Oceananigans.Utils: @apply_regionally, ANYTHING, LineWords, AndSchedule, IterationInterval, OrSchedule, SpecifiedTimes, TimeInterval, WallTimeInterval,
+using Oceananigans.Utils: @apply_regionally, ANYTHING, LineWords, AndSchedule, ConsecutiveIterations, IterationInterval, OrSchedule, PrecedingIterations,
+                          SpecifiedTimes, TimeInterval, TimeOffset, WallTimeInterval,
                           AbstractTimeDiscretization,
                           AdaptiveVerticallyImplicitDiscretization,
                           EmptyLines,

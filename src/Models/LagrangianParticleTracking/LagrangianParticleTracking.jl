@@ -45,6 +45,10 @@ end
 
 @inline no_dynamics(args...) = nothing
 
+# (`dynamics` gets the model)
+TimeSteppers.may_write_fields(particles::LagrangianParticles) = TimeSteppers.may_write_fields(particles.dynamics)
+TimeSteppers.may_write_fields(::typeof(no_dynamics)) = false
+
 """
 $(SIGNATURES)
 
@@ -95,6 +99,7 @@ and boundary handling, so properties match the final particle positions.
 
 `dynamics` is a function of `(lagrangian_particles, model, Δt)` that is called once per time step,
 with the full time step `Δt`, prior to advecting particles. `parameters` can be accessed inside the `dynamics` function.
+It may write into the fields of `model`. If it only reads them, `Oceananigans.TimeSteppers.may_write_fields` says how to tell.
 
 Particle positions are advanced with the time-stepping scheme of the model; see `substep_lagrangian_particles!`.
 

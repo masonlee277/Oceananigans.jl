@@ -1,8 +1,10 @@
 include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Dates: DateTime, Second
+using InteractiveUtils: subtypes
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
+using Oceananigans.Models.LagrangianParticleTracking: DroguedParticleDynamics, LagrangianParticles
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
 using Oceananigans.TimeSteppers: LastStep, complete_fields!, continues!, fields_were_written!, finish_step!, left_something, may_write_fields, nothing_is_left!,
                                  only_steps_touch_fields, only_steps_write_fields, reads_only_clock, remembers_fields, tick!, update_state!
@@ -77,6 +79,20 @@ function writes_and_fails_after_step_3(sim)
     write_into_an_empty_cell!(sim)
     error("a callback that fails after it has written")
 end
+
+# A schedule that writes after step 2, and says no. The second one fails then
+function writes_and_says_no(model)
+    model.clock.iteration == 2 && write_into_an_empty_cell!(model)
+    return false
+end
+
+writes_and_fails(model) = (writes_and_says_no(model); model.clock.iteration == 2 && error("a schedule that fails after it has written"); false)
+
+struct ScheduleOfAUser <: Oceananigans.Utils.AbstractSchedule end
+(::ScheduleOfAUser)(model) = writes_and_says_no(model)
+
+only_asks(model) = model.clock.iteration % 2 == 0
+Oceananigans.TimeSteppers.may_write_fields(::typeof(only_asks)) = false
 
 # A model that computes `q` from `c` at the start of a step, or at the end of the last one, if somebody else could read it or change `c`
 mutable struct LeavingModel{A, G, K, F} <: AbstractModel{Nothing, A}
@@ -264,6 +280,54 @@ end
             time_step!(simulation)
         end
         @test right(model)
+    end
+
+    @testset "It forgets after a schedule that a user has written: $name" for (name, schedule) in
+            (("a function", writes_and_says_no), ("an object", ScheduleOfAUser()), ("one behind it", ConsecutiveIterations(ScheduleOfAUser())),
+             ("one of two", OrSchedule(IterationInterval(100), ScheduleOfAUser())))
+        model = RememberingModel()
+        simulation = Simulation(model, Δt = 1, stop_iteration = 4, verbose = false)
+        add_callback!(simulation, silent_message, schedule)
+        run!(simulation)
+        @test right(model)
+        @test model.forgotten == 6      # when the run begins, before the first step, and after each of 4 steps
+    end
+
+    @testset "It forgets after a schedule that writes and fails" begin
+        model = RememberingModel()
+        simulation = Simulation(model, Δt = 1, stop_iteration = 10, verbose = false)
+        add_callback!(simulation, silent_message, writes_and_fails)
+        only_steps_write_fields(model) do      # as in a `run!`
+            time_step!(simulation)
+            @test_throws ErrorException time_step!(simulation)
+            @test model.q[1, 1, 1] == 7
+            time_step!(simulation)
+        end
+        @test right(model)
+    end
+
+    @testset "It forgets nothing after a schedule that only reads" begin
+        times = SpecifiedTimes([1.5, 3.5])
+        for schedule in (IterationInterval(1), TimeInterval(1), times, WallTimeInterval(1), ConsecutiveIterations(TimeInterval(2)), TimeOffset(TimeInterval(2), -1),
+                         AndSchedule(IterationInterval(1), TimeInterval(2)), OrSchedule(IterationInterval(3), times), only_asks)
+            model = RememberingModel()
+            simulation = Simulation(model, Δt = 1, stop_iteration = 4, verbose = false)
+            add_callback!(simulation, silent_message, schedule)
+            run!(simulation)
+            @test right(model) && model.forgotten == 2      # when the run begins, and before the first step
+        end
+
+        # Whoever adds a schedule to this package says whether it writes
+        of_this_package = filter(T -> Base.moduleroot(parentmodule(T)) === Oceananigans, subtypes(Oceananigans.Utils.AbstractSchedule))
+        @test length(of_this_package) ≥ 13
+        @test all(T -> which(may_write_fields, (T,)) !== which(may_write_fields, (Any,)), of_this_package)
+    end
+
+    @testset "The dynamics of particles may write, unless they are of this package" begin
+        particles(; options...) = LagrangianParticles(; x = [0.5], y = [0.5], z = [0.5], options...)
+        @test !may_write_fields(particles())
+        @test !may_write_fields(particles(dynamics = DroguedParticleDynamics([0.5])))
+        @test may_write_fields(particles(dynamics = (particles, model, Δt) -> nothing))
     end
 
     @testset "A callback that runs after every step and may write is reported" begin

@@ -40,6 +40,7 @@ Adapt.adapt_structure(to, dbd::DroguedParticleDynamics) =
     DroguedParticleDynamics(adapt(to, dbd.depths))
 
 @inline (::DroguedParticleDynamics)(args...) = nothing
+TimeSteppers.may_write_fields(::DroguedParticleDynamics) = false
 
 # Sorting and removal reorder particle properties, but not the depths of drogued particles
 validate_reordering(dynamics, sorting, removal) = nothing

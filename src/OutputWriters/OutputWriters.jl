@@ -37,6 +37,7 @@ using Oceananigans.OrthogonalSphericalShellGrids: OrthogonalSphericalShellGrid,
                                                   CubedSphereConformalMapping,
                                                   ConformalConic
 using Oceananigans.Solvers: iteration
+using Oceananigans.TimeSteppers: TimeSteppers
 using Oceananigans.Utils: Utils, StaticStridesOffsetArray, TimeInterval, IterationInterval, WallTimeInterval, instantiate,
                           pretty_filesize, SIGNATURES, TYPEDSIGNATURES
 
@@ -65,6 +66,9 @@ include("output_grid_data.jl")
 include("netcdf_writer.jl")
 include("zarr_writer.jl")
 include("checkpointer.jl")
+
+# (as the schedules of `Utils`)
+TimeSteppers.may_write_fields(::Union{AveragedTimeInterval, AveragedSpecifiedTimes, FilteredTimeInterval, FileSizeLimit}) = false
 
 function written_names(filename)
     return jldopen(filename, "r") do file

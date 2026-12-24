@@ -217,10 +217,16 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation, Δt)
     return time_step!(sim)
 end
 
-# A schedule may read fields to find out
+# A schedule may read fields to find out, and one that a user has written may also write them
 function is_due(item, model)
-    reads_only_clock(item.schedule) || complete_fields!(model)
-    return item.schedule(model)
+    schedule = item.schedule
+    reads_only_clock(schedule) || complete_fields!(model)
+    may_write_fields(schedule) || return schedule(model)
+    try
+        return schedule(model)
+    finally      # also if it ends with an error
+        fields_were_written!(model)
+    end
 end
 
 runs_after_each_step(schedule) = false
