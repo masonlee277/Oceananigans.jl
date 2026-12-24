@@ -96,8 +96,9 @@ SO.tries_one_more_group(::CUDAGPU) = UT.switched_on("F140f")
 # not for the sweeps that mark columns. Listing `F167a` in `AEOLUS_INFRA_DISABLE` turns it off.
 SO.most_levels_per_block(::CUDAGPU, alone) = alone && CUDA.capability(CUDA.device()) == v"9.0" && !UT.switched_off("F167a") ? 8 : 4
 
-# An experiment: listing `F218` in `AEOLUS_INFRA_ENABLE` lets a warp have at most 56 loads on their way
-SO.most_open_loads(::CUDAGPU) = UT.switched_on("F218") && CUDA.capability(CUDA.device()) == v"9.0" ? 56 : nothing
+# An experiment: with `true`, listing `F218` in `AEOLUS_INFRA_ENABLE` lets a warp have at most 56 loads on their way
+may_limit_open_loads() = false
+SO.most_open_loads(::CUDAGPU) = may_limit_open_loads() && UT.switched_on("F218") && CUDA.capability(CUDA.device()) == v"9.0" ? 56 : nothing
 
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
 function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
@@ -676,7 +677,7 @@ const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTU
 # In a recorded step a launch waits only for those that it shares memory with, if one of both writes it. The others run
 # beside each other: when the last blocks of a launch leave room, the next one begins. Listing `F154` in the environment
 # variable `AEOLUS_INFRA_ENABLE` turns it on.
-needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154")
+needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154") && get(ENV, "HOLD_OFF_F154", "0") != "1"
 
 function record_cuda_graph(f)
     options = needed_edges_only() ? merge(CUDA_CAPTURE_OPTIONS, (; needed_edges = true)) : CUDA_CAPTURE_OPTIONS
