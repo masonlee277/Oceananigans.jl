@@ -94,6 +94,10 @@ struct ScheduleOfAUser <: Oceananigans.Utils.AbstractSchedule end
 only_asks(model) = model.clock.iteration % 2 == 0
 Oceananigans.TimeSteppers.may_write_fields(::typeof(only_asks)) = false
 
+# As a schedule or in a callback. That it doesn't write follows from this
+looks_at_the_clock(model_or_simulation) = true
+Oceananigans.TimeSteppers.reads_only_clock(::typeof(looks_at_the_clock)) = true
+
 # A model that computes `q` from `c` at the start of a step, or at the end of the last one, if somebody else could read it or change `c`
 mutable struct LeavingModel{A, G, K, F} <: AbstractModel{Nothing, A}
     architecture :: A
@@ -114,6 +118,10 @@ Oceananigans.fields(model::LeavingModel) = (; model.c, model.q)
 Oceananigans.prognostic_fields(model::LeavingModel) = (; model.c)
 Oceananigans.TimeSteppers.update_state!(model::LeavingModel, callbacks = []; kw...) = compute_q!(model)
 compute_q!(model) = (parent(model.q) .= 2 .* parent(model.c); nothing)
+
+# (what is missing couldn't be computed any more)
+Oceananigans.TimeSteppers.fields_were_written!(model::LeavingModel) =
+    left_something(model.last_step) && throw(ArgumentError("somebody wrote before what the last step has left was computed"))
 
 function Oceananigans.TimeSteppers.complete_fields!(model::LeavingModel)
     left_something(model.last_step) || return nothing
@@ -321,6 +329,34 @@ end
         of_this_package = filter(T -> Base.moduleroot(parentmodule(T)) === Oceananigans, subtypes(Oceananigans.Utils.AbstractSchedule))
         @test length(of_this_package) ≥ 13
         @test all(T -> which(may_write_fields, (T,)) !== which(may_write_fields, (Any,)), of_this_package)
+    end
+
+    @testset "It forgets in the steps that a schedule makes itself" begin
+        model, seen = RememberingModel(), Bool[]
+        function writes_and_steps(model)
+            model.clock.iteration == 2 || return false
+            write_into_an_empty_cell!(model)
+            time_step!(model, 1)
+            push!(seen, right(model))
+            return false
+        end
+        simulation = Simulation(model, Δt = 1, stop_iteration = 5, verbose = false)
+        add_callback!(simulation, silent_message, writes_and_steps)
+        run!(simulation)
+        @test seen == [true]
+        @test right(model)
+    end
+
+    @testset "Who reads only the clock doesn't write, and needn't wait for what a step has left" begin
+        for (func, schedule) in ((silent_message, looks_at_the_clock), (silent_message, AndSchedule(IterationInterval(2), looks_at_the_clock)),
+                                 (looks_at_the_clock, IterationInterval(1)))
+            @test !may_write_fields(func) && !may_write_fields(schedule)
+            model = LeavingModel()
+            simulation = Simulation(model, Δt = 1.0, stop_iteration = 6, verbose = false)
+            add_callback!(simulation, func, schedule)
+            run!(simulation)
+            @test complete(model) && interior(model.c) == c_after(6)
+        end
     end
 
     @testset "The dynamics of particles may write, unless they are of this package" begin

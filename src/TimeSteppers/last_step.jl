@@ -14,8 +14,8 @@ begins with it, because somebody may have written into a field since the last on
 [`only_steps_write_fields`](@ref) says that nobody has. There, as in a `run!`, it is called after each callback and each
 schedule for which [`may_write_fields`](@ref) is true, and after a restart from a checkpoint.
 
-Functions that are given to output writers and diagnostics must only read, and so must a schedule that is asked in the
-middle of a step, like that of a closure: nothing is forgotten after them. If such a function writes into a field all the
+Functions that are given to output writers and diagnostics must only read, and so must the `file_splitting` of an output
+writer and a schedule that is asked in the middle of a step, like that of a closure: nothing is forgotten after them. If such a function writes into a field all the
 same, the model goes on with what it remembers, and its results can be wrong without a message. A function of an output
 writer or a diagnostic that has to write calls `fields_were_written!(model)` when it has written, and the results are right.
 """
@@ -45,7 +45,7 @@ progress(simulation) = @info string("Iteration ", iteration(simulation))
 Oceananigans.TimeSteppers.may_write_fields(::typeof(progress)) = false
 ```
 """
-may_write_fields(func) = true
+may_write_fields(func) = !reads_only_clock(func)
 
 # The schedules of this package only read, but for those that ask another one, which can be a function of a user
 may_write_fields(::Union{IterationInterval, TimeInterval, SpecifiedTimes, WallTimeInterval}) = false

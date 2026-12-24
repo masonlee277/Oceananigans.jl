@@ -223,8 +223,8 @@ function is_due(item, model)
     reads_only_clock(schedule) || complete_fields!(model)
     may_write_fields(schedule) || return schedule(model)
     try
-        return schedule(model)
-    finally      # also if it ends with an error
+        return anybody_may_write_fields(() -> schedule(model))      # also if it makes time steps itself
+    finally      # a schedule that ends with an error may have written, too
         fields_were_written!(model)
     end
 end
