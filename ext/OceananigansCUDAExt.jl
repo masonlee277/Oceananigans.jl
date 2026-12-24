@@ -689,6 +689,13 @@ end
 
 UT.launch_graph(::CUDAGPU, exec::CUDA.CuGraphExec) = (CUDA.launch(exec); nothing)
 
+UT.launch_for_entries(launch::F, arch::CUDAGPU, entries::CuArray, group) where F = UT.launch_for_entries(launch, arch, entries => 1, group)
+
+function UT.launch_for_entries(launch::F, ::CUDAGPU, (entries, threads)::Pair{<:CuArray}, group) where F
+    isdefined(CUDA.CUDACore, :launch_for_entries) && UT.switched_on("F215") || return launch()
+    return CUDA.CUDACore.launch_for_entries(launch, entries, group ÷ threads)
+end
+
 #####
 ##### Opt-in CUDA kernel launch autotuner and replay
 #####

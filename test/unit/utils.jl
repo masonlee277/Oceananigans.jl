@@ -56,6 +56,30 @@ end
     @inbounds y[i, j, k] += Δτ * x[i, j, k]
 end
 
+@kernel function _visit_list!(visited, groups, list, entries)
+    n, group = @index(Global), @index(Group)
+    @inbounds groups[group] = 1
+    @inbounds n <= entries[1] && (visited[list[n]] += 1)
+end
+
+# the lengths of two lists that are visited by turns, as steps of two models
+function visit_lists!(cache, arch, grid, lists, lengths)
+    for (visited, groups, list, entries) in lists, n in lengths
+        foreach(a -> fill!(a, 0), (visited, groups))
+        fill!(entries, n)
+        execute_captured!(cache, arch, visited) do
+            launch!(arch, grid, KernelParameters(size(list), (0,)), _visit_list!, visited, groups, list, entries; entries)
+        end
+        @test Array(visited) == [i > length(list) - n for i in 1:length(list)]
+        if arch isa GPU
+            # All groups of 256 start but in a recorded graph, which the first two calls with a list don't launch
+            found, needed = sum(Array(groups)), max(1, cld(n, 256))
+            @test found == needed || (found == length(groups) && n != last(lengths))
+        end
+    end
+    return nothing
+end
+
 function run_graph_step!(cache, arch, grid, y, x, Δτ, substeps)
     execute_captured!(cache, arch, (y, x, Δτ, substeps)) do
         for _ in 1:substeps
@@ -1421,6 +1445,20 @@ end
             launch!(arch, grid, :xyz, _graph_axpy!, y_suspended_eager, x, Δτ₁)
         end
         @test length(suspended_cache) == (supports_graphs(arch) ? 1 : 0)
+
+        # Launches for the entries of a list, which is another length in each step. There is room for the graph of one of the two
+        # lists, so each graph has to make way for the other one, and such a graph can't be updated
+        withenv("AEOLUS_INFRA_ENABLE" => "F215") do
+            most, lengths = 1000, (300, 1000, 0, 700, 1)
+            on_device(a) = on_architecture(arch, collect(Int32, a))
+            new_list() = (on_device(zeros(most)), on_device(zeros(cld(most, 256))), on_device(most:-1:1), on_device([0]))
+            two_lists = (new_list(), new_list())
+            cache = GraphCache(1)
+            foreach(_ -> visit_lists!(cache, arch, grid, two_lists, lengths), 1:2)
+            visit_lists!(GraphCache(1), arch, grid, two_lists, lengths)      # as after a restart
+            @test isempty(cache.uncapturable) && length(cache) == (supports_graphs(arch) ? 1 : 0)
+        end
+
         if supports_graphs(arch)
             @test graph_replay_allocations(suspended_cache, arch, grid, y_suspended, x, Δτ₁, 2) == 0
             for _ in 1:2

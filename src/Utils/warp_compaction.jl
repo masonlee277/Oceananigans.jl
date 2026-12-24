@@ -100,3 +100,16 @@ a small group would keep together. They share the kernel's code: the warps of a 
 fetches serves the others.
 """
 list_workgroup_size(dev) = 256
+
+"""
+$(TYPEDSIGNATURES)
+
+Call `launch()`, which starts one kernel that visits a list, in workgroups of `group` threads and with enough of them for the
+longest possible list. When a recorded graph does it, only those workgroups start that the list needs then. `entries` is an
+array with the length of the list, or `array => n` if each entry is for `n` threads. With `nothing`, and where `arch` can't do
+that, all workgroups start.
+
+The kernel still has to compare with the length of the list. Listing `F215` in the environment variable `AEOLUS_INFRA_ENABLE`
+turns it on.
+"""
+launch_for_entries(launch::F, arch, entries, group) where F = launch()
