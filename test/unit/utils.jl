@@ -265,6 +265,12 @@ end
 
 @inline row_and_mask(n, mask, first_row) = (UInt32(first_row + n - 1), mask)
 
+# What a kernel leaves about each line of 32 cells of `w`
+@kernel function _leave_line_bounds!(words, w)
+    i, j, k = @index(Global, NTuple)
+    store_line_word!(words, Val(1), i, j, k, bounds_of_line((@inbounds(w[i, j, k]), 1)))
+end
+
 # The warps of a workgroup, one for each row, list themselves together. Lane `n` of row `j` has work if bit `n - 1` of `works[j]` is set
 @kernel function _test_list_warps_together_kernel!(list, count, works, ::Val{rows}) where rows
     i, j = @index(Global, NTuple)
@@ -1969,8 +1975,8 @@ end
         # Two launches with words of their own, one of them written
         grid = RectilinearGrid(size=(64, 3, 5), extent=(64, 3, 5))
         falls, winds = LineWords{2}(CPU(), grid), LineWords{1}(CPU(), grid)
-        for k in 1:6, j in 1:3, i in 1:64
-            store_line_word!(falls, Val(1), i, j, k, UInt32((i - 1) ÷ 32 + 10j + 100k))
+        for k in 1:6, j in 1:3, line in 1:2
+            falls.array[1, k, line, j] = UInt32(line - 1 + 10j + 100k)
         end
         @test line_word(falls, Val(1), 1, 2, 6) == line_word(falls, Val(1), 32, 2, 6) == 620
         @test line_word(falls, Val(1), 33, 2, 6) == line_word(falls, Val(1), 64, 2, 6) == 621
@@ -1980,6 +1986,10 @@ end
         # The first word as an array of its own, for a kernel that knows of no other
         first_word = view(falls.array, 1, :, :, :)
         @test first_word[6, 2, 2] == 621
+        # On a CPU no thread knows a whole line, so what it stores is "anything", for every cell that it has
+        store_line_word!(falls, Val(1), 40, 2, 6, 0x00000007)
+        @test line_word(falls, Val(1), 40, 2, 6) == typemax(UInt32)
+        @test line_word(falls, Val(1), 40, 2, 5) == 521
         Oceananigans.TimeSteppers.fields_were_written!(falls)
         @test all(==(typemax(UInt32)), falls.array)
     end
@@ -2011,6 +2021,23 @@ end
 
         for arch in archs
             if supports_warp_compaction(arch)
+                # A bound may be too large and never too small, in workgroups of every shape. Only where a warp has a whole line is it
+                # the smallest one that six bits can say; elsewhere, and in a line that is only partly used, it is "anything"
+                for (Nx, workgroup) in ((64, (32, 4, 1)), (64, (64, 2, 1)), (64, (8, 4, 1)), (64, (16, 2, 1)), (48, (32, 4, 1)))
+                    line_grid = RectilinearGrid(arch; size=(Nx, 8, 2), extent=(Nx, 8, 2))
+                    w = [Float32((37i + 11j + 5k) % 97) / 9 * (iseven((i - 1) ÷ 32 + j) ? 1 : 1f-2) for i in 1:Nx, j in 1:8, k in 1:2]
+                    w[32, 3, 1], w[Nx, 2, 2] = 99, NaN      # the last cell of a line is its largest, or no number
+                    words = LineWords{1}(arch, line_grid)
+                    fill!(words.array, 0)
+                    _leave_line_bounds!(device(arch), workgroup)(words, on_architecture(arch, w); ndrange=size(w))
+                    left = LineWords{1}(Array(words.array))
+                    bound(i, j, k) = line_bound(line_word(left, Val(1), i, j, k), Val(1))
+                    @test all(isnan(w[i, j, k]) ? bound(i, j, k) == Inf : bound(i, j, k) >= w[i, j, k] for i in 1:Nx, j in 1:8, k in 1:2)
+                    knows(i) = workgroup[1] % 32 == 0 && 32 * cld(i, 32) <= Nx
+                    smallest(i, j, k) = maximum(bound_code(w[l, j, k]) for l in (32 * ((i - 1) ÷ 32) + 1):min(Nx, 32 * cld(i, 32)))
+                    @test all(line_word(left, Val(1), i, j, k) & 0x3f == (knows(i) ? smallest(i, j, k) : 0x3f) for i in 1:Nx, j in 1:8, k in 1:2)
+                end
+
                 masks = on_architecture(arch, Vector{Tuple{UInt32, UInt32}}(undef, 3))
                 gpu_count = on_architecture(arch, zeros(Int32, 1))
                 kernel! = _test_warp_compact_kernel!(device(arch), (32, 3))

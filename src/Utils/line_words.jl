@@ -27,11 +27,11 @@ using Oceananigans.Utils: LineWords, line_word, store_line_word!
 
 grid = RectilinearGrid(size=(64, 2, 4), extent=(64, 2, 4))
 words = LineWords{2}(CPU(), grid)
-store_line_word!(words, Val(2), 33, 1, 3, 0x00000007)
-line_word(words, Val(2), 64, 1, 3), line_word(words, Val(1), 64, 1, 3) == typemax(UInt32)
+store_line_word!(words, Val(2), 33, 1, 3, 0x00000007)      # on a CPU nobody knows the whole line, so this says "anything"
+line_word(words, Val(2), 64, 1, 3)
 
 # output
-(0x00000007, true)
+0xffffffff
 ```
 """
 struct LineWords{N, A}
@@ -71,10 +71,15 @@ Return the `n`-th word of the line in which cell `i, j, k` lies.
 """
 $(TYPEDSIGNATURES)
 
-Store the `n`-th word of the line of cell `i, j, k`. All cells of the line call it with the same `word`, and the first one stores it.
+Store the `n`-th word of the line of cell `i, j, k`. All threads of a warp call it together, with a `word` that they have found
+together, as [`bounds_of_line`](@ref) does. That says something about the line only if the warp has all of its cells and no others
+(see [`warp_has_one_line`](@ref)). Where it doesn't, each thread stores "anything", so that no line keeps what it had before.
 """
 @inline function store_line_word!(words::LineWords, ::Val{n}, i, j, k, word) where n
-    (i - 1) & 31 == 0 && (@inbounds words.array[n, k, line_number(i), j] = word)
+    one_line = warp_has_one_line(i)
+    if !one_line | ((i - 1) & 31 == 0)
+        @inbounds words.array[n, k, line_number(i), j] = ifelse(one_line, word, ANYTHING)
+    end
     return nothing
 end
 

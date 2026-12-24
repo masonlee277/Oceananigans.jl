@@ -38,6 +38,18 @@ warp_ballot(true), warp_ballot(false)
 """
 $(TYPEDSIGNATURES)
 
+Return `true` if the threads of this warp compute the cells `32n + 1` to `32n + 32` of one row, in this order, one of which has the
+index `i`. In workgroups of another shape, in a warp that is only partly used, and on a CPU it is `false`: then a vote or a maximum
+over the warp says nothing about a line of 32 cells.
+"""
+@inline function warp_has_one_line(i)
+    cell = (i - 1) & 31
+    return (warp_ballot(cell == 0) == one(UInt32)) & (warp_ballot(cell == 31) == one(UInt32) << 31)
+end
+
+"""
+$(TYPEDSIGNATURES)
+
 Return `true` when the cells of a warp are computed together on `arch`, and `warp_maximum` finds the largest number among them.
 """
 supports_warp_maximum(arch) = false
