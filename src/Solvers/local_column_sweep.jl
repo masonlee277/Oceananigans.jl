@@ -111,9 +111,9 @@ levels_per_block_down(arch) = 8
 Up to which level the partial solutions of `fields` arrays with the same matrix stay in local memory, so that more groups of `width`
 columns run beside each other than with all of them there. `nothing` if there wouldn't be more.
 
-At least about two thirds of a column's numbers stay. In times of an H100 with 100 levels, sending a third away paid, with 12 in place
-of 8 groups for one array and 5 in place of 3 for four, and sending 45 % away lost some of it again: each of these numbers is stored to
-and loaded from global memory once more.
+About two thirds of a column's numbers stay, at least 55 % where only whole blocks can go, and there have to be a quarter more groups. In
+times of an H100 with 100 levels, sending a third away paid, with 12 in place of 8 groups for one array and 5 in place of 3 for four, and
+sending 45 % away lost some of it again: each of these numbers is stored to and loaded from global memory once more.
 """
 function levels_in_local_memory(arch, grid, width, fields, registers = 0)
     FT, Nz, D = eltype(grid), size(grid, 3), levels_per_block_down(arch)
@@ -122,14 +122,14 @@ function levels_in_local_memory(arch, grid, width, fields, registers = 0)
     groups_with_all = groups(all_numbers)
     isnothing(groups_with_all) && return nothing
     most = groups(cld(2all_numbers, 3))
-    most > groups_with_all || return nothing
+    4most ≥ 5groups_with_all || return nothing
     # whole blocks go away, so the sweep needs no other loop for what is left of one
-    return findfirst_level(K -> groups(Nz + fields * K) ≥ most, (Nz - 1 - D):-D:1)
-end
-
-function findfirst_level(fits, levels)
-    n = findfirst(fits, levels)
-    return isnothing(n) ? nothing : levels[n]
+    for K = (Nz - 1 - D):-D:1
+        numbers = Nz + fields * K
+        20numbers < 11all_numbers && break
+        groups(numbers) ≥ most && return K
+    end
+    return nothing
 end
 
 #####
@@ -485,13 +485,19 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = n
     return true
 end
 
-splits_scratch() = true
+"""
+    splits_scratch(arch)
+
+Whether column sweeps on `arch` may keep a part of their scratch in global memory, see [`levels_in_local_memory`](@ref). Only where
+that has been timed.
+"""
+splits_scratch(arch) = false
 
 # `slots`, or a split scratch if more groups run beside each other then. The finished kernel's registers have a say in that, too, so ask for
 # them. With more of them, fewer groups fit, and more levels can stay.
 function fastest_scratch(ϕ, systems, grid, width, slots; hints = (;), marks = nothing)
-    splits_scratch() || return slots
     arch = child_architecture(architecture(grid))
+    splits_scratch(arch) || return slots
     registers = 0
     while true
         K = levels_in_local_memory(arch, grid, width, slots - 1, registers)

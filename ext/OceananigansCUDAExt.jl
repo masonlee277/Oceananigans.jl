@@ -85,6 +85,10 @@ function SO.local_scratch_size(::CUDAGPU)
     return Int(CUDA.attribute(CUDA.device(), limit))
 end
 
+# Timed on compute capability 9.0 only
+SO.splits_scratch(::CUDAGPU) =
+    !UT.switched_off("F137") && (CUDA.capability(CUDA.device()) == v"9.0" || UT.switched_on("F137"))
+
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
 function SO.groups_beside_each_other(::CUDAGPU, width, bytes, registers=0)
     memory = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)) # all that a processor has
@@ -106,7 +110,8 @@ function UT.registers_of_kernel(loop!::Kernel{<:CUDABackend}, ndrange, launch_ar
         context = KernelAbstractions.convert_arg_with_state(device_backend, context, state)
         types = KernelAbstractions.converted_argument_types(context, arguments)
         range = something(ndrange, KernelAbstractions.static_ndrange(loop!))
-        covered = first(KernelAbstractions.expect_coverage(device_backend, mode, range, iterspace, false, Val(1)))
+        covered = KernelAbstractions.skip_bounds_check(device_backend) &&
+                  first(KernelAbstractions.expect_coverage(device_backend, mode, range, iterspace, false, Val(1)))
         kernel = KernelAbstractions.kernel_function_converted(device_backend, loop!.f, covered ? KernelAbstractions.without_bounds_check(types) : types,
                                                               types, context, arguments; KernelAbstractions.compiler_options(loop!)...)
         return Int(CUDA.registers(kernel.kern.kernel))

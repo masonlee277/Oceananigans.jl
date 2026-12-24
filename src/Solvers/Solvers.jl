@@ -70,9 +70,6 @@ function __init__()
     # but don't affect global FFTW configuration for other packages using FFTW
     # FFTW.set_num_threads(4threads)
     FFTW_NUM_THREADS[] = 4 * Threads.nthreads()
-
-    precompiling = ccall(:jl_generating_output, Cint, ()) != 0
-    !precompiling && switched_off("F137") && @eval splits_scratch() = false
 end
 
 end # module
