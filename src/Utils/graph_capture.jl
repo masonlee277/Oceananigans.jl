@@ -49,8 +49,9 @@ function record_graph(f, capture, is_capture_error)
 end
 
 # For each graph in which launches wait only for those that they need: how many operations and edges it has, and the
-# operations whose memory isn't known, which wait for all others
+# operations whose memory isn't known, which wait for all others. Only of the last graphs
 const GRAPH_REPORTS = Any[]
+report_graph!(report) = (length(GRAPH_REPORTS) >= 16 && popfirst!(GRAPH_REPORTS); push!(GRAPH_REPORTS, report); nothing)
 
 const GRAPH_CACHE_EPOCH = Threads.Atomic{Int}(0)
 const GRAPH_CAPTURE_SUSPENSION_DEPTH = Threads.Atomic{Int}(0)

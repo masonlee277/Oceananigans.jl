@@ -642,7 +642,7 @@ needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_e
 function record_cuda_graph(f)
     options = needed_edges_only() ? merge(CUDA_CAPTURE_OPTIONS, (; needed_edges = true)) : CUDA_CAPTURE_OPTIONS
     graph = UT.record_graph(f, body -> CUDA.capture(body; options..., throw_error = false), is_cuda_capture_error)
-    isnothing(graph) || !haskey(options, :needed_edges) || push!(UT.GRAPH_REPORTS, graph.report)
+    isnothing(graph) || !haskey(options, :needed_edges) || UT.report_graph!(graph.report)
     return graph
 end
 
