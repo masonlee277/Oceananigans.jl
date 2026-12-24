@@ -417,6 +417,23 @@ end
     @test CUDAExt.metric_view(dtbl, Val(2)) === dvec
 end
 
+@testset "Two arrays of a pair exchange their memory" begin
+    a, b = Float32[1, 2, 3], Float32[10, 20, 30]
+    u, u0 = Utils.cow_pair(a, b)
+    Utils.exchange_memory!(u, u0)
+    @test Utils.active_data(u) === b && Utils.active_data(u0) === a
+    @test u == [10, 20, 30] && u0 == [1, 2, 3]
+    @test u.active.refcount == u0.active.refcount == 1
+    # what the other one still needs isn't written to afterwards
+    Utils.cow_copy_parent!(u0, u)
+    u[1] = 5
+    @test u == [5, 20, 30] && u0 == [10, 20, 30]
+    # only the two of a pair can do this
+    other, _ = Utils.cow_pair(copy(a), copy(b))
+    @test !Utils.can_exchange_memory(u, other) && !Utils.can_exchange_memory(u, a)
+    @test_throws ArgumentError Utils.exchange_memory!(u, other)
+end
+
 @testset "CoWPointerSwapArray lifecycle, parity, and snapshot/restore" begin
     a = Float32[1, 2, 3, 4]
     b = Float32[10, 20, 30, 40]
