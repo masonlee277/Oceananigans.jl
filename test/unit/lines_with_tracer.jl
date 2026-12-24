@@ -357,9 +357,9 @@ for arch in archs, FT in (Float32,)
         end
     end
 
-    # Dry and wet blocks of 8 levels in any order, in columns that end inside of a block, at its end or at the end of a word of
+    # Dry and wet blocks of 8 levels in any order, in columns that end after each number of levels of a block, or at the end of a word of
     # bits. All bits above the last level have to be zero, or the counts are wrong
-    @testset "A column of $height levels [$(typeof(arch)), $FT]" for height in (4, 7, 8, 9, 16, 31, 32, 33, 40, 63, 64, 65, 100)
+    @testset "A column of $height levels [$(typeof(arch)), $FT]" for height in (4, 7, 8, 9, 10, 11, 13, 14, 16, 31, 32, 33, 40, 63, 64, 65, 98, 100, 103)
         column_grid = test_grid(arch, FT; Nz = height)
         for wet_blocks in (0.0, 0.2, 0.6, 1.0), wet_levels in (0.2, 1.0)
             values = [(i, j, k) => rand((1, -2, 1.0f-30, -0.0f0)) for line in 0:Nx÷L-1, j in 1:Ny for block in 0:(height - 1)÷8 if rand() < wet_blocks
@@ -375,7 +375,7 @@ for arch in archs, FT in (Float32,)
             with_rim(θ) = Array(view(parent(θ), 6:Nx+7, 6:Ny+7, 7:height+6))
             @test same(with_rim(s.bounds.limiter), with_rim(p.bounds.limiter))
 
-            @test all(isnan, Array(view(parent(s.bounds.limiter), :, :, [1:6; height+7:height+12])))      # and nothing above or below
+            @test all(isnan, Array(parent(s.bounds.limiter))[:, :, [1:6; height+7:height+12]])      # and nothing above or below
             occupied, reached = lines_by_definition(column_grid, c)
             @test unpacked(lines.occupied, height) == occupied && unpacked(lines.reached, height) == reached
             a = holds_something.(Array(interior(c)))
