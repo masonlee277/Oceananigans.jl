@@ -78,13 +78,26 @@ keep their scratch in global memory.
 """
 local_scratch_size(arch) = 0
 
-"""
-    levels_per_block(arch, fields)
+# The most levels that a sweep loads at a time. `alone`: it solves for one array and marks nothing. On a Tesla T4, 4 are faster than 2 or 8.
+most_levels_per_block(arch, alone) = 4
 
-How many levels a sweep up the columns loads at a time in a launch that solves for `fields` arrays. With more of them it waits
-less often for memory and needs more registers. On a Tesla T4, 4 are faster than 2 or 8.
+# How many loads a group of lanes can have on their way at the same time, `nothing` where nobody has measured it
+most_open_loads(arch) = nothing
+
 """
-levels_per_block(arch, fields) = 4
+    levels_per_block(arch, systems, grid; alone = false)
+
+How many levels a sweep of `systems` loads at a time: as many as `arch` can have on their way together, at most `most_levels_per_block`.
+With more than that a sweep stands still until the first loads are back, and then waits for the last ones: two waits in place of one.
+"""
+function levels_per_block(arch, systems, grid; alone = false)
+    most = most_levels_per_block(child_architecture(arch), alone)
+    limit = most_open_loads(child_architecture(arch))
+    isnothing(limit) && return most
+    loads = map(columns -> loads_per_level(arch, columns, grid), tuple_of_systems(systems))
+    any(isnothing, loads) && return most
+    return clamp(limit ÷ max(1, maximum(loads)), 1, most)
+end
 
 """
     column_scratch_width(arch, grid, slots, Nz=size(grid, 3))
@@ -290,6 +303,74 @@ end
 
 # The arguments of coefficients like `a`, with the levels `k₀` to `k₀ + N - 1` of what they read loaded
 @inline load_arguments(i, j, k₀, a, args, N) = args
+
+#####
+##### How many numbers do the rows load?
+#####
+
+# In the place of an array, it notes which of its numbers are read, and has the same `value` everywhere. So the rows of a system can be
+# computed where its arrays can't be read.
+struct NotedArray{T, D, X} <: AbstractArray{T, D}
+    array :: UInt
+    value :: T
+    axes :: X
+    reads :: Set{Tuple{UInt, Vararg{Int}}}
+end
+
+Base.axes(noted::NotedArray) = noted.axes
+Base.size(noted::NotedArray) = map(length, noted.axes)
+Base.getindex(noted::NotedArray{T, D}, index::Vararg{Integer, D}) where {T, D} = (push!(noted.reads, (noted.array, map(Int, index)...)); noted.value)
+
+struct NotesReads{V}
+    value :: V
+    reads :: Set{Tuple{UInt, Vararg{Int}}}
+end
+
+Adapt.adapt(to::NotesReads, field::AbstractField) = Adapt.adapt_structure(to, field)
+Adapt.adapt(to::NotesReads, sum::SumOfArrays{N}) where N = SumOfArrays{N}(map(array -> adapt(to, array), sum.arrays)...)
+
+# (ranges and other arrays without memory are read as they are)
+Adapt.adapt(to::NotesReads, array::AbstractArray{T, D}) where {T, D} =
+    isbits(array) && !Utils.holds_pointer(typeof(array)) ? array : NotedArray{T, D, typeof(axes(array))}(objectid(array), to.value(T), axes(array), to.reads)
+
+# It is asked for the levels that are used, and not for all that would be loaded: the compiler leaves out the others
+@inline Adapt.adapt(::LoadLevels{N}, noted::NotedArray{<:Any, 3}) where N = noted
+@inline load_spacings(::LoadLevels{N}, noted::NotedArray{<:Any, 1}) where N = noted
+
+"""
+    loads_per_level(arch, columns, grid)
+
+How many numbers a sweep of the systems `columns` loads for one level more, or `nothing` if that can't be found out. The rows are computed
+on the host for it, with arrays that only note what is read. Rows that read more or less for other values have no such number, so they are
+computed with ones, zeros, negative, tiny and huge numbers and with NaN. (If that misses a case, the sweep is slower and has the same bits.)
+"""
+function loads_per_level(arch, columns, grid)
+    size(grid, 3) > 3 || return nothing
+    on_device = Architectures.convert_to_device(child_architecture(arch), (columns, grid))
+    loads = map(value -> loads_with(value, on_device), (one, zero, T -> -one(T), floatmin, floatmax, T -> T(NaN)))
+    return allequal(loads) ? first(loads) : nothing
+end
+
+function loads_with(value, on_device)
+    reads = Set{Tuple{UInt, Vararg{Int}}}()
+    try
+        columns, grid = adapt(NotesReads(value, reads), on_device)
+        # (nobody may read memory of a GPU here)
+        return Utils.holds_pointer(typeof((columns, grid))) ? nothing : reads_of_one_row(reads, columns, grid)
+    catch # there is no such number, or the rows can't be computed with it
+        return nothing
+    end
+end
+
+function reads_of_one_row(reads, columns, grid)
+    _, state = first_row(1, 1, grid, columns)
+    empty!(reads)
+    next_rows(1, 1, 2, grid, columns, state, Val(1), Val(false))
+    one_level = length(reads)
+    empty!(reads)
+    next_rows(1, 1, 2, grid, columns, state, Val(2), Val(false))
+    return length(reads) - one_level
+end
 
 #####
 ##### The sweep
@@ -615,7 +696,8 @@ function solve_columns_locally!(ϕ::Tuple, systems, grid; hints = (;), marks = n
     isnothing(width) && return false
 
     all_marks = (; marks, marks_of_zeros, marks_of_doubts)
-    rows = Val(levels_per_block(child_architecture(arch), sum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ)))
+    alone = sum(ϕ -> ϕ isa Tuple ? length(ϕ) : 1, ϕ) == 1 && all(isnothing, all_marks)
+    rows = Val(levels_per_block(arch, systems, grid; alone))
     scratch = fastest_scratch(ϕ, systems, grid, width, slots, rows; hints, all_marks...)
     launch_columns_locally!(ϕ, systems, grid, Val(width), Val(scratch), rows; hints, all_marks...)
     return true
