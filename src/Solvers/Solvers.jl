@@ -9,7 +9,7 @@ export
 
 using Adapt: Adapt, adapt
 using FFTW: FFTW
-using KernelAbstractions: @kernel, @index, @localmem
+using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using KernelInterface: KernelInterface
 
 using Oceananigans.Architectures: Architectures, CPU, GPU, architecture, device, on_architecture
