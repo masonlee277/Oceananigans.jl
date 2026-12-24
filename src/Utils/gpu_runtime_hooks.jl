@@ -43,6 +43,19 @@ Each type with many such numbers says so with a method beside its definition. No
 keeps_its_numbers(T) = false
 
 """
+    KeptNumbers(values)
+
+Numbers that stay the same while a model runs, integers as well, for an argument of a kernel that has no type of its own to say so, or
+that changes otherwise. Nothing else goes in here, as a size would. They come back with `kept[]`.
+"""
+struct KeptNumbers{V}
+    values :: V
+end
+
+KeptNumbers(kept::KeptNumbers) = kept
+Base.getindex(kept::KeptNumbers) = kept.values
+
+"""
     abstract type DeviceRuntimeObject
 
 Supertype of objects through which a model controls its device, such as streams and contexts.

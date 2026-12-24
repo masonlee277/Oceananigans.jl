@@ -188,6 +188,7 @@ end
 # Parameters of a scheme have the same values in all launches, so kernels are compiled for them (where the compiler has the pass for it)
 @static if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :constant_numbers)
     CUDA.CUDACore.constant_numbers(T::Type) = UT.keeps_its_numbers(T)
+    CUDA.CUDACore.constant_integers(::Type{<:UT.KeptNumbers}) = true
 end
 
 # Page-locked host memory whose device pointer is also a valid host pointer, for MPI without CUDA support
