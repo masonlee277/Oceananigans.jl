@@ -13,14 +13,14 @@
 # (a GPU has an instruction for a first guess)
 @inline approximate_reciprocal(b::Float32) = 1 / b
 
+# Whether one correction of the chip's guess gives the nearest number, for each of the 2^23 mantissas. Only where that was tested
+@inline one_correction_is_enough() = false
+
 @inline function reciprocal(b::Float32)
     y = approximate_reciprocal(b)
     y = fma(fma(-b, y, 1f0), y, y)
-    return fma(fma(-b, y, 1f0), y, y)
+    return one_correction_is_enough() ? y : fma(fma(-b, y, 1f0), y, y)
 end
-
-# Whether two corrections of the chip's guess also give the nearest number for divisors whose 24 bits are all ones. Only where that was tested
-@inline corrects_all_ones() = false
 
 """
     reciprocal_is_exact(b, least = 2f0^-40)
@@ -30,7 +30,7 @@ infinities, zeros and negative numbers.
 """
 @inline function reciprocal_is_exact(b::Float32, least = 2f0^-40)
     bits, least = reinterpret(UInt32, b), reinterpret(UInt32, least)
-    return (bits - least < reinterpret(UInt32, 2f0^62) - least) & (corrects_all_ones() | (bits & 0x007fffff != 0x007fffff))
+    return (bits - least < reinterpret(UInt32, 2f0^62) - least) & (one_correction_is_enough() | (bits & 0x007fffff != 0x007fffff))
 end
 
 """
