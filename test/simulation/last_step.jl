@@ -201,8 +201,9 @@ end
         write_into_an_empty_cell!(model)
         state = deepcopy(prognostic_state(simulation))
         fields_were_written!(model)
+        update_state!(model)      # from here on the model remembers again which cells are empty, at the time of the state
         foreach(_ -> time_step!(simulation), 1:steps_in_between)
-        @test steps_in_between == 0 || right(model)
+        @test right(model) && any(model.empty)
         restore_prognostic_state!(simulation, state)
         @test model.q[1, 1, 1] == 7
         time_step!(simulation)
