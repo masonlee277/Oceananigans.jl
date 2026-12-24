@@ -4,7 +4,7 @@ using Dates: DateTime, Second
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
-using Oceananigans.TimeSteppers: LastStep, continues, fields_were_written!, finish_step!, may_write_fields, remembers_fields, tick!, update_state!
+using Oceananigans.TimeSteppers: LastStep, continues!, fields_were_written!, finish_step!, may_write_fields, remembers_fields, tick!, update_state!
 
 # A model that remembers: `q` is a copy of `c`, and a cell that held zero and will hold zero isn't written.
 # If anybody else writes such a cell of `q`, it stays wrong for ever, unless the model forgets what is empty
@@ -54,8 +54,9 @@ function Oceananigans.TimeSteppers.update_state!(model::RememberingModel, callba
 end
 
 function Oceananigans.TimeSteppers.time_step!(model::RememberingModel, Δt; callbacks = ())
-    continues(model.last_step, model.clock) || fields_were_written!(model)
+    continues!(model.last_step, model.clock) || fields_were_written!(model)
     update_state!(model)
+    Δt isa Number && isnan(Δt) && error("a step that ends in the middle")
     tick!(model.clock, Δt)
     finish_step!(model.last_step, model.clock)
     return nothing
@@ -81,16 +82,16 @@ end
     @testset "The clock at the end of the last step, time of type $(typeof(time))" for (time, Δt) in ((0.0, 1), (0f0, 1), (DateTime(2005, 8, 29), Second(1)))
         clock = Clock(; time)
         last_step = LastStep()
-        @test !continues(last_step, clock)
+        @test !continues!(last_step, clock)
         finish_step!(last_step, clock)
-        @test continues(last_step, clock)
-        clock.time += Δt
-        @test !continues(last_step, clock)
-        clock.time -= Δt
-        @test continues(last_step, clock)
-        clock.iteration += 1
-        @test !continues(last_step, clock)
-        @test !continues(nothing, clock)
+        @test continues!(last_step, clock)
+        @test !continues!(last_step, clock)      # the answer is given once, until the next step has ended
+        for change! in (() -> clock.time += Δt, () -> clock.iteration += 1)
+            finish_step!(last_step, clock)
+            change!()
+            @test !continues!(last_step, clock)
+        end
+        @test !continues!(nothing, clock)
         @test isnothing(finish_step!(nothing, clock))
     end
 
@@ -99,6 +100,17 @@ end
         foreach(_ -> time_step!(model, 1), 1:5)
         @test model.forgotten == 1
         @test right(model)
+    end
+
+    @testset "It forgets after a step that ended with an error" begin
+        model = RememberingModel()
+        foreach(_ -> time_step!(model, 1.0), 1:3)
+        @test_throws ErrorException time_step!(model, NaN)
+        @test model.forgotten == 1
+        time_step!(model, 1.0)
+        @test model.forgotten == 2
+        time_step!(model, 1.0)
+        @test model.forgotten == 2
     end
 
     @testset "This model notices nothing by itself" begin
