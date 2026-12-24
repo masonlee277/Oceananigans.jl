@@ -80,7 +80,7 @@ nothing and gets nothing. Without a book, `fields` comes back as it is. See [`Em
 
 @inline function leave_out_empty_lines(fields, lines::EmptyLines{E, m}, i, j, k) where {E, m}
     one_line = warp_has_one_line(i)
-    held = ifelse(one_line, line_word(lines.words, Val(m), i, j, k), ANYTHING)
+    held = ifelse(one_line, (@inbounds line_word(lines.words, Val(m), i, j, k)), ANYTHING)
     one_line || (@inbounds lines.words.array[m, k, line_number(i), j] = ANYTHING)
     changes_book = one_line & ((i - 1) % CELLS_IN_LINE == 0)
     arrays = values(NamedTuple{keys(E)}(fields))
