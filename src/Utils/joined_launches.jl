@@ -166,17 +166,17 @@ function join_launches(arch, grid, launches, unread)
 
     kernels = Tuple{map((loop!, layout) -> JoinedKernel{typeof(loop!.f), layout}, loops, layouts)...}
     f = JoinedKernels{kernels, accuracies, map(last, ranges), places}()
-    return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values)
+    return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values), first(worksizes)
 end
 
 function launches_joined!(arch, grid, launches, unread)
     joined = join_launches(arch, grid, launches, unread)
     isnothing(joined) && return false
-    loop!, values = joined
+    loop!, values, worksize = joined
     K = typeof(loop!.f)
     (@lock REFUSED_JOINS_LOCK K in REFUSED_JOINS) && return false
     try
-        loop!(values)
+        choose_group_rows(loop!, worksize, (values,), Returns(nothing))(values)
     catch err
         refused_to_join(arch, err) || rethrow()
         @debug "Launching the kernels one after the other" err
