@@ -38,6 +38,30 @@ warp_ballot(true), warp_ballot(false)
 """
 $(TYPEDSIGNATURES)
 
+Return `true` when the cells of a warp are computed together on `arch`, and `warp_maximum` finds the largest number among them.
+"""
+supports_warp_maximum(arch) = false
+
+"""
+$(TYPEDSIGNATURES)
+
+Return the largest `x` of the warp, or NaN if one is NaN. `x` must not be negative, and `-0.0` counts as zero. On CPU, returns `x`.
+On GPU, all 32 lanes of the warp must reach `warp_maximum` uniformly, as for [`warp_ballot`](@ref).
+
+```jldoctest
+using Oceananigans.Utils: warp_maximum
+
+warp_maximum(2.5)
+
+# output
+2.5
+```
+"""
+@inline warp_maximum(x) = x
+
+"""
+$(TYPEDSIGNATURES)
+
 Atomically add `n`, one by default, to `counter[1]` and return the new value.
 Other memory accesses are not ordered relative to the increment. A thread that uses the value to read what
 another one wrote before its increment, in the same launch, needs `@atomic` with the default ordering instead.
