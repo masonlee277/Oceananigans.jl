@@ -70,8 +70,9 @@ end
 @inline are_current(lines, field) = lines.owner.state === CURRENT && lines.owner.field === field
 @inline are_used(::Nothing, field) = false
 @inline are_used(lines, field) = lines.owner.state === USED && lines.owner.field === field
-@inline use_lines!(lines, ::Val{false}) = (lines.owner.state = USED; nothing)
-@inline use_lines!(lines, ::Val{true}) = forget_lines!(lines)
+# (Only if `F164` is on, for which somebody asks for used lines. Otherwise they would hold on to their field for nothing)
+use_lines!(lines, ::Val{false}) = Utils.switched_on("F164") ? (lines.owner.state = USED; nothing) : forget_lines!(lines)
+use_lines!(lines, ::Val{true}) = forget_lines!(lines)
 
 function TracerLines(grid)
     Nx, Ny, Nz = size(grid)

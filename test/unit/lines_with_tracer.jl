@@ -4,7 +4,7 @@ using Oceananigans.Advection: materialize_advection, batched_tracer_flux_diverge
                               BoundsPreservation, BoundsPreservingWENO, WENO, TracerLines, visit_lines,
                               launch_visits_or_batch!, split_by_lines, holds_something, LINE_LENGTH, limit_and_mark_lines!, limit_halo_cells!,
                               find_reached_lines!, lines_reached_by_any!, tracer_lines
-using Oceananigans.Utils: configure_kernel
+using Oceananigans.Utils: configure_kernel, switched_on
 using KernelAbstractions: KernelAbstractions
 using Adapt: Adapt
 using Oceananigans.BoundaryConditions: fill_bottom_and_top_halo!
@@ -212,7 +212,7 @@ for arch in archs, FT in (Float32,)
                 after_limiters()
                 visited = all(==(Advection.CURRENT), states())
                 batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = offsets)
-                @test all(==(visited ? Advection.USED : Advection.OLD), states())   # so the launch that visits lines was made, or wasn't
+                @test all(==(visited && switched_on("F164") ? Advection.USED : Advection.OLD), states())   # so the launch that visits lines was made, or wasn't
             end
         finally
             Advection.ZSTREAM_ON_EVERY_GRID[] = false
@@ -310,37 +310,43 @@ for arch in archs, FT in (Float32,)
     end
 
     @testset "The kernel behind the fluxes gets the lines of all tracers together [$(typeof(arch)), $FT]" begin
-        n = 3
-        schemes = ntuple(_ -> scheme_with_lines(grid), n)
-        all_lines = map(tracer_lines, schemes)
-        Gs = ntuple(_ -> CenterField(grid), n)
-        function fluxes!(cs, accumulate = Val(false); on_every_grid = true)
-            fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, cs))
-            Advection.ZSTREAM_ON_EVERY_GRID[] = on_every_grid
-            batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = wˢ, accumulate)
-            Advection.ZSTREAM_ON_EVERY_GRID[] = false
-        end
-        tracers, others = map(cs -> cs[1:n], rounds)
-        fluxes!(tracers)
-        together = lines_reached_by_any!(all_lines, tracers, grid)
-        reached = [last(lines_by_definition(grid, c)) for c in tracers]
-        @test unpacked(together) == reduce((a, b) -> a .| b, reached)
-        @test any(unpacked(together) .!= first(reached))
-        # Where no line is reached, everything that the kernel behind the fluxes could ask for is zero
-        dry = repeat(permutedims(.!unpacked(together), (2, 3, 1)), inner = (LINE_LENGTH, 1, 1))
-        @test any(dry) && all(iszero(Array(interior(f))[dry]) for f in (tracers..., Gs...))
+        withenv("AEOLUS_INFRA_ENABLE" => "F164") do
+            n = 3
+            schemes = ntuple(_ -> scheme_with_lines(grid), n)
+            all_lines = map(tracer_lines, schemes)
+            Gs = ntuple(_ -> CenterField(grid), n)
+            function fluxes!(cs, accumulate = Val(false); on_every_grid = true)
+                fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, cs))
+                Advection.ZSTREAM_ON_EVERY_GRID[] = on_every_grid
+                batched_tracer_flux_divergence!(Gs, grid, schemes, U, cs; density = ρ, vertical_velocity_offset = wˢ, accumulate)
+                Advection.ZSTREAM_ON_EVERY_GRID[] = false
+            end
+            tracers, others = map(cs -> cs[1:n], rounds)
+            fluxes!(tracers)
+            together = lines_reached_by_any!(all_lines, tracers, grid)
+            reached = [last(lines_by_definition(grid, c)) for c in tracers]
+            @test unpacked(together) == reduce((a, b) -> a .| b, reached)
+            @test any(unpacked(together) .!= first(reached))
+            # Where no line is reached, everything that the kernel behind the fluxes could ask for is zero
+            dry = repeat(permutedims(.!unpacked(together), (2, 3, 1)), inner = (LINE_LENGTH, 1, 1))
+            @test any(dry) && all(iszero(Array(interior(f))[dry]) for f in (tracers..., Gs...))
 
-        @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # they are given away once
-        fluxes!(tracers)
-        @test isnothing(lines_reached_by_any!(all_lines, others, grid))               # these are other fields
-        fluxes!(tracers, Val(true))
-        @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # something else is in the tendencies
-        fluxes!(tracers; on_every_grid = false)
-        @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # the fluxes didn't use them
-        fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, tracers))
-        @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # there are no fluxes yet
-        fluxes!(tracers)
-        @test isnothing(lines_reached_by_any!((all_lines[1], nothing), tracers[1:2], grid))  # one of them has no lines
+            @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # they are given away once
+            fluxes!(tracers)
+            @test isnothing(lines_reached_by_any!(all_lines, others, grid))               # these are other fields
+            fluxes!(tracers, Val(true))
+            @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # something else is in the tendencies
+            fluxes!(tracers; on_every_grid = false)
+            @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # the fluxes didn't use them
+            fill_bottom_and_top_halo!(compute_bounds_preserving_limiters!(schemes, grid, tracers))
+            @test isnothing(lines_reached_by_any!(all_lines, tracers, grid))              # there are no fluxes yet
+            fluxes!(tracers)
+            @test isnothing(lines_reached_by_any!((all_lines[1], nothing), tracers[1:2], grid))  # one of them has no lines
+        end
+        # Without the switch, lines that were used don't hold on to their field
+        s, c = scheme_with_lines(grid), first(cs)
+        tendencies_of_a_model((s,), ((c,),))
+        @test isnothing(s.bounds.lines.owner.field)
     end
 
     @testset "Tracers with and without lines don't share a batch [$(typeof(arch)), $FT]" begin
