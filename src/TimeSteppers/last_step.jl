@@ -47,9 +47,10 @@ may_write_fields(func) = true
     LastStep()
 
 The clock at the end of the last time step. A model that remembers something about its fields asks with
-`continues(last_step, clock)` at the start of a step whether it goes on from there, and calls
-[`fields_were_written!`](@ref) if it doesn't: before the first step, and after a restart. The clock is kept as
-its hash, so that this has the same type for each kind of time.
+`continues!(last_step, clock)` at the start of a step whether it goes on from there, and calls
+[`fields_were_written!`](@ref) if it doesn't: before the first step, and after a restart. The answer is given once:
+until `finish_step!(last_step, clock)` at the end of the step, no step goes on from there. So a step that ended with
+an error isn't one to go on from. The clock is kept as its hash, so that this has the same type for each kind of time.
 """
 mutable struct LastStep
     clock :: UInt
@@ -58,9 +59,14 @@ end
 LastStep() = LastStep(0)
 
 hash_of(clock) = hash((clock.time, clock.iteration))
-continues(last_step::LastStep, clock) = last_step.clock == hash_of(clock)
 finish_step!(last_step::LastStep, clock) = (last_step.clock = hash_of(clock); nothing)
 
+function continues!(last_step::LastStep, clock)
+    goes_on = last_step.clock == hash_of(clock)
+    last_step.clock = 0
+    return goes_on
+end
+
 # Without a record, no step is known to go on from the last one
-continues(::Nothing, clock) = false
+continues!(::Nothing, clock) = false
 finish_step!(::Nothing, clock) = nothing
