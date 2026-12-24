@@ -48,6 +48,10 @@ end
     return h, Utils.exact_quotient(c, β, β⁻¹), !Utils.reciprocal_is_exact(β)
 end
 
+# An entry beside the diagonal can be a zero whose sign comes from what the march leaves out. Its product is a zero, too, and
+# subtracting that changes something only if it is subtracted from -0: that stays -0 or becomes +0. From +0 it's +0 with both signs
+@inline zero_sign_matters(entry, x) = iszero(entry) & (reinterpret(Unsigned, x) == reinterpret(Unsigned, -zero(x)))
+
 # A matrix without a right-hand side, whose rows are asked for one level ahead of it
 struct NoRightHandSide end
 @inline get_coefficient(i, j, k, grid, ::NoRightHandSide, p, ::ZDirection, args...) = nothing
@@ -71,11 +75,12 @@ with_right_hand_side(columns::TridiagonalColumns, f) = TridiagonalColumns(column
 
 @inline no_divisors(i, j, k, grid) = ()
 
-# Do the simpler systems of the march differ from the ones that are meant at face `k`? An entry beside the diagonal that is zero also counts: its
-# sign may come from what the march leaves out, and can decide the sign of a zero in the solution
+# Do the simpler systems of the march differ from the ones that are meant at face `k`?
 @inline never_differs(i, j, k, grid) = false
-@inline beside_diagonal_is_zero(::typeof(never_differs), rows) = false
-@inline beside_diagonal_is_zero(differs, rows) = any_of(map(r -> (Base.@_inline_meta; iszero(row(r)[1]) | iszero(row(r)[3])), rows))
+@inline any_zero_sign_matters(::typeof(never_differs), entries, x) = false
+@inline any_zero_sign_matters(differs, entries, x) = any_of(map(zero_sign_matters, entries, x))
+@inline entries_above(rows) = map(r -> row(r)[1], rows)      # of the row below: `rows` are the ones above it
+@inline entries_below(rows) = map(r -> row(r)[3], rows)
 
 # Store a finished level and its quotients, and return whether the solution is outside of the interval
 @inline function finish_level!(i, j, k, ϕ, quotients, divisors, x, limit)
@@ -128,7 +133,7 @@ end
     t = map((next, β) -> row(next)[1] / β, next, β)
     levels = fill_levels(h, t, Val(W + 1))
     open = 1
-    failed = differs(i, j, 1, grid, question...) | differs(i, j, 2, grid, question...) | beside_diagonal_is_zero(differs, next)
+    failed = differs(i, j, 1, grid, question...) | differs(i, j, 2, grid, question...) | any_zero_sign_matters(differs, entries_above(next), h)
 
     # The row of level `k + 1` is made with level `k`, so that both quotients by a pivot stand beside each other. All loads of a round
     # are in front: what the divisors read, too, because they are checked in every round
@@ -138,8 +143,9 @@ end
         failed |= differs(i, j, k + 1, grid, question...)
         above = next_row(i, j, k + 1, grid, matrices, map(last, next), Val(false))
         done = eliminate_rows(next, f, h, t, above)
-        failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | beside_diagonal_is_zero(differs, above)
+        failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | any_zero_sign_matters(differs, entries_below(next), f)
         h, t, next = map(d -> d[1], done), map(d -> d[2], done), above
+        failed |= any_zero_sign_matters(differs, entries_above(next), h)
         levels = push_level(levels, h, t)
         if k > W
             open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
@@ -153,9 +159,10 @@ end
     tops = map((system, f, ϕ) -> (Base.@_inline_meta; with_right_hand_side(system, top_right_hand_side(i, j, N, f, ϕ))), systems, rhs, ϕ)
     above = next_row(i, j, N, grid, tops, map(last, next), Val(true))
     done = eliminate_rows(next, f, h, t, above)
-    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | beside_diagonal_is_zero(differs, above)
+    failed |= any_inexact(b) | any_of(map(d -> d[3], done)) | any_zero_sign_matters(differs, entries_below(next), f)
     failed |= differs(i, j, N, grid, question...) | differs(i, j, N + 1, grid, question...)
     h, t = map(d -> d[1], done), map(d -> d[2], done)
+    failed |= any_zero_sign_matters(differs, entries_above(above), h) | any_zero_sign_matters(differs, entries_below(above), map(r -> row(r)[4], above))
     levels = push_level(levels, h, t)
     open, outside = finish_or_store_level!(i, j, k - W, open, grid, ϕ, ratios, quotients, divisors, arguments, b, levels, limit, Val(W))
     failed |= outside

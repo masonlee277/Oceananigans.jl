@@ -25,15 +25,16 @@ function other_numbers_of_march(arch; Nz = 40, coupling, window = 4, limit = 2^1
     Nx, Ny = 32, 8
     rng, on_arch = Xoshiro(Nz + window), array_type(arch)
     grid = RectilinearGrid(arch, Float32; size=(Nx, Ny, Nz), extent=(1, 1, 1))
-    entries(least) = [rand(rng) < 0.05 ? -least : -coupling * rand(rng, Float32) for i = 1:Nx, j = 1:Ny, k = 1:Nz]
+    entries() = [rand(rng) < 0.05 ? -0f0 : -coupling * rand(rng, Float32) for i = 1:Nx, j = 1:Ny, k = 1:Nz]
 
     marks = fill(false, Nx, Ny, Nz + 1)
     foreach(n -> marks[rand(rng, 1:Nx), rand(rng, 1:Ny), rand(rng, 2:Nz)] = true, 1:marked)
-    simpler_a, c = entries(marked > 0 ? 0.01f0 : 0f0), entries(marked > 0 ? 0.01f0 : 0f0)
-    a = [simpler_a[i, j, k] - 0.3f0 * marks[i, j, k + 1] for i = 1:Nx, j = 1:Ny, k = 1:Nz]
+    simpler_a, c = entries(), entries()
+    # Zeros can have another sign in the matrix that is meant, also where nothing is marked
+    a = [marks[i, j, k + 1] ? simpler_a[i, j, k] - 0.3f0 : iszero(simpler_a[i, j, k]) ? rand(rng, (0f0, -0f0)) : simpler_a[i, j, k] for i = 1:Nx, j = 1:Ny, k = 1:Nz]
     diagonal(a) = [1 - (k > 1 ? a[i, j, k-1] : 0f0) - (k < Nz ? c[i, j, k] : 0f0) for i = 1:Nx, j = 1:Ny, k = 1:Nz]
 
-    fs = ntuple(_ -> 30 * randn(rng, Float32, Nx, Ny, Nz + 1), 2)
+    fs = ntuple(_ -> [rand(rng) < 0.2 ? rand(rng, (0f0, -0f0)) : 30 * randn(rng, Float32) for i = 1:Nx, j = 1:Ny, k = 1:(Nz + 1)], 2)
     foreach(n -> fs[1][rand(rng, 1:Nx), rand(rng, 1:Ny), rand(rng, 1:Nz)] = rand(rng, (NaN32, Inf32, 1f6)), 1:bad)
     ρ = rand(rng, Float32, Nx, Ny, Nz) .+ 0.5f0
     nans() = on_arch(fill(NaN32, Nx, Ny, Nz + 1))
