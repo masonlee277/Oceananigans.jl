@@ -4,6 +4,7 @@ using Oceananigans.BoundaryConditions: DistributedFillHalo, FieldBoundaryConditi
                                        tupled_fill_halo_regions!, needs_halo_fill_args
 using Oceananigans.Utils: foreach_element
 using LinearAlgebra: LinearAlgebra
+using KernelAbstractions: @index, @kernel
 
 const FieldTuple = Tuple{Field, Vararg{Field}}
 const NamedFieldTuple = NamedTuple{S, <:FieldTuple} where S
@@ -94,6 +95,39 @@ end
     foreach_element(fill_bottom_and_top_halo_group!, groups, args...; kwargs...)
     foreach_element(fill_bottom_and_top_halo!, individual_fields, args...; kwargs...)
     return nothing
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Write NaN into the halos in x and y of `fields`, which nobody fills for now. Whoever reads them then gets NaN, and not values of some
+earlier time. The fields have to share their grid and location. With `only_rim = true`, only into the cells beside the interior, which
+[`horizontally_extended_interior_kernel_parameters`](@ref Oceananigans.Grids.horizontally_extended_interior_kernel_parameters) computes,
+and not into the lowest and highest faces: some fields are never written there, so nobody would bring their values back.
+"""
+function forget_halo_regions!(fields::Tuple; only_rim = false)
+    isempty(fields) && return nothing
+    grid = first(fields).grid
+    x, y, z = axes(first(fields).data)
+    all(field -> axes(field.data) == (x, y, z), fields) || throw(ArgumentError("these fields have halos of different shapes"))
+    Nx, Ny, _ = size(grid)
+    if only_rim
+        at_faces = location(first(fields), 3) === Face && topology(grid, 3) !== Periodic
+        x, y, z = intersect(x, 0:Nx+1), intersect(y, 0:Ny+1), (at_faces ? 2 : 1):size(grid, 3)
+    end
+    for sides in ((first(x):0, y, z), (Nx+1:last(x), y, z), (1:Nx, first(y):0, z), (1:Nx, Ny+1:last(y), z))
+        all(!isempty, sides) && launch!(architecture(grid), grid, KernelParameters(sides...), _forget!, fields)
+    end
+    return nothing
+end
+
+forget_halo_regions!(::Tuple{}; only_rim = false) = nothing
+
+@kernel function _forget!(fields)
+    i, j, k = @index(Global, NTuple)
+    foreach_element(fields) do field
+        @inbounds field[i, j, k] = convert(eltype(field), NaN)
+    end
 end
 
 #####

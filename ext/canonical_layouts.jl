@@ -104,12 +104,21 @@ const PitchedOrBlockedParent{T, S} = Union{AlignedPitchedParent3D{T, S}, ColumnB
 
 @inline function BC.periodic_fill_width(::CUDAGPU, data::AbstractOffsetArray{T, 3}, N, H) where T
     fills_whole_sectors() && canonical_arrays_enabled() || return H
+    storage = UT.active_data(parent(data))
+    before, padding = row_padding(storage)
+    whole(unit) = cld(H, unit) * unit
+    fits(unit) = (before + H) % unit == 0 && N % unit == 0 && whole(unit) <= min(N, H + padding)
+    block = width_of_blocks(storage)
+    block > 1 && fits(block) && return whole(block)
     sector = sector_length(T)
-    before, padding = row_padding(UT.active_data(parent(data)))
-    whole_sectors = cld(H, sector) * sector
-    ends_at_sectors = (before + H) % sector == 0 && N % sector == 0
-    return ends_at_sectors && whole_sectors <= min(N, H + padding) ? whole_sectors : H
+    return fits(sector) ? whole(sector) : H
 end
+
+# The halos of an array in blocks lie in blocks of their own. A fill that stores all of such a block needs no line that is in memory
+# already, and in memory that the GPU compresses a line that is stored in parts is slow. Listing `F155c` in the environment
+# variable `AEOLUS_INFRA_DISABLE` when Julia starts leaves it at sectors.
+@inline width_of_blocks(parent) = 1
+@inline width_of_blocks(::ColumnBlockedParent3D{T, W}) where {T, W} = UT.switched_off("F155c") ? 1 : W
 
 #####
 ##### Constant memory
