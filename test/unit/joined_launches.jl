@@ -216,6 +216,12 @@ end
             # launches that can't be one: other sizes, and other dimensions
             in_two_sizes = ((:xyz, _double!, b, a), ((40, 12, 5), _add_neighbor!, (; c), b, 0))
             @test together(in_two_sizes...) == one_after_the_other(in_two_sizes...)
+            # only a report shows which launches stayed apart
+            @test Utils.join_launches(arch, grid, in_two_sizes, ()) == "they are for other cells"
+            @test Utils.note_join(independent, "") && !Utils.note_join(in_two_sizes, "they are for other cells")
+            report = sprint(Utils.report_joins)
+            @test occursin(r"^\d+ of \d+ kinds of launches that asked for it are joined", report)
+            @test occursin("NOT joined: _double! + _add_neighbor!: they are for other cells\n", report)
             # each cell needs what its neighbor has just stored
             dependent = ((:xyz, _double!, b, a), (:xyz, _add_neighbor!, (; c), b, 1))
             @test together(dependent...) == one_after_the_other(dependent...)
