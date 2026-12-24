@@ -1,10 +1,10 @@
 using Dates: Dates, AbstractTime
 using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
-using Oceananigans.Diagnostics: default_nan_checker
+using Oceananigans.Diagnostics: NaNChecker, default_nan_checker
 using Oceananigans.DistributedComputations: Distributed, all_reduce
 using Oceananigans.OutputWriters: JLD2Writer, NetCDFWriter, ZarrWriter, write_output!
 using Oceananigans.Solvers: iteration
-using Oceananigans.TimeSteppers: reset!
+using Oceananigans.TimeSteppers: fields_were_written!, reset!
 using Oceananigans.Utils: period_to_seconds, prettytime
 
 default_progress(simulation) = nothing
@@ -337,6 +337,10 @@ function wall_time_limit_exceeded(sim)
     return nothing
 end
 
+# These run after each step or often, and only read
+TimeSteppers.may_write_fields(::Union{typeof(stop_iteration_exceeded), typeof(stop_time_exceeded),
+                                      typeof(wall_time_limit_exceeded), NaNChecker}) = false
+
 #####
 ##### Writing output and checkpointing
 #####
@@ -359,6 +363,7 @@ end
 
 function Oceananigans.restore_prognostic_state!(restored::Simulation, from)
     restore_prognostic_state!(restored.model, from.model)
+    fields_were_written!(restored.model)
     restore_prognostic_state!(restored.diagnostics, from.diagnostics)
     restore_prognostic_state!(restored.output_writers, from.output_writers)
 

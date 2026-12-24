@@ -5,7 +5,7 @@ using Oceananigans.Diagnostics: nan_detected, reset_nan_checker!
 using Oceananigans.DistributedComputations: all_reduce, check_field_tags
 using Oceananigans.Fields: set!
 using Oceananigans.OutputWriters: WindowedTimeAverage, TimeFilteredOutput, TimeDerivative, checkpoint_path, load_checkpoint_state
-using Oceananigans.TimeSteppers: time_step!, update_state!, unit_time, next_time
+using Oceananigans.TimeSteppers: fields_were_written!, may_write_fields, next_time, time_step!, unit_time, update_state!
 using Oceananigans.Utils: PrecedingIterations, schedule_aligned_time_step
 
 # Simulations are for running
@@ -250,7 +250,10 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
     end
 
     for callback in values(sim.callbacks)
-        callback.callsite isa TimeStepCallsite && callback.schedule(sim.model) && callback(sim)
+        if callback.callsite isa TimeStepCallsite && callback.schedule(sim.model)
+            callback(sim)
+            may_write_fields(callback) && fields_were_written!(sim.model)
+        end
     end
 
     for writer in values(sim.output_writers)
@@ -341,6 +344,7 @@ function Oceananigans.initialize!(sim::Simulation)
 
     model = sim.model
     check_field_tags(architecture(model))
+    fields_were_written!(model)      # by whoever prepared this run
 
     # Only initialize for fresh simulations, not after restoring from a checkpoint.
     if model.clock.iteration == 0
