@@ -74,8 +74,8 @@ function visit_lists!(cache, arch, grid, lists, lengths; collect_garbage = false
         @test Array(visited) == [i > length(list) - n for i in 1:length(list)]
         if arch isa GPU
             # All groups of 256 start but in a recorded graph, which the first two calls with a list don't launch
-            found, needed = sum(Array(groups)), max(1, cld(n, 256))
-            @test found == needed || (found == length(groups) && n != last(lengths))
+            found, needed, all_groups = sum(Array(groups)), max(1, cld(n, 256)), cld(length(list), 256)
+            @test found == needed || (found == all_groups && n != last(lengths))
         end
     end
     return nothing
@@ -1452,7 +1452,7 @@ end
         withenv("AEOLUS_INFRA_ENABLE" => "F215") do
             most, lengths = 1000, (300, 1000, 0, 700, 1)
             on_device(a) = on_architecture(arch, collect(Int32, a))
-            new_list() = (on_device(zeros(most)), on_device(zeros(cld(most, 256))), on_device(most:-1:1), on_device([0]))
+            new_list() = (on_device(zeros(most)), on_device(zeros(most)), on_device(most:-1:1), on_device([0]))      # (a CPU has more groups)
             two_lists = (new_list(), new_list())
             cache = GraphCache(1)
             foreach(_ -> visit_lists!(cache, arch, grid, two_lists, lengths), 1:2)
