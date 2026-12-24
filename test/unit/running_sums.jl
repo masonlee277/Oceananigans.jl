@@ -2,7 +2,7 @@ include(joinpath(@__DIR__, "..", "setup", "dependencies_for_runtests.jl"))
 
 using Adapt: adapt
 using KernelAbstractions: @index, @kernel
-using Oceananigans.Utils: RunningSum, StoredBeside, SummedWhenReplaced, SumOfArrays, latest, replacing, total
+using Oceananigans.Utils: DifferenceOfArrays, RunningSum, StoredBeside, SummedWhenReplaced, SumOfArrays, latest, replacing, total
 
 # A kernel as it is written for one array that it replaces, with a neighbor in another one
 @kernel function _replace!(a, b, factor)
@@ -52,5 +52,21 @@ end
             @test Array(interior(found)) == Array(interior(sum))
             @test Array(interior(latest(running, rounds))) == Array(interior(value))
         end
+    end
+end
+
+@testset "A loop starts from a difference that nobody stores" begin
+    @test eltype(DifferenceOfArrays(zeros(Float32, 2), zeros(2))) == Float64
+    for arch in archs, FT in (Float32, Float64)
+        grid = RectilinearGrid(arch, FT; size = (40, 12, 6), extent = (1, 1, 1))
+        a, b, neighbor, stored, first, sum = (CenterField(grid) for _ in 1:6)
+        set!(a, (x, y, z) -> sinpi(7x) + y * z / 3); set!(b, (x, y, z) -> cospi(3x) * z); set!(neighbor, (x, y, z) -> x - y)
+        fill_halo_regions!(neighbor)
+        launch!(arch, grid, :xyz, _copy!, stored, DifferenceOfArrays(a, b))
+        @test Array(interior(stored)) == Array(interior(a)) .- Array(interior(b))
+        fill!(parent(first), NaN)
+        launch!(arch, grid, :xyz, _replace!, StoredBeside(DifferenceOfArrays(a, b), first), neighbor, FT(2) / 3)
+        launch!(arch, grid, :xyz, _replace!, stored, neighbor, FT(2) / 3)
+        @test Array(interior(first)) == Array(interior(stored))
     end
 end
