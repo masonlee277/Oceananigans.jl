@@ -155,15 +155,15 @@ const REFUSED_JOINS_LOCK = ReentrantLock()
 index_ranges(worksize::StaticSize) = map(range -> range isa Integer ? (1:Int(range)) : (Int(first(range)):Int(last(range))), NDIteration.get(worksize))
 
 # The configured kernel and its device arguments, as `launch!` launches them
-function configured_launch(arch, grid, workspec, kernel!, kernel_args...)
+function configured_launch(arch, grid, workgroup, workspec, kernel!, kernel_args...)
     workspec = possibly_load_active_cells_map(grid, workspec isa Symbol ? Val(workspec) : workspec, false)
-    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!)
+    loop!, worksize = configure_kernel(arch, grid, workspec, kernel!; workgroup)
     device_args = Architectures.convert_to_device(arch, kernel_args)
     return loop!, worksize, map(arg -> specialize_for_launch(arg, workgroupsize(loop!), worksize), device_args)
 end
 
-function join_launches(arch, grid, launches, unread; maxregs = nothing)
-    configured = map(launch -> configured_launch(arch, grid, launch...), launches)
+function join_launches(arch, grid, launches, unread; maxregs = nothing, workgroup = nothing)
+    configured = map(launch -> configured_launch(arch, grid, workgroup, launch...), launches)
     loops, worksizes = map(first, configured), map(launch -> launch[2], configured)
 
     all(worksize -> worksize isa StaticSize, worksizes) && allequal(map(index_ranges, worksizes)) || return nothing
@@ -185,14 +185,16 @@ function join_launches(arch, grid, launches, unread; maxregs = nothing)
     return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values), first(worksizes)
 end
 
-function launches_joined!(arch, grid, launches, unread, maxregs)
-    joined = join_launches(arch, grid, launches, unread; maxregs)
+function launches_joined!(arch, grid, launches, unread, maxregs, workgroup = nothing)
+    joined = join_launches(arch, grid, launches, unread; maxregs, workgroup)
     isnothing(joined) && return false
     loop!, values, worksize = joined
     K = typeof(loop!.f)
     (@lock REFUSED_JOINS_LOCK K in REFUSED_JOINS) && return false
     try
-        choose_group_rows(loop!, worksize, (values,), Returns(nothing))(values)
+        # (kernels that ask for no shape of their groups may get another one)
+        loop! = isnothing(workgroup) ? choose_group_rows(loop!, worksize, (values,), Returns(nothing)) : loop!
+        loop!(values)
     catch err
         refused_to_join(arch, err) || rethrow()
         @debug "Launching the kernels one after the other" err
@@ -216,6 +218,7 @@ that this doesn't change anything, all of them are one launch, which loads an ar
 
 The values of the fields in `unread` are undefined afterwards: a joined launch doesn't store them. `maxregs` limits the registers
 of a thread of the joined kernel, see [`launch!`](@ref). Kernels that are launched one by one keep their own limits.
+`workgroup` is the shape of the groups, joined or not, as in [`launch!`](@ref).
 
 ```jldoctest
 using Oceananigans
@@ -238,10 +241,10 @@ c[1, 1, 1]
 4.0
 ```
 """
-function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = (), maxregs = nothing) where N
+function launch_together!(arch, grid, launches::Vararg{Tuple, N}; unread = (), maxregs = nothing, workgroup = nothing) where N
     joined = joins_launches(arch) && AUTOTUNE_MODE[] === :off &&
-             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread, maxregs)::Bool
-    joined || map(launch -> (launch!(arch, grid, launch...); nothing), launches)
+             GC.@preserve launches unread Base.inferencebarrier(launches_joined!)(arch, grid, launches, unread, maxregs, workgroup)::Bool
+    joined || map(launch -> (launch!(arch, grid, launch...; workgroup); nothing), launches)
     SPOIL_UNREAD[] && map(spoil!, unread)
     return nothing
 end

@@ -12,6 +12,11 @@ using Random: MersenneTwister, shuffle
     @inbounds b[i, j, k] = 2 * a[i, j, k]
 end
 
+@kernel function _store_group!(b)
+    i, j, k = @index(Global, NTuple)
+    @inbounds b[i, j, k] = @index(Group, Linear)
+end
+
 # `b` in the cell itself or beside it, into `c` and into `b` itself
 @kernel function _add_neighbor!(fields, b, offset)
     i, j, k = @index(Global, NTuple)
@@ -188,15 +193,15 @@ end
         grid = RectilinearGrid(arch, Float32; size = (40, 12, 6), extent = (1, 1, 1))
         a, b, c = CenterField(grid), CenterField(grid), CenterField(grid)
 
-        function one_after_the_other(launches...)
+        function one_after_the_other(launches...; workgroup = nothing)
             foreach(field -> set!(field, (x, y, z) -> sinpi(3x) + y * z), (a, b, c))
-            foreach(launch -> launch!(arch, grid, launch...), launches)
+            foreach(launch -> launch!(arch, grid, launch...; workgroup), launches)
             return map(field -> Array(parent(field)), (a, b, c))
         end
 
-        function together(launches...; unread = (), maxregs = nothing)
+        function together(launches...; unread = (), maxregs = nothing, workgroup = nothing)
             foreach(field -> set!(field, (x, y, z) -> sinpi(3x) + y * z), (a, b, c))
-            launch_together!(arch, grid, launches...; unread, maxregs)
+            launch_together!(arch, grid, launches...; unread, maxregs, workgroup)
             return map(field -> Array(parent(field)), (a, b, c))
         end
 
@@ -204,6 +209,10 @@ end
             independent = ((:xyz, _double!, b, a), (:xyz, _add_neighbor!, (; c), b, 0))
             @test together(independent...) == one_after_the_other(independent...)
             @test together(independent...; maxregs = 64) == one_after_the_other(independent...)
+            # a kernel may depend on the shape of its groups
+            groups = ((:xyz, _store_group!, b), (:xyz, _double!, a, b))
+            workgroup = Val((32, 4))
+            @test together(groups...; workgroup) == one_after_the_other(groups...; workgroup) != one_after_the_other(groups...)
             # launches that can't be one: other sizes, and other dimensions
             in_two_sizes = ((:xyz, _double!, b, a), ((40, 12, 5), _add_neighbor!, (; c), b, 0))
             @test together(in_two_sizes...) == one_after_the_other(in_two_sizes...)
