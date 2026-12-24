@@ -658,7 +658,17 @@ const CUDA_CAPTURE_HAS_MODE = hasmethod(CUDA.capture, Tuple{Function}, (:mode,))
 const CUDA_CAPTURE_OPTIONS = CUDA_CAPTURE_HAS_MODE ? (; mode = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL) :
                                                     (; flags = CUDA.STREAM_CAPTURE_MODE_THREAD_LOCAL)
 
-record_cuda_graph(f) = UT.record_graph(f, body -> CUDA.capture(body; CUDA_CAPTURE_OPTIONS..., throw_error = false), is_cuda_capture_error)
+# In a recorded step a launch waits only for those that it shares memory with, if one of both writes it. The others run
+# beside each other: when the last blocks of a launch leave room, the next one begins. Listing `F154` in the environment
+# variable `AEOLUS_INFRA_ENABLE` turns it on.
+needed_edges_only() = hasmethod(CUDA.capture, Tuple{Function}, (:mode, :needed_edges)) && UT.switched_on("F154")
+
+function record_cuda_graph(f)
+    options = needed_edges_only() ? merge(CUDA_CAPTURE_OPTIONS, (; needed_edges = true)) : CUDA_CAPTURE_OPTIONS
+    graph = UT.record_graph(f, body -> CUDA.capture(body; options..., throw_error = false), is_cuda_capture_error)
+    isnothing(graph) || !haskey(options, :needed_edges) || UT.report_graph!(graph.report)
+    return graph
+end
 
 function UT.capture_graph(::CUDAGPU, f)
     graph = record_cuda_graph(f)
