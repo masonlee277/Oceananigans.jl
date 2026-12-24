@@ -5,7 +5,7 @@ using Oceananigans: AbstractModel, prognostic_state, restore_prognostic_state!
 using Oceananigans.Diagnostics: NaNChecker
 using Oceananigans.Simulations: TimeStepWizard, stop_iteration_exceeded, stop_time_exceeded, wall_time_limit_exceeded
 using Oceananigans.TimeSteppers: LastStep, complete_fields!, continues!, fields_were_written!, finish_step!, left_something, may_write_fields, nothing_is_left!,
-                                 only_steps_write_fields, reads_only_clock, remembers_fields, tick!, update_state!
+                                 only_steps_touch_fields, only_steps_write_fields, reads_only_clock, remembers_fields, tick!, update_state!
 
 # A model that remembers: `q` is a copy of `c`, and a cell that held zero and will hold zero isn't written.
 # If anybody else writes such a cell of `q`, it stays wrong for ever, unless the model forgets what is empty
@@ -113,7 +113,7 @@ function Oceananigans.TimeSteppers.time_step!(model::LeavingModel, Δt; callback
     Δt isa Number && isnan(Δt) && error("a step that ends in the middle")
     parent(model.c) .+= 1 .+ parent(model.q)
     tick!(model.clock, Δt)
-    leaves = only_steps_write_fields(model)
+    leaves = only_steps_touch_fields(model)
     leaves ? fill!(parent(model.q), NaN) : compute_q!(model)
     finish_step!(model.last_step, model.clock, leaves)
     return nothing
@@ -346,28 +346,34 @@ end
         model = LeavingModel()
         foreach(_ -> time_step!(model, 1.0), 1:3)
         @test complete(model) && model.completed == 0      # outside, a step leaves nothing
+        only_steps_write_fields(model) do                  # nor where nobody has said that nobody reads
+            time_step!(model, 1.0)
+            @test complete(model)
+        end
+        @test model.completed == 0
 
         # Only at the end, also if it is an error
         model = LeavingModel()
-        only_steps_write_fields(model) do
+        only_steps_write_fields(model; nobody_reads = true) do
             foreach(_ -> time_step!(model, 1.0), 1:3)
             @test !complete(model)
         end
         @test complete(model) && model.completed == 1
         @test interior(model.c) == c_after(3)
-        @test_throws ErrorException only_steps_write_fields(() -> (time_step!(model, 1.0); error("in the middle")), model)
+        @test_throws ErrorException only_steps_write_fields(() -> (time_step!(model, 1.0); error("in the middle")), model; nobody_reads = true)
         @test complete(model) && interior(model.c) == c_after(4)
 
         # Inside of itself, and after a step that ended with an error
-        only_steps_write_fields(model) do
+        only_steps_write_fields(model; nobody_reads = true) do
             time_step!(model, 1.0)
-            only_steps_write_fields(() -> (@test complete(model); time_step!(model, 1.0)), model)
+            only_steps_write_fields(() -> (@test complete(model); time_step!(model, 1.0); @test complete(model)), model)
+            only_steps_write_fields(() -> time_step!(model, 1.0), model; nobody_reads = true)
             @test complete(model)
             time_step!(model, 1.0)
             @test_throws ErrorException time_step!(model, NaN)
             time_step!(model, 1.0)
         end
-        @test complete(model) && interior(model.c) == c_after(8)
+        @test complete(model) && interior(model.c) == c_after(9)
     end
 
     @testset "A run computes what a step has left before callbacks, output and diagnostics" begin
@@ -384,6 +390,17 @@ end
         model = run_steps(6, sim -> add_callback!(sim, see, IterationInterval(2)))
         @test all(seen) && length(seen) == 4      # (the first one before the first step)
         @test model.completed == 3 && interior(model.c) == c_after(6)
+
+        # A schedule may read, too, also inside of another one
+        looks(model) = (see(model); false)
+        for schedule in (looks, AndSchedule(IterationInterval(1), looks), OrSchedule(looks, IterationInterval(100)))
+            @test !reads_only_clock(schedule)
+            empty!(seen)
+            model = run_steps(6, sim -> add_callback!(sim, silent_message, schedule))
+            @test all(seen) && length(seen) ≥ 6 && interior(model.c) == c_after(6)
+        end
+        @test all(reads_only_clock, (IterationInterval(2), TimeInterval(2), AndSchedule(IterationInterval(2), TimeInterval(3))))
+        @test !reads_only_clock(ConsecutiveIterations(TimeInterval(2)))      # (it holds another one, which nobody asks)
 
         writes_after_2(sim) = sim.model.clock.iteration == 2 && change_c!(sim.model)
         @test interior(run_steps(6, sim -> add_callback!(sim, writes_after_2)).c) == c_after(6; write_after = 2)

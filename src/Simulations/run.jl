@@ -168,7 +168,7 @@ function run!(sim; pickup=false, checkpoint_at_end=false)
     sim.run_wall_time = 0.0
     reset_nan_checker!(sim)
 
-    only_steps_write_fields(sim.model) do      # and the callbacks, after which `time_step!` tells the model
+    only_steps_write_fields(sim.model; nobody_reads = true) do      # but callbacks and output, before and after which `time_step!` tells the model
         while sim.running
             time_step!(sim)
         end
@@ -215,6 +215,12 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation, Δt)
     sim.Δt = Δt
     sim.align_time_step = false # ensure Δt
     return time_step!(sim)
+end
+
+# A schedule may read fields to find out
+function is_due(item, model)
+    reads_only_clock(item.schedule) || complete_fields!(model)
+    return item.schedule(model)
 end
 
 runs_after_each_step(schedule) = false
@@ -271,14 +277,14 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
 
     # Callbacks and callback-like things, each behind what the step has left to the next one
     for diag in values(sim.diagnostics)
-        if diag.schedule(sim.model)
+        if is_due(diag, sim.model)
             complete_fields!(sim.model)
             run_diagnostic!(diag, sim.model)
         end
     end
 
     for (name, callback) in pairs(sim.callbacks)
-        if callback.callsite isa TimeStepCallsite && callback.schedule(sim.model)
+        if callback.callsite isa TimeStepCallsite && is_due(callback, sim.model)
             reads_only_clock(callback) || complete_fields!(sim.model)
             try
                 anybody_may_write_fields(() -> callback(sim))      # also if it makes time steps itself
@@ -289,7 +295,7 @@ function Oceananigans.TimeSteppers.time_step!(sim::Simulation)
     end
 
     for writer in values(sim.output_writers)
-        if writer.schedule(sim.model)
+        if is_due(writer, sim.model)
             complete_fields!(sim.model)
             write_output!(writer, sim)
         end

@@ -49,27 +49,31 @@ $(TYPEDSIGNATURES)
 Compute what the last time step of `model` has left to the next one. This does nothing by default.
 
 A model may leave fields that it computes from others to the start of its next step, which reads the same numbers anyway,
-and extends this function to compute them earlier. It leaves something only inside of [`only_steps_write_fields`](@ref).
-There, whoever reads or writes a field between two steps calls this first. A `run!` does so before diagnostics, output
-writers and all callbacks but those for which [`reads_only_clock`](@ref) is true.
+and extends this function to compute them earlier. It leaves something only inside of
+[`only_steps_write_fields`](@ref) with `nobody_reads = true`. There, whoever reads or writes a field between two steps
+calls this first. A `run!` does so before diagnostics, output writers, callbacks and schedules, but not before those for
+which [`reads_only_clock`](@ref) is true.
 """
 complete_fields!(model) = nothing
 
 """
 $(TYPEDSIGNATURES)
 
-Return `true` if a callback that calls `func` reads nothing of a model but its clock, and writes nothing.
+Return `true` if `func`, which a callback calls or which is a schedule, reads nothing of a model but its clock, and writes nothing.
 """
 reads_only_clock(func) = false
+reads_only_clock(::Union{IterationInterval, TimeInterval, SpecifiedTimes, WallTimeInterval}) = true
+reads_only_clock(both::Union{AndSchedule, OrSchedule}) = all(reads_only_clock, both.schedules)
 
 const ONLY_STEPS_WRITE = :oceananigans_only_steps_write_fields
+const ONLY_STEPS_READ = :oceananigans_only_steps_read_fields
 
 """
 $(TYPEDSIGNATURES)
 
 Call `f()`, in which nobody but the time steps of `model` writes its fields, and return its result. A model that remembers
-something about its fields then does so from one step to the next, and may leave a part of a step to the next one, which
-takes less time. `run!` steps like this, as it knows who is called in between. A loop of one's own can do so, too:
+something about its fields then does so from one step to the next, which takes less time. `run!` steps like this, as it knows
+who is called in between. A loop of one's own can do so, too:
 
 ```julia
 Oceananigans.TimeSteppers.only_steps_write_fields(model) do
@@ -79,14 +83,19 @@ Oceananigans.TimeSteppers.only_steps_write_fields(model) do
 end
 ```
 
-Whoever reads or writes a field inside of `f` nevertheless, calls [`complete_fields!`](@ref) before, and after writing
-[`fields_were_written!`](@ref). When `f` has ended, all fields are complete.
+With `nobody_reads = true`, nobody but the steps reads a field either, as in the loop above. Then a step may also leave a
+part of its work to the next one, which computes it faster. When `f` has ended, all fields are complete.
+
+Whoever writes into a field inside of `f` nevertheless, calls [`fields_were_written!`](@ref) afterwards. With
+`nobody_reads = true`, whoever reads or writes one calls [`complete_fields!`](@ref) before.
 """
-function only_steps_write_fields(f, model)
+function only_steps_write_fields(f, model; nobody_reads = false)
     complete_fields!(model)          # if this is called inside of itself
     fields_were_written!(model)      # before the first of these steps
     try
-        return task_local_storage(f, ONLY_STEPS_WRITE, model)
+        return task_local_storage(ONLY_STEPS_READ, nobody_reads ? model : nothing) do
+            task_local_storage(f, ONLY_STEPS_WRITE, model)
+        end
     finally
         complete_fields!(model)
     end
@@ -96,6 +105,7 @@ end
 anybody_may_write_fields(f) = task_local_storage(f, ONLY_STEPS_WRITE, nothing)
 
 only_steps_write_fields(model) = get(task_local_storage(), ONLY_STEPS_WRITE, nothing) === model
+only_steps_touch_fields(model) = only_steps_write_fields(model) && get(task_local_storage(), ONLY_STEPS_READ, nothing) === model
 
 """
     LastStep()
