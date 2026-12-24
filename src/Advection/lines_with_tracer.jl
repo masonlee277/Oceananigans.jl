@@ -223,21 +223,9 @@ const MOST_LINES = 75        # percent
 #####
 ##### Visit the levels of a line whose bit is set
 #####
-
-@inline is_set(bits, k, line, row) =
-    (@inbounds(bits[(k - 1) ÷ LEVELS_PER_WORD + 1, line, row]) >> ((k - 1) % LEVELS_PER_WORD)) & 1 != 0
-
-# `f(k, state)` for each level `k` of the line with a set bit, from the bottom to the top
-@inline function visit_levels(f::F, state, bits, line, row) where F
-    for word in axes(bits, 1)
-        left = @inbounds bits[word, line, row]
-        while left != 0
-            state = f(LEVELS_PER_WORD * (word - 1) + trailing_zeros(left) + 1, state)
-            left &= left - 1
-        end
-    end
-    return state
-end
+##### A word of bits is loaded once and says everything about its levels: the ones that are left out get their zeros first, and
+##### then the others are visited. Levels are counted in 32 bits.
+#####
 
 # All values of a level are loaded before anything is computed, so that a warp waits for them once. From here on, `c` is
 # only asked for what an extrapolation at a wall needs.
@@ -269,9 +257,24 @@ end
     return mask_vertical_tracer_flux(i, j, k, grid, M * limited_face_value(i, j, k, grid, scheme, Val(3), w̃, ψ, θ⁻, θ⁺, c))
 end
 
-@inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{true}) = nothing
-@inline store_nothing_reached!(G, i, j, k, grid, sign, ::Val{false}) =
-    store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false))
+# The bits of the first `n` levels of a word, with `n` ≥ 1. (The compiler doesn't see by itself that the shift is smaller than a word)
+@inline first_bits(n::Int32) = ~zero(LevelBits) >> ((Int32(LEVELS_PER_WORD) - min(n, Int32(LEVELS_PER_WORD))) & Int32(LEVELS_PER_WORD - 1))
+
+@inline store_zero_if!(G, i, j, k, yes, grid, sign) = (yes && store_flux_divergence!(G, i, j, k, zero(grid), sign, Val(false)); nothing)
+
+@inline store_block_of_zeros!(G, i, j, k₀, missing_levels, grid, sign, ::Val{N}) where N =
+    (ntuple(@inline(n -> store_zero_if!(G, i, j, Int(k₀) + n, missing_levels & (one(LevelBits) << (n - 1)) != 0, grid, sign)), Val(N)); nothing)
+
+# Zeros on the levels above `k₀` whose bit is set in `missing_levels`, unless there is something to add to
+@inline store_zeros_of_word!(G, i, j, k₀, missing_levels, grid, sign, ::Val{true}) = nothing
+@inline function store_zeros_of_word!(G, i, j, k₀, missing_levels, grid, sign, ::Val{false})
+    while missing_levels != 0
+        store_block_of_zeros!(G, i, j, k₀, missing_levels, grid, sign, Val(LOADED_AHEAD))
+        missing_levels >>= LOADED_AHEAD
+        k₀ += Int32(LOADED_AHEAD)
+    end
+    return nothing
+end
 
 # The flux divergence of one level. `F⁻` is the flux through its lower face if the level below was visited, and is
 # computed here if this level is a `fresh` start. Returns the flux through the upper face
@@ -305,17 +308,28 @@ end
     return F⁺
 end
 
+# The levels above `k₀` whose bit is set, from the bottom to the top. `below` is the last level that was visited, and `F` the flux through
+# its upper face: it is the one through the lower face of the next level, if that is visited, too
+@inline function visit_word!(below, F, bits, k₀, i, j, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate)
+    while bits != 0
+        k = k₀ + trailing_zeros(bits) % Int32 + Int32(1)
+        F = visit_flux_divergence!(i, j, Int(k), G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - Int32(1))
+        below = k
+        bits &= bits - one(LevelBits)
+    end
+    return below, F
+end
+
 @kernel function _visit_flux_divergence!(G, grid, scheme, ρ, u, v, w, offset, c, reached, counts, sign::Val, accumulate::Val)
     i, j = @index(Global, NTuple)
     if visit_lines(counts, grid)
-        line = line_index(i)
-        for k in 1:size(grid, 3)
-            is_set(reached, k, line, j) || store_nothing_reached!(G, i, j, k, grid, sign, accumulate)
-        end
-        # The flux through the top of a level is the one through the bottom of the next, if that is visited, too
-        visit_levels((-1, zero(grid)), reached, line, j) do k, (below, F)
-            @inline
-            (k, visit_flux_divergence!(i, j, k, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate, F, below != k - 1))
+        line, last = line_index(i), size(grid, 3) % Int32
+        below, F = Int32(-1), zero(grid)
+        for word in Int32(1):(size(reached, 1) % Int32)
+            bits = @inbounds reached[word, line, j]
+            k₀ = Int32(LEVELS_PER_WORD) * (word - Int32(1))
+            store_zeros_of_word!(G, i, j, k₀, ~bits & first_bits(last - k₀), grid, sign, accumulate)
+            below, F = visit_word!(below, F, bits, k₀, i, j, G, grid, scheme, ρ, u, v, w, offset, c, sign, accumulate)
         end
     end
 end

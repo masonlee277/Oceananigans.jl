@@ -91,6 +91,10 @@ end
 @inline every_node_has_data(i, j, k, grid::AbstractUnderlyingGrid, ::AbstractAdvectionScheme{B}, dir, ℓ) where B = has_data(i, j, k, grid, dir, ℓ, -B) & has_data(i, j, k, grid, dir, ℓ, B - 1)
 @inline every_node_has_data(i, j, k, grid, scheme, dir, ℓ) = false
 
+# Between two walls, the lower one of the two outer nodes can only lie below the first cell, and the upper one above the last
+@inline every_node_has_data(i, j, k, grid::AbstractUnderlyingGrid{<:Any, <:Any, <:Any, Bounded}, ::AbstractAdvectionScheme{B}, ::Val{3}, ::Tuple{Any, Any, Center}) where B =
+    (k - B >= 1) & ((k + B - 1) % Int32 <= size(grid, 3) % Int32)
+
 # The values at the 2B nodes along `dir`, node B + 1 at (i, j, k), about the location x between nodes B and B + 1 where the flux is
 # reconstructed. Each half of the stencil comes from `half_stencil`, walking outwards from x (the right half on the reversed stencil).
 # For B = 3, with data on nodes 3, 4 and 5 only:
