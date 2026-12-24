@@ -96,7 +96,7 @@ SO.tries_one_more_group(::CUDAGPU) = UT.switched_on("F140f")
 # not for the sweeps that mark columns. Listing `F167a` in `AEOLUS_INFRA_DISABLE` turns it off.
 SO.most_levels_per_block(::CUDAGPU, alone) = alone && CUDA.capability(CUDA.device()) == v"9.0" && !UT.switched_off("F167a") ? 8 : 4
 
-# Measured on compute capability 9.0 only: a warp stands still from about the 56th load on, until the first ones are back
+# An experiment: listing `F218` in `AEOLUS_INFRA_ENABLE` lets a warp have at most 56 loads on their way
 SO.most_open_loads(::CUDAGPU) = UT.switched_on("F218") && CUDA.capability(CUDA.device()) == v"9.0" ? 56 : nothing
 
 # A processor of NVIDIA's chips since 2018 has four parts, with 512 registers for each of 32 lanes, and up to 16 warps each
