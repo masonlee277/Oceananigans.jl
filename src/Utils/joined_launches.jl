@@ -208,19 +208,17 @@ function join_launches(arch, grid, launches, unread; maxregs = nothing, workgrou
 
     kernels = Tuple{map((loop!, layout) -> JoinedKernel{typeof(loop!.f), layout}, loops, layouts)...}
     f = JoinedKernels{kernels, accuracies, map(last, ranges), places}()
-    return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values), first(worksizes)
+    return KA.Kernel{typeof(backend), workgroupsize(first(loops)), KA.ndrange(first(loops)), typeof(f)}(backend, f), Tuple(values)
 end
 
 function launches_joined!(arch, grid, launches, unread, maxregs, workgroup = nothing)
     joined = join_launches(arch, grid, launches, unread; maxregs, workgroup)
     joined isa String && return note_join(launches, joined)
-    loop!, values, worksize = joined
+    loop!, values = joined
     K = typeof(loop!.f)
     refused = @lock REFUSED_JOINS_LOCK get(REFUSED_JOINS, K, nothing)
     isnothing(refused) || return note_join(launches, refused)
     try
-        # (kernels that ask for no shape of their groups may get another one)
-        loop! = isnothing(workgroup) ? choose_group_rows(loop!, worksize, (values,), Returns(nothing)) : loop!
         loop!(values)
     catch err
         refused_to_join(arch, err) || rethrow()

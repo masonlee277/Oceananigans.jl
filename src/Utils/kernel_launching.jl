@@ -495,7 +495,6 @@ $(TYPEDSIGNATURES)
 
 Return the kernel argument `arg` in the form for a launch over `worksize` in groups of the static size `workgroup`.
 Defaults to `arg`, for arguments whose device code does not depend on the shape of the launch.
-It may depend on the width of the groups, but not on their rows: joined launches can get other ones afterwards (`choose_group_rows`).
 """
 @inline specialize_for_launch(arg, workgroup, worksize) = arg
 
@@ -558,12 +557,8 @@ end
         else
             GC.@preserve kernel_args begin
                 device_args = Architectures.convert_to_device(arch, kernel_args)
-                # a kernel that asks for no shape of its groups may get another one, but not in clusters, which take a fixed number of groups
-                # (a name of its own: a variable that is assigned twice and captured below would have no type)
-                keeps_its_groups = !isnothing(workgroup) || !isnothing(clustersize)
-                shaped_loop! = keeps_its_groups ? loop! : choose_group_rows(loop!, worksize, device_args, launch_ndrange)
-                launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(shaped_loop!), worksize), Val(N))
-                shaped_loop!(launch_args...; ndrange = launch_ndrange(shaped_loop!, worksize))
+                launch_args = ntuple(n -> specialize_for_launch(device_args[n], workgroupsize(loop!), worksize), Val(N))
+                loop!(launch_args...; ndrange = launch_ndrange(loop!, worksize))
             end
         end
     end
@@ -586,14 +581,6 @@ function registers_of_launch(arch, grid, workspec, kernel!, kernel_args...; work
 end
 
 registers_of_kernel(loop!, ndrange, launch_args) = nothing
-
-"""
-    choose_group_rows(loop!, worksize, device_args, ndrange_of)
-
-Return `loop!`, a kernel over cells whose workgroups have the shape that `launch!` gives to all of them, with as many rows in a group as
-suit it. `ndrange_of(loop!, worksize)` is what it is launched with.
-"""
-@inline choose_group_rows(loop!, worksize, device_args, ndrange_of) = loop!
 
 # `:xyz` and `:xy` launch over the corresponding active cells map of `grid`, if it has one
 @inline possibly_load_active_cells_map(grid, workspec, exclude_periphery) = workspec
